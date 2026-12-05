@@ -17,11 +17,28 @@ func TestCatalogIsConsistent(t *testing.T) {
 			t.Fatalf("duplicate preset id %q", p.ID)
 		}
 		seen[p.ID] = true
+		bases := 0
 		for _, raw := range []string{p.OpenAIBaseURL, p.AnthropicBaseURL} {
+			if raw == "" {
+				continue
+			}
+			bases++
 			u, err := url.Parse(raw)
 			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 				t.Fatalf("preset %q: invalid base url %q", p.ID, raw)
 			}
+		}
+		if bases == 0 {
+			t.Fatalf("preset %q has no base url", p.ID)
+		}
+		if p.Models == nil {
+			t.Fatalf("preset %q: models must be an empty slice, not nil", p.ID)
+		}
+		if p.DynamicModels {
+			if len(p.Models) != 0 {
+				t.Fatalf("preset %q is dynamic but ships default models: %v", p.ID, p.Models)
+			}
+			continue
 		}
 		if len(p.Models) == 0 {
 			t.Fatalf("preset %q has no default models", p.ID)
@@ -110,6 +127,31 @@ func TestArkCodingPlanPreset(t *testing.T) {
 	}
 	if len(p.Models) == 0 {
 		t.Fatal("no default models")
+	}
+}
+
+func TestMagpiePreset(t *testing.T) {
+	t.Parallel()
+	p, ok := Lookup("magpie")
+	if !ok {
+		t.Fatal("missing magpie preset")
+	}
+	if p.Label() != "Magpie" || p.DefaultName != "magpie" {
+		t.Fatalf("magpie label/name = %q / %q", p.Label(), p.DefaultName)
+	}
+	// The local listener is the default; the console lets the operator
+	// replace it with a LAN or public address.
+	if p.OpenAIBaseURL != "http://127.0.0.1:3425/v1" {
+		t.Fatalf("openai base url = %q", p.OpenAIBaseURL)
+	}
+	if p.AnthropicBaseURL != "http://127.0.0.1:3425" {
+		t.Fatalf("anthropic base url = %q", p.AnthropicBaseURL)
+	}
+	if !p.SelfHosted || !p.PrivateUpstream || !p.DynamicModels {
+		t.Fatalf("magpie flags = %+v", p)
+	}
+	if len(p.Models) != 0 {
+		t.Fatalf("magpie must not ship compiled-in models: %v", p.Models)
 	}
 }
 

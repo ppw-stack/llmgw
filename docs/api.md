@@ -154,12 +154,19 @@ GET /admin/api/provider-presets
 
 目录同时提供 `minimax-mplan-cn`（`https://api.minimax.cn/v1` 与 `https://api.minimax.cn/anthropic`），默认名称 `minimax-cn`。国内与国际套餐的 Key 不通用。
 
-另外两个内置端点：
+其它内置端点：
 
 | id | 名称 | OpenAI Base URL | Anthropic Base URL |
 |---|---|---|---|
 | `opencode-go` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `https://opencode.ai/inference/go/anthropic` |
 | `ark-coding-plan-cn` | 火山方舟（Coding Plan） | `https://ark.cn-beijing.volces.com/api/coding/v3` | `https://ark.cn-beijing.volces.com/api/coding` |
+| `magpie` | Magpie（自托管） | `http://127.0.0.1:3425/v1` | `http://127.0.0.1:3425` |
+
+`magpie` 是自托管预设，与其它内置端点不同：`openai_base_url` / `anthropic_base_url`
+只是默认值，创建接入点时可以用 `endpoints` 覆盖成实际部署地址；模型列表也不内置，
+创建时必须填写从 magpie `/v1/models` 拉取（或手填）的 `provider/model` 名称。
+目录里该预设带 `"self_hosted": true`、`"private_upstream": true`、
+`"dynamic_models": true`，控制台据此展示可编辑地址并默认勾选「允许内网」。
 
 网关在 OpenAI 协议上请求 `<base>/chat/completions`，在 Anthropic 协议上请求 `<base>/v1/messages`，所以同一家厂商的两个 Base URL 不一定只差一段路径。
 
@@ -194,12 +201,28 @@ POST /admin/api/preset-models
 ```
 
 - `models` 是上游返回、且声明支持 `chat/completions` 或 `messages` 的模型。`protocols` 来自上游元数据，为空表示上游未提供该信息。
-- `suggested` 是预设的静态建议列表，查询失败时作为兜底。
+- `suggested` 是预设的静态建议列表，查询失败时作为兜底；自托管预设没有静态列表，该字段为空。
 - 查询失败、超时或没有可用模型时仍返回 `200`，`models` 为空并在 `warning` 中说明原因。
 - 不同预设的列表含义不同：
   - `opencode-go`：套餐内模型，可直接使用。
   - `minimax-*`：上游账号可见模型，可能包含已下线模型（例如 `MiniMax-M2`）。
   - `ark-coding-plan-cn`：上游账号可见模型，**不保证在 Coding Plan 套餐内**；不在套餐内的模型调用时返回 `404 UnsupportedModel`。
+  - `magpie`：magpie 当前配置的供应商模型，通常形如 `provider/model` 或 `group/<name>`。
+- 自托管预设（`magpie`）用请求里的 `endpoints` 决定查询地址，并需要
+  `allow_private_upstream: true` 才能查本机/内网地址：
+
+```
+POST /admin/api/preset-models
+{
+  "preset": "magpie",
+  "api_key": "magpie",
+  "allow_private_upstream": true,
+  "endpoints": [
+    {"protocol": "openai", "base_url": "http://127.0.0.1:3425/v1"}
+  ]
+}
+```
+
 - 内置端点只支持预设目录里的 `preset`；自定义端点不提供该查询。
 
 ### 上游接入点
@@ -248,6 +271,23 @@ POST /admin/api/instances
   "preset": "minimax-mplan-global",
   "api_key": "sk-cp-...",
   "models": ["MiniMax-M3.1-Flash"]
+}
+```
+
+自托管预设 `magpie` 额外提交实际部署地址；本机/内网地址要显式放行：
+
+```
+POST /admin/api/instances
+{
+  "name": "magpie",
+  "preset": "magpie",
+  "api_key": "magpie",
+  "allow_private_upstream": true,
+  "endpoints": [
+    {"protocol": "openai", "base_url": "http://127.0.0.1:3425/v1"},
+    {"protocol": "anthropic", "base_url": "http://127.0.0.1:3425"}
+  ],
+  "models": ["deepseek/deepseek-chat"]
 }
 ```
 
@@ -309,7 +349,8 @@ PUT /admin/api/instances/1
 - 省略 `preset`：沿用现有值；显式传入不同的 preset 返回 `400`（需删除重建）。
 - `session_header` 传空字符串：内置端点回落到 preset 自带的头名，自定义端点表示不注入。
 - `failover_statuses` 是整体替换；取值范围 `400-599`，超出返回 `400`。
-- 内置端点的端点由 preset 决定，不接受自定义端点。
+- 内置端点的端点由 preset 决定，不接受自定义端点；自托管预设（`magpie`）例外，
+  它接受 `endpoints` 覆盖默认地址，省略时回落到默认值。
 - `models` 必填，更新时整体替换。
 - `allow_private_upstream` **省略即关闭**：这个开关一旦放行内网地址就相当于把网关
   变成内网代理，所以后端按「没带就是关」处理。更新时要保留已放行的状态，必须显式
@@ -581,7 +622,7 @@ GET /admin/api/usage?days=7
 
 ## 套餐额度
 
-内置端点如果厂商提供额度接口，网关会用该接入点的上游 Key 查询套餐的额度窗口，控制台在「上游接入点」卡片上直接显示。
+内置端点如果厂商提供额度接口，网关会用该接入点的上游 Key 查询套餐的额度窗口，控制台在「上游接入点」卡片上直接显示。Magpie 的账号额度结构不同，单独走 `/admin/api/magpie/quotas`，见下文。
 
 ```
 GET /admin/api/quota
@@ -637,6 +678,62 @@ POST /admin/api/instances
 
 - 提交后只写不读：列表与详情里的 `quota_credential` 只有 `access_key_id` 与 `secret_hint`（末四位掩码）。
 - 编辑时不带这个字段表示保留原凭证；带上就整组替换。
+
+### Magpie 账号额度
+
+Magpie 的额度不是固定窗口，而是网关里每个账号自己的套餐 / 积分窗口。控制台的「Magpie 额度」页走独立接口，不会混进上面的 `/admin/api/quota`。
+
+```
+GET /admin/api/magpie/quotas
+GET /admin/api/magpie/quotas?instance=7
+GET /admin/api/magpie/quotas?refresh=1
+
+200 {
+  "reports": [
+    {
+      "instance_id": 7,
+      "instance": "magpie",
+      "preset": "magpie",
+      "supported": true,
+      "fetched_at": "2026-12-06T01:16:49Z",
+      "accounts": [
+        {
+          "provider": "zcode",
+          "name": "ZCode",
+          "kind": "subscription",
+          "plan": "ZCode Start Plan",
+          "user": "lwbmzq25",
+          "read_at": "2026-12-06T01:16:48+08:00",
+          "until": "2026-12-10T15:59:59Z",
+          "renew": "off",
+          "windows": [
+            {
+              "name": "GLM-5.3-Flash",
+              "used": 0.06594,
+              "remaining": 99.93406,
+              "resets_at": "2026-12-06T15:59:59Z",
+              "display": "3297 / 5000000",
+              "amount": 3297,
+              "limit": 5000000,
+              "holds_why": "low",
+              "holds": {
+                "routed": {"calls": 153, "tokens": 1401465, "cache_read": 9371264, "cost": 1.88}
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- 默认只读取使用 `preset: magpie` 的接入点；`instance` 可以显式指定任意接入点，用于兼容创建预设之前就存在的自定义 magpie 接入点。
+- `refresh=1` 绕过服务端 60 秒缓存，控制台手动刷新时使用。
+- 结果按接入点缓存 60 秒；单个接入点失败只写在自己的 `error` 里，不影响其它接入点。
+- `used` / `remaining` 是百分比（0–100）；`display`、`amount` / `limit`、`unit` 是上游原始数值；`text: true` 表示纯文本窗口（例如每日签到状态），没有数字额度。
+- 上游地址只在接入点自己的 `endpoints` 里取：OpenAI 地址 `.../v1` 与 Anthropic 地址 `...` 都会拼成 `/v1/magpie/quotas`。指向本机 / 内网仍要求该接入点显式 `allow_private_upstream: true`。
+- Magpie 网关 Key 只用于向该接入点自己的地址发只读请求，不会出现在响应或日志里。
 
 ## 健康与指标
 

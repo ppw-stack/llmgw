@@ -211,11 +211,34 @@ func PresetModelsEndpoint(id string) (string, string, error) {
 	return "", "", fmt.Errorf("preset %q has no endpoint to query models from", id)
 }
 
+// PresetModelsEndpointFromEndpoints returns the model-list endpoint of an
+// instance whose address the operator supplied. It is used for self-hosted
+// presets and follows the same convention as the compiled catalog: the OpenAI
+// base ends with /v1, the Anthropic base does not.
+func PresetModelsEndpointFromEndpoints(endpoints []Endpoint) (string, string, error) {
+	for _, ep := range endpoints {
+		if ep.Protocol == ProtocolOpenAI && ep.BaseURL != "" {
+			return strings.TrimRight(ep.BaseURL, "/") + "/models", ProtocolOpenAI, nil
+		}
+	}
+	for _, ep := range endpoints {
+		if ep.Protocol == ProtocolAnthropic && ep.BaseURL != "" {
+			return strings.TrimRight(ep.BaseURL, "/") + "/v1/models", ProtocolAnthropic, nil
+		}
+	}
+	return "", "", fmt.Errorf("no endpoint to query models from")
+}
+
 // PresetModels returns the upstream model names a built-in preset declares.
+// A dynamic preset (self-hosted gateway) declares none: its model list comes
+// from the deployment, so the result is an empty slice rather than an error.
 func PresetModels(id string) ([]string, error) {
 	pr, ok := preset.Lookup(id)
 	if !ok {
 		return nil, fmt.Errorf("unknown preset %q", id)
+	}
+	if pr.DynamicModels {
+		return []string{}, nil
 	}
 	parsed, err := ParseModels(pr.Models)
 	if err != nil {
@@ -280,14 +303,23 @@ func NormalizeInstance(in *Instance) error {
 			return fmt.Errorf("instance %q: unknown preset %q", in.Name, in.Preset)
 		}
 		defaults := presetEndpoints(pr)
-		if len(in.Endpoints) > 0 {
+		switch {
+		case pr.SelfHosted:
+			// A self-hosted preset compiles its default URLs, but the real
+			// address depends on where the operator runs it (a LAN or public
+			// deployment differs from loopback), so any valid endpoints are
+			// accepted. Leaving them empty keeps the compiled defaults.
+			if len(in.Endpoints) == 0 {
+				in.Endpoints = defaults
+			}
+		case len(in.Endpoints) > 0:
 			// Endpoints that already match the preset are accepted: the
 			// legacy provider form expands into them.
 			if !sameEndpoints(in.Endpoints, defaults) {
 				return fmt.Errorf("instance %q: preset %q supplies its own endpoints; "+
 					"remove endpoints or use a custom instance", in.Name, in.Preset)
 			}
-		} else {
+		default:
 			in.Endpoints = defaults
 		}
 		// A preset that needs session affinity ships the header name, so a
@@ -620,11 +652,31 @@ func ExpandProvider(p Provider) (Instance, []Model, error) {
 			return Instance{}, nil, fmt.Errorf("provider %q: unknown preset %q", inst.Name, inst.Preset)
 		}
 		presetDef = pr
-		if p.OpenAIBaseURL != "" || p.AnthropicBaseURL != "" {
+		switch {
+		case pr.SelfHosted:
+			// The compiled URLs are only defaults; the legacy form may carry
+			// the deployment's own address.
+			if p.OpenAIBaseURL != "" {
+				inst.Endpoints = append(inst.Endpoints, Endpoint{
+					Protocol: ProtocolOpenAI,
+					BaseURL:  strings.TrimSpace(p.OpenAIBaseURL),
+				})
+			}
+			if p.AnthropicBaseURL != "" {
+				inst.Endpoints = append(inst.Endpoints, Endpoint{
+					Protocol: ProtocolAnthropic,
+					BaseURL:  strings.TrimSpace(p.AnthropicBaseURL),
+				})
+			}
+			if len(inst.Endpoints) == 0 {
+				inst.Endpoints = presetEndpoints(pr)
+			}
+		case p.OpenAIBaseURL != "" || p.AnthropicBaseURL != "":
 			return Instance{}, nil, fmt.Errorf("provider %q: preset %q supplies its own base URLs; "+
 				"remove openai_base_url/anthropic_base_url or use a custom provider", inst.Name, inst.Preset)
+		default:
+			inst.Endpoints = presetEndpoints(pr)
 		}
-		inst.Endpoints = presetEndpoints(pr)
 	} else {
 		if p.OpenAIBaseURL != "" {
 			inst.Endpoints = append(inst.Endpoints, Endpoint{
@@ -642,7 +694,7 @@ func ExpandProvider(p Provider) (Instance, []Model, error) {
 
 	models := p.Models
 	if len(models) == 0 {
-		if inst.Preset == "" {
+		if inst.Preset == "" || presetDef.DynamicModels {
 			return Instance{}, nil, fmt.Errorf("provider %q: models are required", inst.Name)
 		}
 		parsed, err := ParseModels(presetDef.Models)

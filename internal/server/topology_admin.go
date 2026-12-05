@@ -249,20 +249,20 @@ func (s *Server) adminInstancePresets(w http.ResponseWriter, r *http.Request) {
 // presetModelsTimeout bounds one model-list query made from the console.
 const presetModelsTimeout = 10 * time.Second
 
-var (
-	presetModelsClient = &http.Client{
-		Timeout:   presetModelsTimeout,
-		Transport: netproxy.NewTransport(),
-	}
-	// presetModelsEndpoint is a variable so tests can point the handler at a
-	// local server without reaching a real provider.
-	presetModelsEndpoint = config.PresetModelsEndpoint
-)
+// presetModelsEndpoint is a variable so tests can point the handler at a local
+// server without reaching a real provider.
+var presetModelsEndpoint = config.PresetModelsEndpoint
 
 type presetModelsInput struct {
 	Preset   string `json:"preset"`
 	APIKey   string `json:"api_key"`
 	ProxyURL string `json:"proxy_url"`
+	// Endpoints carry the operator-supplied address of a self-hosted preset.
+	// They are ignored for a preset with compiled URLs.
+	Endpoints []endpointInput `json:"endpoints,omitempty"`
+	// AllowPrivateUpstream lets a self-hosted preset on loopback or a private
+	// network answer the model-list query.
+	AllowPrivateUpstream bool `json:"allow_private_upstream,omitempty"`
 }
 
 type presetModelsView struct {
@@ -271,8 +271,35 @@ type presetModelsView struct {
 	Warning   string                `json:"warning,omitempty"`
 }
 
+// presetModelsEndpointFor resolves the model-list endpoint of one preset. A
+// compiled preset uses its catalog URL; a self-hosted preset uses the
+// endpoints the console submitted, after the same validation an instance
+// goes through.
+func presetModelsEndpointFor(pr preset.Preset, endpoints []endpointInput, allowPrivate bool) (string, string, error) {
+	if !pr.SelfHosted {
+		return presetModelsEndpoint(pr.ID)
+	}
+	raw := make([]config.Endpoint, 0, len(endpoints))
+	for _, ep := range endpoints {
+		raw = append(raw, config.Endpoint{
+			Protocol: strings.TrimSpace(ep.Protocol),
+			BaseURL:  strings.TrimSpace(ep.BaseURL),
+		})
+	}
+	resolved, err := resolveTestEndpoints(pr.ID, raw, allowPrivate)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve preset %q endpoints: %w", pr.ID, err)
+	}
+	return config.PresetModelsEndpointFromEndpoints(resolved)
+}
+
 // adminPresetModels queries the model list of a built-in preset with the
 // submitted key. The key is only used for this request; nothing is stored.
+//
+// The query goes through the connectivity-test client, so the address guard
+// of an instance test applies: a host whose name looks public but resolves to
+// a loopback or private address is refused unless allow_private_upstream is
+// set, exactly like the host name itself.
 func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -316,11 +343,11 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusInternalServerError, "failed to load preset models")
 		return
 	}
-	endpoint, protocol, err := presetModelsEndpoint(pr.ID)
+	endpoint, protocol, err := presetModelsEndpointFor(pr, in.Endpoints, in.AllowPrivateUpstream)
 	if err != nil {
 		s.log.Error("resolve preset model list endpoint", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", err)
-		writeAdminError(w, http.StatusInternalServerError, "failed to load preset models")
+		writeAdminError(w, http.StatusBadRequest, "invalid preset endpoints or private upstream not allowed")
 		return
 	}
 
@@ -334,20 +361,41 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if proxyURL != nil {
 		ctx = netproxy.WithURL(ctx, proxyURL)
 	}
-	models, err := discovery.Fetch(ctx, presetModelsClient, endpoint, protocol, apiKey)
+	if in.AllowPrivateUpstream {
+		ctx = context.WithValue(ctx, instanceTestAllowPrivateKey{}, true)
+	}
+	client := *s.connectivityTestClient()
+	client.CheckRedirect = nil
+	defer client.CloseIdleConnections()
+	models, err := discovery.Fetch(ctx, &client, endpoint, protocol, apiKey)
 	if err != nil {
 		s.log.Warn("query preset model list", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", netproxy.SanitizeError(err, proxyURL))
-		view.Warning = joinWarnings(view.Warning, "上游模型列表查询失败，已回退到预设建议")
+		view.Warning = joinWarnings(view.Warning, presetModelsFallbackWarning(pr, true))
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
 	if len(models) == 0 {
-		view.Warning = joinWarnings(view.Warning, "上游未返回可用的聊天模型，已回退到预设建议")
+		view.Warning = joinWarnings(view.Warning, presetModelsFallbackWarning(pr, false))
 	} else {
 		view.Models = models
 	}
 	writeJSON(w, http.StatusOK, view)
+}
+
+// presetModelsFallbackWarning explains what the operator should do when the
+// upstream model list could not be used.
+func presetModelsFallbackWarning(pr preset.Preset, queryFailed bool) string {
+	if pr.DynamicModels {
+		if queryFailed {
+			return "上游模型列表查询失败，请手动填写模型名"
+		}
+		return "上游未返回可用的聊天模型，请手动填写模型名"
+	}
+	if queryFailed {
+		return "上游模型列表查询失败，已回退到预设建议"
+	}
+	return "上游未返回可用的聊天模型，已回退到预设建议"
 }
 
 // presetModelsWarning explains why an upstream model list is not authoritative
@@ -358,6 +406,8 @@ func presetModelsWarning(pr preset.Preset) string {
 		return "上游模型列表可能包含已下线模型；请以实际调用为准"
 	case "ark":
 		return "上游返回的是账号可见模型，不保证在 Coding Plan 套餐内；请以实际调用为准"
+	case "magpie":
+		return "模型列表由 magpie 当前配置的供应商决定；请以实际调用为准"
 	default:
 		return ""
 	}
@@ -681,6 +731,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		return
 	}
 	s.quota.Invalidate(instanceID)
+	s.magpieQuota.delete(instanceID)
 	s.audit(r, id.Username, "instance.update", instance.Name, "success")
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
@@ -720,6 +771,7 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusInternalServerError, "instance deleted but routing reload failed: "+err.Error())
 		return
 	}
+	s.magpieQuota.delete(instanceID)
 	s.audit(r, id.Username, "instance.delete", strconv.FormatInt(instanceID, 10), "success")
 	w.WriteHeader(http.StatusNoContent)
 }

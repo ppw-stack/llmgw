@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -243,6 +244,11 @@ func resolveTestEndpoints(presetID string, custom []config.Endpoint, allowPrivat
 		if !ok {
 			return nil, fmt.Errorf("unknown preset %q", presetID)
 		}
+		// A self-hosted preset's compiled URLs are only defaults: the form
+		// may carry the deployment's own address.
+		if pr.SelfHosted && len(custom) > 0 {
+			return validateTestEndpoints(custom, allowPrivate)
+		}
 		var out []config.Endpoint
 		if pr.OpenAIBaseURL != "" {
 			out = append(out, config.Endpoint{
@@ -259,9 +265,15 @@ func resolveTestEndpoints(presetID string, custom []config.Endpoint, allowPrivat
 		if len(out) == 0 {
 			return nil, fmt.Errorf("preset %q defines no endpoints", presetID)
 		}
-		return out, nil
+		return validateTestEndpoints(out, allowPrivate)
 	}
 
+	return validateTestEndpoints(custom, allowPrivate)
+}
+
+// validateTestEndpoints checks the protocol, uniqueness and reachability of a
+// set of endpoints before a connectivity or model-list query uses them.
+func validateTestEndpoints(custom []config.Endpoint, allowPrivate bool) ([]config.Endpoint, error) {
 	if len(custom) == 0 {
 		return nil, fmt.Errorf("at least one endpoint is required")
 	}
@@ -313,11 +325,19 @@ func (s *Server) connectivityTestClient() *http.Client {
 			if err != nil {
 				return nil, err
 			}
+			var dialErrs []error
 			for _, ip := range ips {
 				if !allowPrivate && config.BlockedAddress(ip) {
 					continue
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				dialErrs = append(dialErrs, fmt.Errorf("%s: %w", ip, err))
+			}
+			if len(dialErrs) > 0 {
+				return nil, fmt.Errorf("upstream host %q: all resolved addresses failed: %w", host, errors.Join(dialErrs...))
 			}
 			return nil, fmt.Errorf("upstream host %q resolves only to private or reserved addresses", host)
 		},

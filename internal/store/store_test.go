@@ -374,6 +374,21 @@ func TestInstanceAndModelCRUD(t *testing.T) {
 	if records[0].Preset != "minimax-mplan-global" || len(records[0].Endpoints) != 1 {
 		t.Fatalf("record = %+v", records[0])
 	}
+	// The single-record read decodes the same columns as the listing.
+	single, err := st.GetInstanceRecord(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.ID != records[0].ID || single.Name != records[0].Name ||
+		single.Preset != records[0].Preset || single.EncryptedKey != records[0].EncryptedKey ||
+		len(single.Endpoints) != 1 || single.Endpoints[0].BaseURL != "https://b/v1" ||
+		len(single.Models) != 1 || single.Models[0] != "glm-4.6" ||
+		!single.CreatedAt.Equal(records[0].CreatedAt) || !single.UpdatedAt.Equal(records[0].UpdatedAt) {
+		t.Fatalf("single = %+v, listed = %+v", single, records[0])
+	}
+	if _, err := st.GetInstanceRecord(rec.ID + 1000); err != ErrNotFound {
+		t.Fatalf("missing instance = %v", err)
+	}
 
 	modelRec, err := st.CreateModel(ModelSpec{
 		Name:     "glm-4.6",

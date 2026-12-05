@@ -152,6 +152,12 @@ export interface InstancePreset {
   openai_base_url: string;
   anthropic_base_url: string;
   models: string[];
+  /** 地址由部署位置决定，控制台允许填写/覆盖端点 */
+  self_hosted?: boolean;
+  /** 通常位于本机或内网，控制台默认勾选「允许指向内网 / 本机地址」 */
+  private_upstream?: boolean;
+  /** 模型由上游决定，不内置，需从上游拉取 */
+  dynamic_models?: boolean;
   /** 该预设的额度查询声明；没有则表示厂商不提供额度接口 */
   quota?: PresetQuota;
 }
@@ -201,6 +207,74 @@ export interface QuotaReport {
 /** GET /admin/api/quota 的响应 */
 export interface QuotaReports {
   reports: QuotaReport[] | null;
+}
+
+/** magpie 自己的调用统计 */
+export interface MagpieRouted {
+  calls?: number;
+  tokens?: number;
+  cache_read?: number;
+  cost?: number;
+}
+
+/** 某个额度窗口在 magpie 侧的统计 */
+export interface MagpieHolds {
+  tokens?: number;
+  cost?: number;
+  used?: number;
+  since?: string;
+  routed?: MagpieRouted;
+}
+
+/** magpie 账号的一个额度窗口 */
+export interface MagpieWindow {
+  name: string;
+  /** 已用百分比；纯文本窗口没有该字段 */
+  used?: number;
+  /** 剩余百分比 */
+  remaining?: number;
+  resets_at?: string;
+  /** 上游给出的展示文本，例如 “3297 / 5000000” */
+  display?: string;
+  amount?: number;
+  limit?: number;
+  unit?: string;
+  runs_out_at?: string;
+  runs_out?: number;
+  holds_why?: string;
+  /** 纯文本窗口，没有数字额度 */
+  text?: boolean;
+  holds?: MagpieHolds;
+}
+
+/** magpie 网关里的一个账号 */
+export interface MagpieAccount {
+  provider: string;
+  name: string;
+  kind?: string;
+  plan?: string;
+  user?: string;
+  balance?: string;
+  read_at?: string;
+  until?: string;
+  renew?: string;
+  windows: MagpieWindow[];
+}
+
+/** GET /admin/api/magpie/quotas 中单个 magpie 网关的额度 */
+export interface MagpieQuotaReport {
+  instance_id: number;
+  instance: string;
+  preset?: string;
+  supported: boolean;
+  accounts: MagpieAccount[];
+  fetched_at?: string;
+  error?: string;
+}
+
+/** GET /admin/api/magpie/quotas 的响应 */
+export interface MagpieQuotaReports {
+  reports: MagpieQuotaReport[] | null;
 }
 
 /** 候选接入点的一个时间窗口 */

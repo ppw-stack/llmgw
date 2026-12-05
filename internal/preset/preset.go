@@ -1,6 +1,10 @@
 // Package preset holds the built-in provider templates ("endpoints") that
 // ship with the gateway. They are compiled into the binary so a deployment
 // never has to hand-fill upstream base URLs and picks up fixes by upgrading.
+//
+// Most presets describe a vendor with fixed public base URLs. A self-hosted
+// preset (magpie) is the exception: its address depends on where the operator
+// runs it, so the compiled URL is only a default the console lets them change.
 package preset
 
 // QuotaSpec describes how to ask the vendor about the subscription quota of a
@@ -18,7 +22,7 @@ type QuotaSpec struct {
 	URL string `json:"url,omitempty"`
 }
 
-// Preset describes one built-in coding-plan provider. A custom provider is any
+// Preset describes one built-in provider template. A custom provider is any
 // provider that does not reference a preset.
 type Preset struct {
 	ID               string   `json:"id"`
@@ -37,6 +41,20 @@ type Preset struct {
 	// Quota is nil when the vendor does not expose a quota endpoint the
 	// gateway can read with the instance key alone.
 	Quota *QuotaSpec `json:"quota,omitempty"`
+	// SelfHosted marks a preset whose base URLs depend on the deployment.
+	// The compiled URLs are only defaults: the console asks the operator for
+	// the actual endpoints and accepts any valid address. A non-self-hosted
+	// preset keeps its compiled URLs and rejects custom endpoints.
+	SelfHosted bool `json:"self_hosted,omitempty"`
+	// PrivateUpstream marks a preset that usually lives on loopback or a
+	// private network. The console pre-selects allow_private_upstream for it;
+	// the backend still requires the flag to be set explicitly, so the
+	// private-address guard is never bypassed silently.
+	PrivateUpstream bool `json:"private_upstream,omitempty"`
+	// DynamicModels marks a preset whose model list is decided by the
+	// upstream. Its Models stay empty and the console fetches the list from
+	// the instance endpoint.
+	DynamicModels bool `json:"dynamic_models,omitempty"`
 }
 
 var all = []Preset{
@@ -116,6 +134,27 @@ var all = []Preset{
 		},
 		Quota: &QuotaSpec{Kind: "ark"},
 	},
+	// Magpie is a self-hosted gateway that pools several subscriptions behind
+	// one OpenAI/Anthropic-compatible address. It is not a vendor with a fixed
+	// host: the default is its local listener, and a Docker or LAN deployment
+	// uses a different address, so the instance endpoints stay editable.
+	//
+	// Its models are the `provider/model` (and `group/...`) names configured
+	// inside magpie, which the gateway cannot compile in; the console fetches
+	// them from /v1/models instead.
+	{
+		ID:               "magpie",
+		Family:           "magpie",
+		FamilyName:       "Magpie",
+		DefaultName:      "magpie",
+		DocsURL:          "https://github.com/yetone/magpie",
+		OpenAIBaseURL:    "http://127.0.0.1:3425/v1",
+		AnthropicBaseURL: "http://127.0.0.1:3425",
+		Models:           []string{},
+		SelfHosted:       true,
+		PrivateUpstream:  true,
+		DynamicModels:    true,
+	},
 }
 
 // Label is the display name of the preset: the family name, with the variant
@@ -132,7 +171,7 @@ func All() []Preset {
 	out := make([]Preset, len(all))
 	for i, p := range all {
 		out[i] = p
-		out[i].Models = append([]string(nil), p.Models...)
+		out[i].Models = append([]string{}, p.Models...)
 		out[i].Quota = copyQuota(p.Quota)
 	}
 	return out
@@ -152,7 +191,7 @@ func copyQuota(q *QuotaSpec) *QuotaSpec {
 func Lookup(id string) (Preset, bool) {
 	for _, p := range all {
 		if p.ID == id {
-			p.Models = append([]string(nil), p.Models...)
+			p.Models = append([]string{}, p.Models...)
 			p.Quota = copyQuota(p.Quota)
 			return p, true
 		}

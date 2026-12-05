@@ -41,6 +41,7 @@ instances:
   # 内置端点：端点地址由程序内置，升级自动更新
   # 国内用 minimax-mplan-cn，国际用 minimax-mplan-global（两者 Key 不通用）
   # 另外还有 opencode-go（OpenCode Go 订阅）、ark-coding-plan-cn（火山方舟 Coding Plan）
+  # 与 magpie（自托管聚合网关，地址需按部署填写，见下）
   - name: minimax-cn
     preset: minimax-mplan-cn
     api_key: "${MINIMAX_KEY}"
@@ -51,6 +52,18 @@ instances:
     preset: minimax-mplan-cn
     api_key: "${MINIMAX_KEY_BACKUP}"
     models: [MiniMax-M3.1-Flash]
+
+  # 自托管预设：magpie 的地址取决于部署位置，默认 127.0.0.1:3425。
+  # 模型名由 magpie 当前配置决定（通常是 provider/model），需从 /v1/models 拉取或手填。
+  # 指向本机/内网时必须显式打开 allow_private_upstream。
+  # - name: magpie
+  #   preset: magpie
+  #   api_key: "${MAGPIE_KEY}"
+  #   allow_private_upstream: true
+  #   endpoints:
+  #     - {protocol: openai, base_url: "http://127.0.0.1:3425/v1"}
+  #     - {protocol: anthropic, base_url: "http://127.0.0.1:3425"}
+  #   models: [deepseek/deepseek-chat]
 
   # 自定义端点：一个 Key + 1~2 个端点
   - name: glm
@@ -118,7 +131,12 @@ models:
   在控制台里新增第一个上游接入点即可；写错的模型（指向不存在的接入点）仍然拒绝启动。
 - 端点的 `base_url` 是上游的根：OpenAI 会拼 `/chat/completions`（通常以 `/v1` 结尾），Anthropic 会拼 `/v1/messages`（不要带 `/v1`）。
 - 自定义接入点至少填一个端点；只填一个就只开放对应协议。
-- 内置端点（`preset`）不能再填端点；地址由程序内置目录提供。
+- 内置端点（`preset`）默认不能再填端点；地址由程序内置目录提供。例外是自托管预设
+  `magpie`：它编译的 `127.0.0.1:3425` 只是默认值，部署在容器或内网时用 `endpoints`
+  覆盖成实际可达地址；模型由 magpie 自己决定，`models` 必须手填（或在控制台从
+  `/v1/models` 拉取）。
+- 指向 loopback / 内网 / 云元数据地址的端点默认被拒绝；自托管预设同样需要显式
+  `allow_private_upstream: true`，后端不会因为选了 preset 就静默放行。
 - 模型名全局唯一，重复会**拒绝启动**。
 - 接入点的 `models` 必填；每个候选的 `upstream` 必须被该候选接入点声明，否则拒绝启动。
 - `priority` 数字越小越优先；上游返回 5xx / 429 / 超时时自动切到下一个候选，4xx 不切换。

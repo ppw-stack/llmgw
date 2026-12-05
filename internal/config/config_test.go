@@ -220,6 +220,116 @@ providers:
 	}
 }
 
+// TestSelfHostedPresetAcceptsCustomEndpoints checks that a self-hosted preset
+// (magpie) lets the operator point the instance at its actual deployment
+// instead of the compiled loopback default.
+func TestSelfHostedPresetAcceptsCustomEndpoints(t *testing.T) {
+	t.Parallel()
+	body := `
+server:
+  addr: ":0"
+database:
+  path: "/tmp/x.db"
+instances:
+  - name: magpie
+    preset: magpie
+    api_key: "k"
+    allow_private_upstream: true
+    endpoints:
+      - {protocol: openai, base_url: "http://192.168.1.10:3425/v1"}
+      - {protocol: anthropic, base_url: "http://192.168.1.10:3425"}
+    models: [deepseek/deepseek-chat]
+models:
+  - name: deepseek-chat
+    instances:
+      - {name: magpie, upstream: deepseek/deepseek-chat}
+`
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eps := cfg.Instances[0].Endpoints
+	if len(eps) != 2 || eps[0].BaseURL != "http://192.168.1.10:3425/v1" ||
+		eps[1].BaseURL != "http://192.168.1.10:3425" {
+		t.Fatalf("endpoints = %+v", eps)
+	}
+}
+
+// TestSelfHostedPresetDefaultsToLoopback checks that leaving the endpoints out
+// keeps the compiled default.
+func TestSelfHostedPresetDefaultsToLoopback(t *testing.T) {
+	t.Parallel()
+	body := `
+server:
+  addr: ":0"
+database:
+  path: "/tmp/x.db"
+instances:
+  - name: magpie
+    preset: magpie
+    api_key: "k"
+    allow_private_upstream: true
+    models: [deepseek/deepseek-chat]
+`
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eps := cfg.Instances[0].Endpoints
+	if len(eps) != 2 || eps[0].BaseURL != "http://127.0.0.1:3425/v1" ||
+		eps[1].BaseURL != "http://127.0.0.1:3425" {
+		t.Fatalf("endpoints = %+v", eps)
+	}
+}
+
+// TestSelfHostedPresetRequiresPrivateOptIn keeps the SSRF guard explicit: the
+// loopback default is rejected until the instance opts in.
+func TestSelfHostedPresetRequiresPrivateOptIn(t *testing.T) {
+	t.Parallel()
+	body := `
+server:
+  addr: ":0"
+database:
+  path: "/tmp/x.db"
+instances:
+  - name: magpie
+    preset: magpie
+    api_key: "k"
+    models: [deepseek/deepseek-chat]
+`
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "allow_private_upstream") {
+		t.Fatalf("expected private-address error, got %v", err)
+	}
+}
+
+func TestPresetModelsEndpointFromEndpoints(t *testing.T) {
+	t.Parallel()
+	endpoint, protocol, err := PresetModelsEndpointFromEndpoints([]Endpoint{
+		{Protocol: ProtocolOpenAI, BaseURL: "http://127.0.0.1:3425/v1/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protocol != ProtocolOpenAI || endpoint != "http://127.0.0.1:3425/v1/models" {
+		t.Fatalf("openai = %q %q", protocol, endpoint)
+	}
+
+	endpoint, protocol, err = PresetModelsEndpointFromEndpoints([]Endpoint{
+		{Protocol: ProtocolAnthropic, BaseURL: "http://127.0.0.1:3425/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protocol != ProtocolAnthropic || endpoint != "http://127.0.0.1:3425/v1/models" {
+		t.Fatalf("anthropic = %q %q", protocol, endpoint)
+	}
+
+	if _, _, err := PresetModelsEndpointFromEndpoints(nil); err == nil {
+		t.Fatal("expected an error for an empty endpoint list")
+	}
+}
+
 func TestUnknownPresetRejected(t *testing.T) {
 	body := strings.Replace(minimal,
 		`    api_key: "k"`, "    preset: nope\n    api_key: \"k\"", 1)

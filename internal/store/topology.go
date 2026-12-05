@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -93,55 +94,85 @@ func (s *Store) CountInstances() (int, error) {
 	return n, err
 }
 
+// instanceRecordColumns lists the columns of an instance read, in the order
+// scanInstanceRecord expects them.
+const instanceRecordColumns = `id, name, preset, key_enc, quota_cred_enc, endpoints_json, models_json,
+	allow_private, session_header, failover_statuses_json, proxy_url_enc, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
+
+// rowScanner is satisfied by *sql.Row and *sql.Rows.
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
 func (s *Store) ListInstanceRecords() ([]InstanceRecord, error) {
-	rows, err := s.db.Query(`SELECT id, name, preset, key_enc, quota_cred_enc, endpoints_json, models_json,
-		allow_private, session_header, failover_statuses_json, proxy_url_enc, max_fails, cooldown_secs, timeout_secs, created_at, updated_at
-		FROM instances ORDER BY id`)
+	rows, err := s.db.Query(`SELECT ` + instanceRecordColumns + ` FROM instances ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []InstanceRecord
 	for rows.Next() {
-		var (
-			rec          InstanceRecord
-			endpoints    string
-			models       string
-			allowPrivate int
-			statuses     string
-			created      string
-			updated      string
-		)
-		if err := rows.Scan(&rec.ID, &rec.Name, &rec.Preset, &rec.EncryptedKey, &rec.EncryptedQuotaCredential,
-			&endpoints, &models, &allowPrivate, &rec.SessionHeader, &statuses, &rec.EncryptedProxyURL,
-			&rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs,
-			&created, &updated); err != nil {
+		rec, err := scanInstanceRecord(rows)
+		if err != nil {
 			return nil, err
 		}
-		rec.AllowPrivateUpstream = allowPrivate != 0
-		if endpoints != "" {
-			if err := json.Unmarshal([]byte(endpoints), &rec.Endpoints); err != nil {
-				return nil, fmt.Errorf("instance %q: bad endpoints: %w", rec.Name, err)
-			}
-		}
-		if models != "" {
-			if err := json.Unmarshal([]byte(models), &rec.Models); err != nil {
-				return nil, fmt.Errorf("instance %q: bad models: %w", rec.Name, err)
-			}
-		}
-		if statuses != "" {
-			if err := json.Unmarshal([]byte(statuses), &rec.FailoverStatuses); err != nil {
-				return nil, fmt.Errorf("instance %q: bad failover statuses: %w", rec.Name, err)
-			}
-		}
-		rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
-		rec.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// GetInstanceRecord returns the stored form of one instance, or ErrNotFound.
+// Callers that already know the id use it instead of scanning every instance.
+func (s *Store) GetInstanceRecord(id int64) (*InstanceRecord, error) {
+	rec, err := scanInstanceRecord(s.db.QueryRow(`SELECT `+instanceRecordColumns+` FROM instances WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// scanInstanceRecord decodes one instance row, including its JSON columns.
+func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
+	var (
+		rec          InstanceRecord
+		endpoints    string
+		models       string
+		allowPrivate int
+		statuses     string
+		created      string
+		updated      string
+	)
+	if err := row.Scan(&rec.ID, &rec.Name, &rec.Preset, &rec.EncryptedKey, &rec.EncryptedQuotaCredential,
+		&endpoints, &models, &allowPrivate, &rec.SessionHeader, &statuses, &rec.EncryptedProxyURL,
+		&rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs,
+		&created, &updated); err != nil {
+		return InstanceRecord{}, err
+	}
+	rec.AllowPrivateUpstream = allowPrivate != 0
+	if endpoints != "" {
+		if err := json.Unmarshal([]byte(endpoints), &rec.Endpoints); err != nil {
+			return InstanceRecord{}, fmt.Errorf("instance %q: bad endpoints: %w", rec.Name, err)
+		}
+	}
+	if models != "" {
+		if err := json.Unmarshal([]byte(models), &rec.Models); err != nil {
+			return InstanceRecord{}, fmt.Errorf("instance %q: bad models: %w", rec.Name, err)
+		}
+	}
+	if statuses != "" {
+		if err := json.Unmarshal([]byte(statuses), &rec.FailoverStatuses); err != nil {
+			return InstanceRecord{}, fmt.Errorf("instance %q: bad failover statuses: %w", rec.Name, err)
+		}
+	}
+	rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	rec.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	return rec, nil
 }
 
 // CreateInstance stores an instance and returns the stored record.

@@ -364,9 +364,10 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if in.AllowPrivateUpstream {
 		ctx = context.WithValue(ctx, instanceTestAllowPrivateKey{}, true)
 	}
-	client := s.connectivityTestClient()
+	client := *s.connectivityTestClient()
+	client.CheckRedirect = nil
 	defer client.CloseIdleConnections()
-	models, err := discovery.Fetch(ctx, client, endpoint, protocol, apiKey)
+	models, err := discovery.Fetch(ctx, &client, endpoint, protocol, apiKey)
 	if err != nil {
 		s.log.Warn("query preset model list", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", netproxy.SanitizeError(err, proxyURL))

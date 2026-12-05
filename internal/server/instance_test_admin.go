@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -324,11 +325,19 @@ func (s *Server) connectivityTestClient() *http.Client {
 			if err != nil {
 				return nil, err
 			}
+			var dialErrs []error
 			for _, ip := range ips {
 				if !allowPrivate && config.BlockedAddress(ip) {
 					continue
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				dialErrs = append(dialErrs, fmt.Errorf("%s: %w", ip, err))
+			}
+			if len(dialErrs) > 0 {
+				return nil, fmt.Errorf("upstream host %q: all resolved addresses failed: %w", host, errors.Join(dialErrs...))
 			}
 			return nil, fmt.Errorf("upstream host %q resolves only to private or reserved addresses", host)
 		},

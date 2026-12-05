@@ -674,6 +674,7 @@ func TestPresetModelsRefusesPrivateDNSWithoutOptIn(t *testing.T) {
 	gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"}, nil)
 	srv.forwarder.SetBlockPrivate(true)
 
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie-key")
 	var hits atomic.Int32
 	magpie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -685,8 +686,8 @@ func TestPresetModelsRefusesPrivateDNSWithoutOptIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := fmt.Sprintf(`{"preset":"magpie","api_key":"sk-test","allow_private_upstream":%t,
-		"endpoints":[{"protocol":"openai","base_url":"http://magpie.lan:%s/v1"}]}`, false, port)
+	body := fmt.Sprintf(`{"preset":"magpie","api_key":"%s","allow_private_upstream":%t,
+		"endpoints":[{"protocol":"openai","base_url":"http://magpie.lan:%s/v1"}]}`, apiKey, false, port)
 
 	refused := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
 	defer refused.Body.Close()
@@ -705,8 +706,8 @@ func TestPresetModelsRefusesPrivateDNSWithoutOptIn(t *testing.T) {
 	}
 
 	// The explicit opt-in lifts the guard for this one query.
-	body = fmt.Sprintf(`{"preset":"magpie","api_key":"sk-test","allow_private_upstream":%t,
-		"endpoints":[{"protocol":"openai","base_url":"http://magpie.lan:%s/v1"}]}`, true, port)
+	body = fmt.Sprintf(`{"preset":"magpie","api_key":"%s","allow_private_upstream":%t,
+		"endpoints":[{"protocol":"openai","base_url":"http://magpie.lan:%s/v1"}]}`, apiKey, true, port)
 	allowed := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
 	defer allowed.Body.Close()
 	view = presetModelsView{}

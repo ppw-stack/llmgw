@@ -19,7 +19,7 @@
 | 上游 401/403 原样透传 | 4xx 自动重试 |
 | 请求日志、token 统计 | 多租户、计费、在线支付 |
 | 配置热更新 | MCP、RAG、护栏 |
-| Web 控制台：概览 / 上游接入点 / 模型 / Key / 日志 / 接入说明 | Kubernetes Operator |
+| Web 控制台：概览 / 上游接入点 / 模型 / Key / 日志 / Magpie 额度 / 接入说明 | Kubernetes Operator |
 | Prometheus 指标、结构化日志 | |
 ## 快速开始
 
@@ -195,6 +195,7 @@ models:
 - 内置端点 `ark-coding-plan-cn`（火山方舟 Coding Plan，<https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview>）：只有 `/api/coding` 系列的地址才扣套餐额度，用 `/api/v3` 不扣额度而是另外计费；额度也只在编程 / Agent 类工具里生效。
 - 内置端点 `magpie`（Magpie 自托管聚合网关，<https://github.com/yetone/magpie>）：默认地址 `127.0.0.1:3425`，但地址随部署位置变化，控制台允许改成内网/公网地址；模型名由 magpie 当前配置的供应商决定（通常是 `provider/model` 或 `group/<name>`），需从 `/v1/models` 拉取。指向本机或内网时必须显式打开 `allow_private_upstream`。
 - 套餐额度：OpenCode Go 与 MiniMax 编码套餐的接入点会在卡片上显示 5 小时 / 每周（MiniMax 无月度窗口）的已用百分比与重置倒计时；火山方舟 Coding Plan 显示 5 小时 / 每周 / 每月，但它的套餐额度只在账号管控面上，需要在接入点上额外填一组火山引擎 **Access Key ID + Secret Access Key**（推理用的 API Key 读不到额度）。
+- Magpie 账号额度：控制台「Magpie 额度」页读取 magpie 自己的 `/v1/magpie/quotas`，按账号展示套餐、积分、模型额度窗口；默认读取 `preset: magpie` 的接入点，也可以在页面右上角选择已有的自定义 magpie 网关。
 
 ## 管理 API
 
@@ -215,6 +216,7 @@ curl -b cookies.txt localhost:8080/admin/api/models
 curl -b cookies.txt "localhost:8080/admin/api/logs?limit=20"
 curl -b cookies.txt "localhost:8080/admin/api/usage?days=7"
 curl -b cookies.txt localhost:8080/admin/api/quota
+curl -b cookies.txt localhost:8080/admin/api/magpie/quotas
 curl -b cookies.txt "localhost:8080/admin/api/audit?limit=20"
 ```
 
@@ -240,7 +242,7 @@ internal/config/      YAML 解析、校验、${ENV} 展开
 internal/ingress/     路径归一化、协议判定、模型/流式元数据解析
 internal/router/      查表路由与快照
 internal/preset/      内置端点目录（MiniMax 编码套餐等）
-internal/quota/       内置端点的套餐额度查询（5 小时 / 每周 / 每月窗口）
+internal/quota/       内置端点的套餐额度查询与 magpie 账号额度解析
 internal/transport/   转发、SSE 透传、usage 嗅探、错误分类
 internal/store/       SQLite、异步日志、用量查询
 internal/auth/        网关 Key 生成、密码哈希、会话令牌

@@ -726,6 +726,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		return
 	}
 	s.quota.Invalidate(instanceID)
+	s.magpieQuota.delete(instanceID)
 	s.audit(r, id.Username, "instance.update", instance.Name, "success")
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
@@ -765,6 +766,7 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusInternalServerError, "instance deleted but routing reload failed: "+err.Error())
 		return
 	}
+	s.magpieQuota.delete(instanceID)
 	s.audit(r, id.Username, "instance.delete", strconv.FormatInt(instanceID, 10), "success")
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -83,6 +83,7 @@ type Server struct {
 	keyLimiter   *keyLimiter
 	loginSem     chan struct{}
 	quota        *quota.Service
+	magpieQuota  *magpieQuotaCache
 	alert        *alert.Notifier
 }
 
@@ -132,6 +133,7 @@ func New(o Options) (*Server, error) {
 		keyLimiter:     newKeyLimiter(o.KeyRPM, o.KeyMaxConcurrent),
 		loginSem:       make(chan struct{}, 4),
 		quota:          quotaService,
+		magpieQuota:    newMagpieQuotaCache(),
 		alert:          o.Alert,
 	}
 	s.SetMetricsToken(o.MetricsToken)

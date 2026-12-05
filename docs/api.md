@@ -622,7 +622,7 @@ GET /admin/api/usage?days=7
 
 ## 套餐额度
 
-内置端点如果厂商提供额度接口，网关会用该接入点的上游 Key 查询套餐的额度窗口，控制台在「上游接入点」卡片上直接显示。
+内置端点如果厂商提供额度接口，网关会用该接入点的上游 Key 查询套餐的额度窗口，控制台在「上游接入点」卡片上直接显示。Magpie 的账号额度结构不同，单独走 `/admin/api/magpie/quotas`，见下文。
 
 ```
 GET /admin/api/quota
@@ -678,6 +678,62 @@ POST /admin/api/instances
 
 - 提交后只写不读：列表与详情里的 `quota_credential` 只有 `access_key_id` 与 `secret_hint`（末四位掩码）。
 - 编辑时不带这个字段表示保留原凭证；带上就整组替换。
+
+### Magpie 账号额度
+
+Magpie 的额度不是固定窗口，而是网关里每个账号自己的套餐 / 积分窗口。控制台的「Magpie 额度」页走独立接口，不会混进上面的 `/admin/api/quota`。
+
+```
+GET /admin/api/magpie/quotas
+GET /admin/api/magpie/quotas?instance=7
+GET /admin/api/magpie/quotas?refresh=1
+
+200 {
+  "reports": [
+    {
+      "instance_id": 7,
+      "instance": "magpie",
+      "preset": "magpie",
+      "supported": true,
+      "fetched_at": "2026-12-06T01:16:49Z",
+      "accounts": [
+        {
+          "provider": "zcode",
+          "name": "ZCode",
+          "kind": "subscription",
+          "plan": "ZCode Start Plan",
+          "user": "lwbmzq25",
+          "read_at": "2026-12-06T01:16:48+08:00",
+          "until": "2026-12-10T15:59:59Z",
+          "renew": "off",
+          "windows": [
+            {
+              "name": "GLM-5.3-Flash",
+              "used": 0.06594,
+              "remaining": 99.93406,
+              "resets_at": "2026-12-06T15:59:59Z",
+              "display": "3297 / 5000000",
+              "amount": 3297,
+              "limit": 5000000,
+              "holds_why": "low",
+              "holds": {
+                "routed": {"calls": 153, "tokens": 1401465, "cache_read": 9371264, "cost": 1.88}
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- 默认只读取使用 `preset: magpie` 的接入点；`instance` 可以显式指定任意接入点，用于兼容创建预设之前就存在的自定义 magpie 接入点。
+- `refresh=1` 绕过服务端 60 秒缓存，控制台手动刷新时使用。
+- 结果按接入点缓存 60 秒；单个接入点失败只写在自己的 `error` 里，不影响其它接入点。
+- `used` / `remaining` 是百分比（0–100）；`display`、`amount` / `limit`、`unit` 是上游原始数值；`text: true` 表示纯文本窗口（例如每日签到状态），没有数字额度。
+- 上游地址只在接入点自己的 `endpoints` 里取：OpenAI 地址 `.../v1` 与 Anthropic 地址 `...` 都会拼成 `/v1/magpie/quotas`。指向本机 / 内网仍要求该接入点显式 `allow_private_upstream: true`。
+- Magpie 网关 Key 只用于向该接入点自己的地址发只读请求，不会出现在响应或日志里。
 
 ## 健康与指标
 

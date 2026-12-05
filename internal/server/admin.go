@@ -90,6 +90,8 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		s.adminUsage(w, r)
 	case path == "/quota":
 		s.adminQuota(w, r)
+	case path == "/magpie/quotas":
+		s.adminMagpieQuotas(w, r)
 	default:
 		writeAdminError(w, http.StatusNotFound, "unknown admin endpoint")
 	}

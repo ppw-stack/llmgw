@@ -28,7 +28,8 @@ export type IconName =
   | 'search'
   | 'activity'
   | 'layers'
-  | 'spark';
+  | 'spark'
+  | 'quota';
 
 withDefaults(
   defineProps<{
@@ -186,6 +187,11 @@ withDefaults(
     </template>
     <template v-else-if="name === 'spark'">
       <path d="m12 3 2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z" />
+    </template>
+    <template v-else-if="name === 'quota'">
+      <path d="M4 18a8 8 0 1 1 16 0" />
+      <path d="M12 18l4-5" />
+      <circle cx="12" cy="18" r="1.4" />
     </template>
   </svg>
 </template>

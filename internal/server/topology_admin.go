@@ -294,7 +294,7 @@ func presetModelsEndpointFor(pr preset.Preset, endpoints []endpointInput, allowP
 	}
 	resolved, err := resolveTestEndpoints(pr.ID, raw, allowPrivate)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("resolve preset %q endpoints: %w", pr.ID, err)
 	}
 	return config.PresetModelsEndpointFromEndpoints(resolved)
 }
@@ -348,7 +348,7 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Error("resolve preset model list endpoint", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", err)
-		writeAdminError(w, http.StatusBadRequest, err.Error())
+		writeAdminError(w, http.StatusBadRequest, "invalid preset endpoints or private upstream not allowed")
 		return
 	}
 

@@ -582,12 +582,14 @@ func TestModelRejectsAnUndeclaredUpstream(t *testing.T) {
 // operator supplies the deployment address, the instance keeps it, and the
 // model-list query targets that address instead of the compiled loopback one.
 func TestMagpiePresetInstance(t *testing.T) {
+	t.Parallel()
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie-key")
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		if got := r.Header.Get("Authorization"); got != "Bearer magpie-key" {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+apiKey {
 			t.Errorf("authorization = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -599,7 +601,7 @@ func TestMagpiePresetInstance(t *testing.T) {
 	defer srv.Close()
 
 	base := srv.URL + "/v1"
-	createBody := `{"name":"magpie","preset":"magpie","api_key":"magpie-key",
+	createBody := `{"name":"magpie","preset":"magpie","api_key":"` + apiKey + `",
 	  "allow_private_upstream":true,
 	  "endpoints":[{"protocol":"openai","base_url":"` + base + `"}],
 	  "models":["deepseek/deepseek-chat"]}`
@@ -619,7 +621,7 @@ func TestMagpiePresetInstance(t *testing.T) {
 
 	// The model list is fetched from the submitted address.
 	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		`{"preset":"magpie","api_key":"magpie-key","allow_private_upstream":true,
+		`{"preset":"magpie","api_key":"`+apiKey+`","allow_private_upstream":true,
 		  "endpoints":[{"protocol":"openai","base_url":"`+base+`"}]}`)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -643,6 +645,7 @@ func TestMagpiePresetInstance(t *testing.T) {
 // TestMagpiePresetRequiresPrivateOptIn keeps the admin API from silently
 // accepting the compiled loopback default.
 func TestMagpiePresetRequiresPrivateOptIn(t *testing.T) {
+	t.Parallel()
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
 		`{"name":"magpie","preset":"magpie","api_key":"k",

@@ -251,7 +251,6 @@ function accountKey(account: MagpieAccount, index: number): string {
 }
 
 onMounted(async () => {
-  await Promise.all([loadInstances(), load()]);
   pollTimer = window.setInterval(() => {
     // 页面在后台时不打扰 magpie。
     if (document.visibilityState === 'visible') {
@@ -262,6 +261,7 @@ onMounted(async () => {
     now.value = Date.now();
   }, TICK_MS);
   document.addEventListener('visibilitychange', onVisibilityChange);
+  await Promise.all([loadInstances(), load()]);
 });
 
 onUnmounted(() => {

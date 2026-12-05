@@ -115,7 +115,7 @@ func (s *Server) adminMagpieQuotas(w http.ResponseWriter, r *http.Request) {
 	instanceParam := strings.TrimSpace(r.URL.Query().Get("instance"))
 	refresh := r.URL.Query().Get("refresh") == "1"
 
-	targets, err := s.magpieQuotaTargets(instanceParam)
+	targets, err := s.magpieQuotaTargets(r.Context(), instanceParam)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errMagpieInstanceNotFound) {
@@ -145,7 +145,7 @@ func (s *Server) adminMagpieQuotas(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, magpieQuotaResponse{Reports: reports})
 }
 
-func (s *Server) magpieQuotaTargets(instanceParam string) ([]magpieQuotaTarget, error) {
+func (s *Server) magpieQuotaTargets(ctx context.Context, instanceParam string) ([]magpieQuotaTarget, error) {
 	records, err := s.store.ListInstanceRecords()
 	if err != nil {
 		return nil, fmt.Errorf("list instances: %w", err)
@@ -155,7 +155,7 @@ func (s *Server) magpieQuotaTargets(instanceParam string) ([]magpieQuotaTarget, 
 	if instanceParam != "" {
 		id, err := strconv.ParseInt(instanceParam, 10, 64)
 		if err != nil {
-			return nil, errors.New("instance must be a number")
+			return nil, fmt.Errorf("instance must be a number: %w", err)
 		}
 		found := false
 		for _, rec := range records {
@@ -197,8 +197,10 @@ func (s *Server) magpieQuotaTargets(instanceParam string) ([]magpieQuotaTarget, 
 			if err != nil {
 				// The console sees a generic message; the real reason has to
 				// reach the server log.
-				s.log.Error("decrypt proxy url for magpie quota", "instance_id", rec.ID,
-					"instance", rec.Name, "err", err)
+				s.log.ErrorContext(ctx, "decrypt proxy url for magpie quota",
+					"method", http.MethodGet, "path", "/admin/api/magpie/quotas",
+					"request_id", requestIDFromContext(ctx),
+					"instance_id", rec.ID, "instance", rec.Name, "err", err)
 				target.Err = "无法解密代理配置"
 			} else {
 				target.ProxyURL = proxyURL
@@ -242,6 +244,33 @@ func (s *Server) magpieQuotaReport(parent context.Context, client *http.Client, 
 
 	unlock := s.magpieQuota.lock(target.ID)
 	defer unlock()
+
+	// The target was built before the per-instance lock was taken. An
+	// instance update or delete may have invalidated the cache in between, so
+	// re-read it here. Otherwise this query would fetch with stale credentials
+	// and write the stale result back into the cache.
+	current, err := s.magpieQuotaTargets(parent, strconv.FormatInt(target.ID, 10))
+	if err != nil {
+		report.Error = err.Error()
+		return report
+	}
+	if len(current) == 0 {
+		report.Error = errMagpieInstanceNotFound.Error()
+		return report
+	}
+	target = current[0]
+	report.InstanceID = target.ID
+	report.Instance = target.Name
+	report.Preset = target.Preset
+	if target.Err != "" {
+		report.Error = target.Err
+		return report
+	}
+	if strings.TrimSpace(target.APIKey) == "" {
+		report.Error = "未配置上游 API Key"
+		return report
+	}
+
 	// Another caller may have filled the cache while this one waited.
 	if cached, ok := s.magpieQuota.get(target.ID); ok {
 		return cached
@@ -275,6 +304,12 @@ func (s *Server) magpieQuotaReport(parent context.Context, client *http.Client, 
 	accounts, err := quota.FetchMagpie(ctx, client, endpoint, target.APIKey)
 	report.FetchedAt = time.Now().UTC().Format(time.RFC3339)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			// A caller that went away must not leave a cancellation error in
+			// the cache for the next poll.
+			report.Error = "查询 magpie 额度已取消"
+			return report
+		}
 		report.Error = describeMagpieError(err, proxyURL)
 	} else {
 		report.Accounts = accounts
@@ -295,6 +330,9 @@ func describeMagpieError(err error, proxyURL *url.URL) string {
 			return "该地址没有 magpie 额度接口"
 		}
 		return fmt.Sprintf("magpie 返回 %d：%s", httpErr.Status, httpErr.Detail)
+	}
+	if errors.Is(err, context.Canceled) {
+		return "查询 magpie 额度已取消"
 	}
 	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
 		return "查询 magpie 额度超时"

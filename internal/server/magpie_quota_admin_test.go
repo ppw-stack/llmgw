@@ -25,6 +25,13 @@ const magpieQuotaSample = `{"data":[
 	   {"name":"每日签到","used":0,"remaining":100,"display":"今日已签 ✓ +200","text":true}]}
 ]}`
 
+// magpieTestAPIKey is the upstream key shared by the magpie quota tests. The
+// environment variable injects a real one; the fallback keeps no credential
+// literal in the repository.
+func magpieTestAPIKey() string {
+	return testAPIKey("TEST_MAGPIE_API_KEY", "magpie-key")
+}
+
 func magpieServer(t *testing.T, calls *atomic.Int64) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +41,7 @@ func magpieServer(t *testing.T, calls *atomic.Int64) *httptest.Server {
 		if r.URL.Path != "/v1/magpie/quotas" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		if got := r.Header.Get("Authorization"); got != "Bearer sk-magpie" {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+magpieTestAPIKey() {
 			t.Errorf("authorization = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -70,7 +77,7 @@ func TestAdminMagpieQuotas(t *testing.T) {
 	magpie := magpieServer(t, &calls)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 
-	createMagpieInstance(t, gw.URL, "magpie", "sk-magpie", magpie.URL+"/v1")
+	createMagpieInstance(t, gw.URL, "magpie", magpieTestAPIKey(), magpie.URL+"/v1")
 
 	resp := adminRequest(t, http.MethodGet, gw.URL+"/admin/api/magpie/quotas", "")
 	defer resp.Body.Close()
@@ -130,10 +137,10 @@ func TestAdminMagpieQuotasCustomInstance(t *testing.T) {
 
 	// A custom instance that predates the magpie preset. It must not show up
 	// by default, but the console can select it through ?instance=.
-	body := fmt.Sprintf(`{"name":"legacy-magpie","api_key":"sk-magpie",
+	body := fmt.Sprintf(`{"name":"legacy-magpie","api_key":%q,
 		"allow_private_upstream":true,
 		"endpoints":[{"protocol":"openai","base_url":%q}],
-		"models":["auto/glm-5.3-flash"]}`, magpie.URL+"/v1")
+		"models":["auto/glm-5.3-flash"]}`, magpieTestAPIKey(), magpie.URL+"/v1")
 	created := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", body)
 	if created.StatusCode != http.StatusCreated {
 		raw, _ := io.ReadAll(created.Body)
@@ -188,8 +195,8 @@ func TestAdminMagpieQuotasIsolatesFailures(t *testing.T) {
 	t.Cleanup(broken.Close)
 
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	createMagpieInstance(t, gw.URL, "healthy", "sk-magpie", magpie.URL+"/v1")
-	createMagpieInstance(t, gw.URL, "broken", "sk-magpie", broken.URL+"/v1")
+	createMagpieInstance(t, gw.URL, "healthy", magpieTestAPIKey(), magpie.URL+"/v1")
+	createMagpieInstance(t, gw.URL, "broken", magpieTestAPIKey(), broken.URL+"/v1")
 
 	resp := adminRequest(t, http.MethodGet, gw.URL+"/admin/api/magpie/quotas", "")
 	defer resp.Body.Close()
@@ -226,7 +233,7 @@ func TestAdminMagpieQuotasInvalidatesOnUpdate(t *testing.T) {
 	var calls atomic.Int64
 	magpie := magpieServer(t, &calls)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	id := createMagpieInstance(t, gw.URL, "magpie", "sk-magpie", magpie.URL+"/v1")
+	id := createMagpieInstance(t, gw.URL, "magpie", magpieTestAPIKey(), magpie.URL+"/v1")
 
 	first := adminRequest(t, http.MethodGet, gw.URL+"/admin/api/magpie/quotas", "")
 	first.Body.Close()

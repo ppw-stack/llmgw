@@ -224,6 +224,7 @@ providers:
 // (magpie) lets the operator point the instance at its actual deployment
 // instead of the compiled loopback default.
 func TestSelfHostedPresetAcceptsCustomEndpoints(t *testing.T) {
+	t.Parallel()
 	body := `
 server:
   addr: ":0"
@@ -257,6 +258,7 @@ models:
 // TestSelfHostedPresetDefaultsToLoopback checks that leaving the endpoints out
 // keeps the compiled default.
 func TestSelfHostedPresetDefaultsToLoopback(t *testing.T) {
+	t.Parallel()
 	body := `
 server:
   addr: ":0"
@@ -283,6 +285,7 @@ instances:
 // TestSelfHostedPresetRequiresPrivateOptIn keeps the SSRF guard explicit: the
 // loopback default is rejected until the instance opts in.
 func TestSelfHostedPresetRequiresPrivateOptIn(t *testing.T) {
+	t.Parallel()
 	body := `
 server:
   addr: ":0"
@@ -301,6 +304,7 @@ instances:
 }
 
 func TestPresetModelsEndpointFromEndpoints(t *testing.T) {
+	t.Parallel()
 	endpoint, protocol, err := PresetModelsEndpointFromEndpoints([]Endpoint{
 		{Protocol: ProtocolOpenAI, BaseURL: "http://127.0.0.1:3425/v1/"},
 	})

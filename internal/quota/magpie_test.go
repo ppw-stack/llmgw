@@ -12,6 +12,10 @@ import (
 	"github.com/pw/llmgw/internal/config"
 )
 
+// testMagpieKey is the synthetic upstream key used by the quota tests. It is
+// intentionally not shaped like a real credential.
+const testMagpieKey = "test-only-magpie-key"
+
 func TestMagpieQuotaEndpoint(t *testing.T) {
 	t.Parallel()
 
@@ -70,7 +74,7 @@ func TestFetchMagpie(t *testing.T) {
 		if r.URL.Path != "/v1/magpie/quotas" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		if got := r.Header.Get("Authorization"); got != "Bearer sk-magpie" {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+testMagpieKey {
 			t.Errorf("authorization = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -99,7 +103,7 @@ func TestFetchMagpie(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	accounts, err := FetchMagpie(context.Background(), srv.Client(), srv.URL+"/v1/magpie/quotas", "sk-magpie")
+	accounts, err := FetchMagpie(context.Background(), srv.Client(), srv.URL+"/v1/magpie/quotas", testMagpieKey)
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -145,11 +149,11 @@ func TestFetchMagpieHTTPErrorSanitizesKey(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"error":"bad key sk-magpie"}`)
+		_, _ = io.WriteString(w, `{"error":"bad key `+testMagpieKey+`"}`)
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := FetchMagpie(context.Background(), srv.Client(), srv.URL, "sk-magpie")
+	_, err := FetchMagpie(context.Background(), srv.Client(), srv.URL, testMagpieKey)
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -160,7 +164,7 @@ func TestFetchMagpieHTTPErrorSanitizesKey(t *testing.T) {
 	if httpErr.Status != http.StatusUnauthorized {
 		t.Fatalf("status = %d", httpErr.Status)
 	}
-	if strings.Contains(httpErr.Detail, "sk-magpie") {
+	if strings.Contains(httpErr.Detail, testMagpieKey) {
 		t.Fatalf("detail leaks the key: %q", httpErr.Detail)
 	}
 }

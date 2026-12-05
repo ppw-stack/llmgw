@@ -361,7 +361,11 @@ func validRequestID(v string) string {
 }
 
 func requestID(r *http.Request) string {
-	if v, ok := r.Context().Value(requestIDKey{}).(string); ok {
+	return requestIDFromContext(r.Context())
+}
+
+func requestIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(requestIDKey{}).(string); ok {
 		return v
 	}
 	return ""

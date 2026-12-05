@@ -152,6 +152,12 @@ export interface InstancePreset {
   openai_base_url: string;
   anthropic_base_url: string;
   models: string[];
+  /** 地址由部署位置决定，控制台允许填写/覆盖端点 */
+  self_hosted?: boolean;
+  /** 通常位于本机或内网，控制台默认勾选「允许指向内网 / 本机地址」 */
+  private_upstream?: boolean;
+  /** 模型由上游决定，不内置，需从上游拉取 */
+  dynamic_models?: boolean;
   /** 该预设的额度查询声明；没有则表示厂商不提供额度接口 */
   quota?: PresetQuota;
 }

@@ -56,7 +56,8 @@ schedule:
 instances:
   # 内置端点：端点地址由程序内置，随版本升级自动更新。
   # 国内套餐用 minimax-mplan-cn（api.minimax.cn），国际套餐用 minimax-mplan-global。
-  # 另外还有 opencode-go（OpenCode Go 订阅）与 ark-coding-plan-cn（火山方舟 Coding Plan）。
+  # 另外还有 opencode-go（OpenCode Go 订阅）、ark-coding-plan-cn（火山方舟 Coding Plan）
+  # 与 magpie（自托管聚合网关，地址需按部署填写，见下）。
   - name: minimax-cn
     preset: minimax-mplan-cn
     api_key: "${MINIMAX_KEY}"
@@ -108,6 +109,19 @@ instances:
       access_key_id: "${VOLC_ACCESS_KEY_ID}"
       secret_access_key: "${VOLC_SECRET_ACCESS_KEY}"
     models: [ark-code-latest, doubao-seed-2.1-pro]
+
+  # Magpie 自托管网关（https://github.com/yetone/magpie）：
+  # 默认地址是 127.0.0.1:3425，部署在容器/内网/公网时用 endpoints 覆盖。
+  # 模型名由 magpie 当前配置决定（通常形如 provider/model），需从 /v1/models 拉取或手填。
+  # 指向本机/内网时必须显式 allow_private_upstream，否则会被当成内网代理拒绝。
+  # - name: magpie
+  #   preset: magpie
+  #   api_key: "${MAGPIE_KEY}"
+  #   allow_private_upstream: true
+  #   endpoints:
+  #     - {protocol: openai, base_url: "http://127.0.0.1:3425/v1"}
+  #     - {protocol: anthropic, base_url: "http://127.0.0.1:3425"}
+  #   models: [deepseek/deepseek-chat]
 
   # 自定义端点：任意 code plan 都是「一个 Key + 1~2 个端点」。
   #

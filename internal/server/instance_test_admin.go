@@ -243,6 +243,11 @@ func resolveTestEndpoints(presetID string, custom []config.Endpoint, allowPrivat
 		if !ok {
 			return nil, fmt.Errorf("unknown preset %q", presetID)
 		}
+		// A self-hosted preset's compiled URLs are only defaults: the form
+		// may carry the deployment's own address.
+		if pr.SelfHosted && len(custom) > 0 {
+			return validateTestEndpoints(custom, allowPrivate)
+		}
 		var out []config.Endpoint
 		if pr.OpenAIBaseURL != "" {
 			out = append(out, config.Endpoint{
@@ -259,9 +264,15 @@ func resolveTestEndpoints(presetID string, custom []config.Endpoint, allowPrivat
 		if len(out) == 0 {
 			return nil, fmt.Errorf("preset %q defines no endpoints", presetID)
 		}
-		return out, nil
+		return validateTestEndpoints(out, allowPrivate)
 	}
 
+	return validateTestEndpoints(custom, allowPrivate)
+}
+
+// validateTestEndpoints checks the protocol, uniqueness and reachability of a
+// set of endpoints before a connectivity or model-list query uses them.
+func validateTestEndpoints(custom []config.Endpoint, allowPrivate bool) ([]config.Endpoint, error) {
 	if len(custom) == 0 {
 		return nil, fmt.Errorf("at least one endpoint is required")
 	}

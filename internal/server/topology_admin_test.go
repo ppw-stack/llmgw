@@ -577,3 +577,80 @@ func TestModelRejectsAnUndeclaredUpstream(t *testing.T) {
 		t.Fatalf("undeclared upstream = %d %s", resp.StatusCode, body)
 	}
 }
+
+// TestMagpiePresetInstance checks the self-hosted preset end to end: the
+// operator supplies the deployment address, the instance keeps it, and the
+// model-list query targets that address instead of the compiled loopback one.
+func TestMagpiePresetInstance(t *testing.T) {
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		if got := r.Header.Get("Authorization"); got != "Bearer magpie-key" {
+			t.Errorf("authorization = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[
+			{"id":"deepseek/deepseek-chat"},
+			{"id":"group/coding"}
+		]}`)
+	}))
+	defer srv.Close()
+
+	base := srv.URL + "/v1"
+	createBody := `{"name":"magpie","preset":"magpie","api_key":"magpie-key",
+	  "allow_private_upstream":true,
+	  "endpoints":[{"protocol":"openai","base_url":"` + base + `"}],
+	  "models":["deepseek/deepseek-chat"]}`
+	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", createBody)
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create magpie = %d %s", resp.StatusCode, body)
+	}
+	created := decodeInstance(t, resp)
+	if created.Source != "builtin" || created.Preset != "magpie" {
+		t.Fatalf("created = %+v", created)
+	}
+	if len(created.Endpoints) != 1 || created.Endpoints[0].BaseURL != base {
+		t.Fatalf("endpoints = %+v", created.Endpoints)
+	}
+
+	// The model list is fetched from the submitted address.
+	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
+		`{"preset":"magpie","api_key":"magpie-key","allow_private_upstream":true,
+		  "endpoints":[{"protocol":"openai","base_url":"`+base+`"}]}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("preset models = %d", resp.StatusCode)
+	}
+	var view presetModelsView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/v1/models" {
+		t.Fatalf("model list path = %q", gotPath)
+	}
+	if len(view.Models) != 2 || view.Models[0].ID != "deepseek/deepseek-chat" {
+		t.Fatalf("models = %+v", view.Models)
+	}
+	if !strings.Contains(view.Warning, "magpie") {
+		t.Fatalf("warning = %q", view.Warning)
+	}
+}
+
+// TestMagpiePresetRequiresPrivateOptIn keeps the admin API from silently
+// accepting the compiled loopback default.
+func TestMagpiePresetRequiresPrivateOptIn(t *testing.T) {
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"magpie","preset":"magpie","api_key":"k",
+		  "models":["deepseek/deepseek-chat"]}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(string(body), "allow_private_upstream") {
+		t.Fatalf("create without opt-in = %d %s", resp.StatusCode, body)
+	}
+}

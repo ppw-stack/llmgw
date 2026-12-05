@@ -15,7 +15,7 @@
 | 按 `(协议, 模型)` 查表路由，得到候选链 | 规则引擎、权重轮询 |
 | 同一模型挂多个上游，主实例失败自动切换 | 跨实例限流、预算 |
 | 上游接入点熔断（连续失败后跳过） | 主动健康检查 |
-| 内置端点（MiniMax 编码套餐国内 / 国际、OpenCode Go、火山方舟 Coding Plan）/ 自定义接入点 | RPM/TPM/预算、模型白名单 |
+| 内置端点（MiniMax 编码套餐国内 / 国际、OpenCode Go、火山方舟 Coding Plan、Magpie 自托管）/ 自定义接入点 | RPM/TPM/预算、模型白名单 |
 | 上游 401/403 原样透传 | 4xx 自动重试 |
 | 请求日志、token 统计 | 多租户、计费、在线支付 |
 | 配置热更新 | MCP、RAG、护栏 |
@@ -104,6 +104,18 @@ instances:
     api_key: "${ARK_API_KEY}"
     models: [ark-code-latest, doubao-seed-2.1-pro]
 
+  # Magpie 自托管网关：默认地址是 127.0.0.1:3425，部署在容器/内网时改成实际地址。
+  # 模型名由 magpie 当前配置决定（通常是 provider/model），需从 /v1/models 拉取或手填。
+  # 本机地址必须显式放行，否则会被当成内网代理拒绝。
+  # - name: magpie
+  #   preset: magpie
+  #   api_key: "${MAGPIE_KEY}"
+  #   allow_private_upstream: true
+  #   endpoints:
+  #     - {protocol: openai, base_url: "http://127.0.0.1:3425/v1"}
+  #     - {protocol: anthropic, base_url: "http://127.0.0.1:3425"}
+  #   models: [deepseek/deepseek-chat]
+
   # 自定义端点：一个 Key + 1~2 个端点
   - name: glm
     api_key: "${GLM_KEY}"
@@ -181,6 +193,7 @@ models:
 - 内置端点的文档：MiniMax 编码套餐国内 <https://platform.minimaxi.com/docs/m-plan/other-tools>、国际 <https://platform.minimax.io/docs/m-plan/other-tools>。两边 Key 不通用，按套餐归属选择 `minimax-mplan-cn` / `minimax-mplan-global`。
 - 内置端点 `opencode-go`（OpenCode Go 订阅，<https://opencode.ai/docs/console/go/>）：上游强制要求每个请求带 `x-opencode-session`，缺失直接返回 `400 MissingSessionID`。网关原样透传客户端请求头，所以 Claude Code / Codex / ZCode / Pi / Hermes 这类自带会话头的客户端可直接使用；裸 SDK 客户端需要自己带上这个头（值必须是**同一对话内稳定**的字符串）。
 - 内置端点 `ark-coding-plan-cn`（火山方舟 Coding Plan，<https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview>）：只有 `/api/coding` 系列的地址才扣套餐额度，用 `/api/v3` 不扣额度而是另外计费；额度也只在编程 / Agent 类工具里生效。
+- 内置端点 `magpie`（Magpie 自托管聚合网关，<https://github.com/yetone/magpie>）：默认地址 `127.0.0.1:3425`，但地址随部署位置变化，控制台允许改成内网/公网地址；模型名由 magpie 当前配置的供应商决定（通常是 `provider/model` 或 `group/<name>`），需从 `/v1/models` 拉取。指向本机或内网时必须显式打开 `allow_private_upstream`。
 - 套餐额度：OpenCode Go 与 MiniMax 编码套餐的接入点会在卡片上显示 5 小时 / 每周（MiniMax 无月度窗口）的已用百分比与重置倒计时；火山方舟 Coding Plan 显示 5 小时 / 每周 / 每月，但它的套餐额度只在账号管控面上，需要在接入点上额外填一组火山引擎 **Access Key ID + Secret Access Key**（推理用的 API Key 读不到额度）。
 
 ## 管理 API

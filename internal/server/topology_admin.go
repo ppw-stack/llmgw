@@ -263,12 +263,40 @@ type presetModelsInput struct {
 	Preset   string `json:"preset"`
 	APIKey   string `json:"api_key"`
 	ProxyURL string `json:"proxy_url"`
+	// Endpoints carry the operator-supplied address of a self-hosted preset.
+	// They are ignored for a preset with compiled URLs.
+	Endpoints []endpointInput `json:"endpoints,omitempty"`
+	// AllowPrivateUpstream lets a self-hosted preset on loopback or a private
+	// network answer the model-list query.
+	AllowPrivateUpstream bool `json:"allow_private_upstream,omitempty"`
 }
 
 type presetModelsView struct {
 	Models    []discovery.Candidate `json:"models"`
 	Suggested []string              `json:"suggested"`
 	Warning   string                `json:"warning,omitempty"`
+}
+
+// presetModelsEndpointFor resolves the model-list endpoint of one preset. A
+// compiled preset uses its catalog URL; a self-hosted preset uses the
+// endpoints the console submitted, after the same validation an instance
+// goes through.
+func presetModelsEndpointFor(pr preset.Preset, endpoints []endpointInput, allowPrivate bool) (string, string, error) {
+	if !pr.SelfHosted {
+		return presetModelsEndpoint(pr.ID)
+	}
+	raw := make([]config.Endpoint, 0, len(endpoints))
+	for _, ep := range endpoints {
+		raw = append(raw, config.Endpoint{
+			Protocol: strings.TrimSpace(ep.Protocol),
+			BaseURL:  strings.TrimSpace(ep.BaseURL),
+		})
+	}
+	resolved, err := resolveTestEndpoints(pr.ID, raw, allowPrivate)
+	if err != nil {
+		return "", "", err
+	}
+	return config.PresetModelsEndpointFromEndpoints(resolved)
 }
 
 // adminPresetModels queries the model list of a built-in preset with the
@@ -316,11 +344,11 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusInternalServerError, "failed to load preset models")
 		return
 	}
-	endpoint, protocol, err := presetModelsEndpoint(pr.ID)
+	endpoint, protocol, err := presetModelsEndpointFor(pr, in.Endpoints, in.AllowPrivateUpstream)
 	if err != nil {
 		s.log.Error("resolve preset model list endpoint", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", err)
-		writeAdminError(w, http.StatusInternalServerError, "failed to load preset models")
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -338,16 +366,31 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Warn("query preset model list", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", netproxy.SanitizeError(err, proxyURL))
-		view.Warning = joinWarnings(view.Warning, "上游模型列表查询失败，已回退到预设建议")
+		view.Warning = joinWarnings(view.Warning, presetModelsFallbackWarning(pr, true))
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
 	if len(models) == 0 {
-		view.Warning = joinWarnings(view.Warning, "上游未返回可用的聊天模型，已回退到预设建议")
+		view.Warning = joinWarnings(view.Warning, presetModelsFallbackWarning(pr, false))
 	} else {
 		view.Models = models
 	}
 	writeJSON(w, http.StatusOK, view)
+}
+
+// presetModelsFallbackWarning explains what the operator should do when the
+// upstream model list could not be used.
+func presetModelsFallbackWarning(pr preset.Preset, queryFailed bool) string {
+	if pr.DynamicModels {
+		if queryFailed {
+			return "上游模型列表查询失败，请手动填写模型名"
+		}
+		return "上游未返回可用的聊天模型，请手动填写模型名"
+	}
+	if queryFailed {
+		return "上游模型列表查询失败，已回退到预设建议"
+	}
+	return "上游未返回可用的聊天模型，已回退到预设建议"
 }
 
 // presetModelsWarning explains why an upstream model list is not authoritative
@@ -358,6 +401,8 @@ func presetModelsWarning(pr preset.Preset) string {
 		return "上游模型列表可能包含已下线模型；请以实际调用为准"
 	case "ark":
 		return "上游返回的是账号可见模型，不保证在 Coding Plan 套餐内；请以实际调用为准"
+	case "magpie":
+		return "模型列表由 magpie 当前配置的供应商决定；请以实际调用为准"
 	default:
 		return ""
 	}

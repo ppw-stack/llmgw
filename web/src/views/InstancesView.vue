@@ -199,6 +199,9 @@ const selectedPreset = computed<InstancePreset | null>(() => {
   return findPreset(form.preset);
 });
 
+/** 该预设的地址由部署位置决定，控制台允许填写/覆盖端点。 */
+const isSelfHostedPreset = computed<boolean>(() => selectedPreset.value?.self_hosted === true);
+
 /** 该预设需要单独配置额度查询凭证：火山方舟读套餐额度要用 Access Key 对。 */
 const needsQuotaCredential = computed<boolean>(() => selectedPreset.value?.quota?.kind === 'ark');
 
@@ -209,8 +212,8 @@ const builtinEndpoints = computed<InstanceEndpoint[]>(() => {
     return [];
   }
   const preset = selectedPreset.value;
-  if (!preset) {
-    return form.endpoints;
+  if (!preset || preset.self_hosted) {
+    return [];
   }
   const list: InstanceEndpoint[] = [];
   if (preset.openai_base_url) {
@@ -268,6 +271,29 @@ const advancedCustomCount = computed(() => {
   return count;
 });
 
+/** 预设编译进来的默认端点，用于预填自托管预设的可编辑地址。 */
+function presetDefaultEndpoints(preset: InstancePreset): EndpointRow[] {
+  const rows: EndpointRow[] = [];
+  if (preset.openai_base_url) {
+    rows.push({ protocol: 'openai', base_url: preset.openai_base_url });
+  }
+  if (preset.anthropic_base_url) {
+    rows.push({ protocol: 'anthropic', base_url: preset.anthropic_base_url });
+  }
+  return rows;
+}
+
+/** 新建表单的初始端点：只有自托管预设才把默认地址带进可编辑表单。 */
+function initialEndpoints(preset: InstancePreset | undefined): EndpointRow[] {
+  if (preset?.self_hosted) {
+    const rows = presetDefaultEndpoints(preset);
+    if (rows.length) {
+      return rows;
+    }
+  }
+  return [{ protocol: 'openai', base_url: '' }];
+}
+
 function newForm(): InstanceForm {
   const first = presets.value[0];
   return {
@@ -281,9 +307,9 @@ function newForm(): InstanceForm {
     quotaAccessKeyIdStored: '',
     quotaSecretKey: '',
     quotaSecretHint: '',
-    endpoints: [{ protocol: 'openai', base_url: '' }],
+    endpoints: initialEndpoints(first),
     modelsText: first ? first.models.join('\n') : '',
-    allowPrivateUpstream: false,
+    allowPrivateUpstream: first?.self_hosted === true && first.private_upstream === true,
     sessionHeader: '',
     failoverStatuses: '',
     proxyUrl: '',
@@ -305,6 +331,15 @@ function applyPreset(form: InstanceForm, id: string, overwriteModels: boolean) {
   }
   if (!form.name.trim() || form.name.trim() === prevPreset?.default_name) {
     form.name = preset.default_name;
+  }
+  if (form.mode === 'builtin') {
+    if (preset.self_hosted) {
+      // 自托管预设的地址取决于部署位置，预填默认值后允许修改。
+      form.endpoints = initialEndpoints(preset);
+      form.allowPrivateUpstream = preset.private_upstream === true;
+    } else {
+      form.allowPrivateUpstream = false;
+    }
   }
   if (overwriteModels || !form.modelsText.trim()) {
     form.modelsText = preset.models.join('\n');
@@ -337,9 +372,10 @@ function setMode(mode: InstanceMode) {
   resetCandidates();
   if (mode === 'builtin') {
     applyPreset(form, form.preset || presets.value[0]?.id || '', true);
-    // 内置预设的地址是公网厂商地址，放行内网对它没有意义；切回内置时
-    // 顺手清掉，免得留下一个看不见的开关。
-    form.allowPrivateUpstream = false;
+    // 自托管预设通常在本机/内网，默认放行；其余内置预设是公网厂商地址，
+    // 放行内网对它没有意义，顺手清掉，免得留下一个看不见的开关。
+    const preset = findPreset(form.preset);
+    form.allowPrivateUpstream = preset?.self_hosted === true && preset.private_upstream === true;
   }
 }
 
@@ -380,7 +416,15 @@ function resetCandidates() {
 /** 查询内置端点上游的模型列表，作为待选建议。 */
 async function queryCandidates() {
   const form = editing.value;
-  if (form?.mode !== 'builtin' || form.id !== null) {
+  if (form?.mode !== 'builtin') {
+    return;
+  }
+  const preset = selectedPreset.value;
+  if (!preset) {
+    return;
+  }
+  if (form.id !== null && !form.apiKey.trim()) {
+    candidatesError.value = '编辑时拉取模型需要重新填写上游 API Key';
     return;
   }
 
@@ -394,10 +438,25 @@ async function queryCandidates() {
   candidatesWarning.value = '';
   candidatesError.value = '';
   try {
-    const reqBody: { preset: string; api_key: string; proxy_url?: string } = {
+    const reqBody: {
+      preset: string;
+      api_key: string;
+      proxy_url?: string;
+      endpoints?: InstanceEndpoint[];
+      allow_private_upstream?: boolean;
+    } = {
       preset: form.preset,
       api_key: apiKey,
     };
+    if (preset.self_hosted) {
+      const endpoints = collectEndpoints(form);
+      if (!endpoints) {
+        candidatesError.value = error.value || '请先填写合法的端点地址';
+        return;
+      }
+      reqBody.endpoints = endpoints;
+      reqBody.allow_private_upstream = form.allowPrivateUpstream;
+    }
     const proxyUrl = form.proxyUrl.trim();
     if (proxyUrl) {
       reqBody.proxy_url = proxyUrl;
@@ -674,6 +733,14 @@ async function testDraft() {
   }
   if (f.mode === 'builtin') {
     payload.preset = f.preset;
+    if (selectedPreset.value?.self_hosted) {
+      const endpoints = collectEndpoints(f);
+      if (!endpoints) {
+        draftTestError.value = error.value || '请先填写合法的端点地址';
+        return;
+      }
+      payload.endpoints = endpoints;
+    }
   } else {
     const endpoints = collectEndpoints(f);
     if (!endpoints) {
@@ -751,6 +818,14 @@ async function save() {
     // preset 一旦创建不可更改：编辑已有接入点时不提交该字段。
     if (f.id === null) {
       payload.preset = f.preset;
+    }
+    // 自托管预设的地址由操作者填写，即使走内置模式也要提交。
+    if (selectedPreset.value?.self_hosted) {
+      const endpoints = collectEndpoints(f);
+      if (!endpoints) {
+        return;
+      }
+      payload.endpoints = endpoints;
     }
   } else {
     const endpoints = collectEndpoints(f);
@@ -1118,12 +1193,16 @@ onUnmounted(() => {
               </option>
             </select>
             <p v-if="selectedPreset" class="field-hint">
-              Base URL 由程序内置维护，随版本升级自动更新。
+              <template v-if="selectedPreset.self_hosted">
+                这是自托管网关：下方默认地址只是初始值，请按实际部署修改（容器内
+                <code>127.0.0.1</code> 指向容器自身，不是宿主机）。
+              </template>
+              <template v-else> Base URL 由程序内置维护，随版本升级自动更新。 </template>
               <a :href="selectedPreset.docs_url" target="_blank" rel="noreferrer">查看官方文档</a>
             </p>
           </div>
 
-          <div class="endpoint-list">
+          <div v-if="!isSelfHostedPreset" class="endpoint-list">
             <span class="field-caption">预设协议地址（只读）</span>
             <div v-for="ep in builtinEndpoints" :key="ep.protocol" class="endpoint-line">
               <span class="badge" :class="ep.protocol">{{ ep.protocol }}</span>
@@ -1206,10 +1285,12 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 3. 自定义端点配置 -->
-        <div v-if="editing.mode === 'custom'" class="form-section">
+        <!-- 3. 自定义端点 / 自托管端点配置 -->
+        <div v-if="editing.mode === 'custom' || isSelfHostedPreset" class="form-section">
           <div class="row space-between">
-            <span class="form-section-title">自定义协议端点</span>
+            <span class="form-section-title">
+              {{ isSelfHostedPreset ? '自托管端点地址' : '自定义协议端点' }}
+            </span>
             <button
               type="button"
               class="ghost sm"
@@ -1220,7 +1301,12 @@ onUnmounted(() => {
               <span>添加端点</span>
             </button>
           </div>
-          <p class="field-hint">至少配置一个端点，同一接入点下每种协议仅支持一个地址。</p>
+          <p v-if="isSelfHostedPreset" class="field-hint">
+            填写 llmgw 能访问到的 magpie 地址：OpenAI 协议以
+            <code>/v1</code> 结尾，Anthropic 协议不带
+            <code>/v1</code>。同一接入点下每种协议仅支持一个地址。
+          </p>
+          <p v-else class="field-hint">至少配置一个端点，同一接入点下每种协议仅支持一个地址。</p>
 
           <div v-for="(row, index) in editing.endpoints" :key="index" class="row">
             <label class="visually-hidden" :for="`instance-endpoint-protocol-${index}`">协议</label>
@@ -1262,8 +1348,13 @@ onUnmounted(() => {
                 允许指向内网 / 本机地址
               </label>
               <p class="field-hint">
-                默认拒绝 loopback、内网网段与云元数据地址（169.254.169.254）。仅在本地 mock
-                或可信内网服务时勾选。
+                <template v-if="isSelfHostedPreset">
+                  自托管网关通常在本机或内网，已默认勾选；请确认该地址可信。
+                </template>
+                <template v-else>
+                  默认拒绝 loopback、内网网段与云元数据地址（169.254.169.254）。仅在本地 mock
+                  或可信内网服务时勾选。
+                </template>
               </p>
             </div>
           </div>
@@ -1285,10 +1376,16 @@ onUnmounted(() => {
             placeholder="例如 MiniMax-M3.1-Flash"
           />
 
-          <p class="field-hint">模型页绑定该接入点时，仅允许从这里声明的上游模型名中选择。</p>
+          <p class="field-hint">
+            <template v-if="selectedPreset?.dynamic_models">
+              模型名由 magpie 决定，通常是 <code>provider/model</code> 形式；先填写 Key
+              再从上游拉取。
+            </template>
+            模型页绑定该接入点时，仅允许从这里声明的上游模型名中选择。
+          </p>
 
           <div
-            v-if="editing.mode === 'builtin' && editing.id === null"
+            v-if="editing.mode === 'builtin' && (editing.id === null || isSelfHostedPreset)"
             class="stack"
             style="padding-top: 6px; border-top: 1px solid var(--border-subtle)"
           >

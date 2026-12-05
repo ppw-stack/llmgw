@@ -1,13 +1,18 @@
 package server
 
 import (
+	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pw/llmgw/internal/config"
@@ -431,7 +436,9 @@ func TestInstanceRequiresModels(t *testing.T) {
 	}
 }
 
-// usePresetModelsServer points the discovery handler at a local stub.
+// usePresetModelsServer points the discovery handler at a local stub. The
+// handler dials it with the connectivity-test client, which does not guard
+// private addresses in tests unless the test turns the guard on.
 func usePresetModelsServer(t *testing.T, status int, payload string) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -442,13 +449,11 @@ func usePresetModelsServer(t *testing.T, status int, payload string) {
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, payload)
 	}))
-	oldClient, oldEndpoint := presetModelsClient, presetModelsEndpoint
-	presetModelsClient = srv.Client()
+	oldEndpoint := presetModelsEndpoint
 	presetModelsEndpoint = func(string) (string, string, error) {
 		return srv.URL + "/models", config.ProtocolOpenAI, nil
 	}
 	t.Cleanup(func() {
-		presetModelsClient = oldClient
 		presetModelsEndpoint = oldEndpoint
 		srv.Close()
 	})
@@ -655,5 +660,145 @@ func TestMagpiePresetRequiresPrivateOptIn(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest ||
 		!strings.Contains(string(body), "allow_private_upstream") {
 		t.Fatalf("create without opt-in = %d %s", resp.StatusCode, body)
+	}
+}
+
+// TestPresetModelsRefusesPrivateDNSWithoutOptIn covers the host whose name
+// reads as public but resolves to loopback. The spelling check lets it
+// through; only the dial can tell, so the model-list query must use the same
+// guarded client as an instance test.
+func TestPresetModelsRefusesPrivateDNSWithoutOptIn(t *testing.T) {
+	// The stub replaces the process resolver, so this test must not run in
+	// parallel with anything that resolves a name.
+	privateDNSStub(t)
+	gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"}, nil)
+	srv.forwarder.SetBlockPrivate(true)
+
+	var hits atomic.Int32
+	magpie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"deepseek/deepseek-chat"}]}`)
+	}))
+	t.Cleanup(magpie.Close)
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(magpie.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"preset":"magpie","api_key":"sk-test","allow_private_upstream":%t,
+		"endpoints":[{"protocol":"openai","base_url":"http://magpie.lan:%s/v1"}]}`, false, port)
+
+	refused := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
+	defer refused.Body.Close()
+	var view presetModelsView
+	if err := json.NewDecoder(refused.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if refused.StatusCode != http.StatusOK || len(view.Models) != 0 {
+		t.Fatalf("private host without opt-in: status = %d, models = %+v", refused.StatusCode, view.Models)
+	}
+	if !strings.Contains(view.Warning, "查询失败") {
+		t.Fatalf("warning = %q", view.Warning)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the gateway reached a loopback address %d time(s) without opt-in", hits.Load())
+	}
+
+	// The explicit opt-in lifts the guard for this one query.
+	body = fmt.Sprintf(`{"preset":"magpie","api_key":"sk-test","allow_private_upstream":%t,
+		"endpoints":[{"protocol":"openai","base_url":"http://magpie.lan:%s/v1"}]}`, true, port)
+	allowed := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
+	defer allowed.Body.Close()
+	view = presetModelsView{}
+	if err := json.NewDecoder(allowed.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Models) != 1 || view.Models[0].ID != "deepseek/deepseek-chat" {
+		t.Fatalf("models = %+v, warning = %q", view.Models, view.Warning)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("calls with opt-in = %d, want 1", hits.Load())
+	}
+}
+
+// privateDNSStub resolves every name to 127.0.0.1 through a DNS server on
+// loopback, and restores the process resolver when the test ends.
+func privateDNSStub(t *testing.T) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveDNS(conn)
+		}
+	}()
+	old := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", ln.Addr().String())
+		},
+	}
+	t.Cleanup(func() {
+		net.DefaultResolver = old
+		_ = ln.Close()
+	})
+}
+
+// serveDNS answers the length-prefixed queries of a DNS-over-TCP connection:
+// an A lookup gets 127.0.0.1, every other type is answered without records.
+func serveDNS(conn net.Conn) {
+	defer conn.Close()
+	for {
+		var framed [2]byte
+		if _, err := io.ReadFull(conn, framed[:]); err != nil {
+			return
+		}
+		query := make([]byte, binary.BigEndian.Uint16(framed[:]))
+		if _, err := io.ReadFull(conn, query); err != nil {
+			return
+		}
+		if len(query) < 14 {
+			return
+		}
+		// The question ends after the root label, QTYPE and QCLASS. The
+		// records a client adds behind it (EDNS) are not echoed.
+		end := 12
+		for end < len(query) && query[end] != 0 {
+			end += int(query[end]) + 1
+		}
+		if end+5 > len(query) {
+			return
+		}
+		end += 5
+		response := append([]byte(nil), query[:end]...)
+		response[2], response[3] = 0x81, 0x80                 // response, recursion desired and available
+		response[7] = 0                                       // ANCOUNT
+		response[9] = 0                                       // NSCOUNT
+		response[11] = 0                                      // ARCOUNT
+		if binary.BigEndian.Uint16(query[end-4:end-2]) == 1 { // A
+			response[7] = 1
+			response = append(response,
+				0xc0, 0x0c, // the name of the question
+				0x00, 0x01, // type A
+				0x00, 0x01, // class IN
+				0x00, 0x00, 0x00, 0x3c, // TTL 60s
+				0x00, 0x04, // RDLENGTH
+				127, 0, 0, 1)
+		}
+		binary.BigEndian.PutUint16(framed[:], uint16(len(response)))
+		if _, err := conn.Write(framed[:]); err != nil {
+			return
+		}
+		if _, err := conn.Write(response); err != nil {
+			return
+		}
 	}
 }

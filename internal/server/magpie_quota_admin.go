@@ -24,7 +24,10 @@ const (
 	magpieQuotaTimeout = 10 * time.Second
 )
 
-var errMagpieInstanceNotFound = errors.New("instance not found")
+var (
+	errMagpieInstanceNotFound = errors.New("instance not found")
+	errMagpieInstanceID       = errors.New("instance must be a number")
+)
 
 // magpieQuotaCache keeps the last quota report of each magpie gateway for a
 // short while. The console polls once a minute, so the cache mainly prevents
@@ -117,11 +120,8 @@ func (s *Server) adminMagpieQuotas(w http.ResponseWriter, r *http.Request) {
 
 	targets, err := s.magpieQuotaTargets(r.Context(), instanceParam)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, errMagpieInstanceNotFound) {
-			status = http.StatusNotFound
-		}
-		writeAdminError(w, status, err.Error())
+		status, message := s.magpieQuotaTargetsError(r.Context(), err)
+		writeAdminError(w, status, message)
 		return
 	}
 
@@ -155,7 +155,7 @@ func (s *Server) magpieQuotaTargets(ctx context.Context, instanceParam string) (
 	if instanceParam != "" {
 		id, err := strconv.ParseInt(instanceParam, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("instance must be a number: %w", err)
+			return nil, fmt.Errorf("%w: %q", errMagpieInstanceID, instanceParam)
 		}
 		found := false
 		for _, rec := range records {
@@ -178,43 +178,68 @@ func (s *Server) magpieQuotaTargets(ctx context.Context, instanceParam string) (
 
 	targets := make([]magpieQuotaTarget, 0, len(selected))
 	for _, rec := range selected {
-		target := magpieQuotaTarget{
-			ID:           rec.ID,
-			Name:         rec.Name,
-			Preset:       rec.Preset,
-			AllowPrivate: rec.AllowPrivateUpstream,
-		}
-		if rec.EncryptedKey != "" {
-			key, err := s.box.Decrypt(rec.EncryptedKey)
-			if err != nil {
-				target.Err = "无法解密上游 API Key"
-			} else {
-				target.APIKey = key
-			}
-		}
-		if rec.EncryptedProxyURL != "" {
-			proxyURL, err := s.box.Decrypt(rec.EncryptedProxyURL)
-			if err != nil {
-				// The console sees a generic message; the real reason has to
-				// reach the server log.
-				s.log.ErrorContext(ctx, "decrypt proxy url for magpie quota",
-					"method", http.MethodGet, "path", "/admin/api/magpie/quotas",
-					"request_id", requestIDFromContext(ctx),
-					"instance_id", rec.ID, "instance", rec.Name, "err", err)
-				target.Err = "无法解密代理配置"
-			} else {
-				target.ProxyURL = proxyURL
-			}
-		}
-		endpoints, err := resolveTestEndpoints(rec.Preset, rec.Endpoints, rec.AllowPrivateUpstream)
-		if err != nil {
-			target.Err = strings.TrimPrefix(err.Error(), "instance-test: ")
-		} else {
-			target.Endpoints = endpoints
-		}
-		targets = append(targets, target)
+		targets = append(targets, s.magpieQuotaTarget(ctx, rec))
 	}
 	return targets, nil
+}
+
+// magpieQuotaTargetsError maps a failed target lookup to an HTTP status and a
+// message for the console. Only the two caller-facing mistakes keep their
+// text; a storage error is logged with its details and reduced to a generic
+// message.
+func (s *Server) magpieQuotaTargetsError(ctx context.Context, err error) (int, string) {
+	switch {
+	case errors.Is(err, errMagpieInstanceNotFound):
+		return http.StatusNotFound, errMagpieInstanceNotFound.Error()
+	case errors.Is(err, errMagpieInstanceID):
+		return http.StatusBadRequest, errMagpieInstanceID.Error()
+	}
+	s.log.ErrorContext(ctx, "list magpie quota targets",
+		"method", http.MethodGet, "path", "/admin/api/magpie/quotas",
+		"request_id", requestIDFromContext(ctx), "err", err)
+	return http.StatusInternalServerError, "读取 magpie 接入点失败"
+}
+
+// magpieQuotaTarget turns one stored instance into a quota query target: the
+// credentials are decrypted and the endpoints go through the same check as an
+// instance test. A failure is reported on the target, with the real reason in
+// the server log only.
+func (s *Server) magpieQuotaTarget(ctx context.Context, rec store.InstanceRecord) magpieQuotaTarget {
+	target := magpieQuotaTarget{
+		ID:           rec.ID,
+		Name:         rec.Name,
+		Preset:       rec.Preset,
+		AllowPrivate: rec.AllowPrivateUpstream,
+	}
+	if rec.EncryptedKey != "" {
+		key, err := s.box.Decrypt(rec.EncryptedKey)
+		if err != nil {
+			target.Err = "无法解密上游 API Key"
+		} else {
+			target.APIKey = key
+		}
+	}
+	if rec.EncryptedProxyURL != "" {
+		proxyURL, err := s.box.Decrypt(rec.EncryptedProxyURL)
+		if err != nil {
+			// The console sees a generic message; the real reason has to
+			// reach the server log.
+			s.log.ErrorContext(ctx, "decrypt proxy url for magpie quota",
+				"method", http.MethodGet, "path", "/admin/api/magpie/quotas",
+				"request_id", requestIDFromContext(ctx),
+				"instance_id", rec.ID, "instance", rec.Name, "err", err)
+			target.Err = "无法解密代理配置"
+		} else {
+			target.ProxyURL = proxyURL
+		}
+	}
+	endpoints, err := resolveTestEndpoints(rec.Preset, rec.Endpoints, rec.AllowPrivateUpstream)
+	if err != nil {
+		target.Err = strings.TrimPrefix(err.Error(), "instance-test: ")
+	} else {
+		target.Endpoints = endpoints
+	}
+	return target
 }
 
 func isMagpiePreset(presetID string) bool {
@@ -248,17 +273,25 @@ func (s *Server) magpieQuotaReport(parent context.Context, client *http.Client, 
 	// The target was built before the per-instance lock was taken. An
 	// instance update or delete may have invalidated the cache in between, so
 	// re-read it here. Otherwise this query would fetch with stale credentials
-	// and write the stale result back into the cache.
-	current, err := s.magpieQuotaTargets(parent, strconv.FormatInt(target.ID, 10))
+	// and write the stale result back into the cache. Only this one record is
+	// read; a second full instance listing per instance would queue behind the
+	// single-connection pool.
+	rec, err := s.store.GetInstanceRecord(target.ID)
 	if err != nil {
-		report.Error = err.Error()
+		if errors.Is(err, store.ErrNotFound) {
+			report.Error = errMagpieInstanceNotFound.Error()
+			return report
+		}
+		// The console sees a generic message; the storage error stays in the
+		// server log.
+		s.log.ErrorContext(parent, "read magpie quota target",
+			"method", http.MethodGet, "path", "/admin/api/magpie/quotas",
+			"request_id", requestIDFromContext(parent),
+			"instance_id", target.ID, "instance", target.Name, "err", err)
+		report.Error = "读取 magpie 接入点失败"
 		return report
 	}
-	if len(current) == 0 {
-		report.Error = errMagpieInstanceNotFound.Error()
-		return report
-	}
-	target = current[0]
+	target = s.magpieQuotaTarget(parent, *rec)
 	report.InstanceID = target.ID
 	report.Instance = target.Name
 	report.Preset = target.Preset

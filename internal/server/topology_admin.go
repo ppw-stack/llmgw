@@ -249,15 +249,9 @@ func (s *Server) adminInstancePresets(w http.ResponseWriter, r *http.Request) {
 // presetModelsTimeout bounds one model-list query made from the console.
 const presetModelsTimeout = 10 * time.Second
 
-var (
-	presetModelsClient = &http.Client{
-		Timeout:   presetModelsTimeout,
-		Transport: netproxy.NewTransport(),
-	}
-	// presetModelsEndpoint is a variable so tests can point the handler at a
-	// local server without reaching a real provider.
-	presetModelsEndpoint = config.PresetModelsEndpoint
-)
+// presetModelsEndpoint is a variable so tests can point the handler at a local
+// server without reaching a real provider.
+var presetModelsEndpoint = config.PresetModelsEndpoint
 
 type presetModelsInput struct {
 	Preset   string `json:"preset"`
@@ -301,6 +295,11 @@ func presetModelsEndpointFor(pr preset.Preset, endpoints []endpointInput, allowP
 
 // adminPresetModels queries the model list of a built-in preset with the
 // submitted key. The key is only used for this request; nothing is stored.
+//
+// The query goes through the connectivity-test client, so the address guard
+// of an instance test applies: a host whose name looks public but resolves to
+// a loopback or private address is refused unless allow_private_upstream is
+// set, exactly like the host name itself.
 func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -362,7 +361,12 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if proxyURL != nil {
 		ctx = netproxy.WithURL(ctx, proxyURL)
 	}
-	models, err := discovery.Fetch(ctx, presetModelsClient, endpoint, protocol, apiKey)
+	if in.AllowPrivateUpstream {
+		ctx = context.WithValue(ctx, instanceTestAllowPrivateKey{}, true)
+	}
+	client := s.connectivityTestClient()
+	defer client.CloseIdleConnections()
+	models, err := discovery.Fetch(ctx, client, endpoint, protocol, apiKey)
 	if err != nil {
 		s.log.Warn("query preset model list", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", netproxy.SanitizeError(err, proxyURL))

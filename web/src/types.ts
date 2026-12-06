@@ -48,6 +48,8 @@ export interface Instance {
   proxy_url?: string;
   /** 已配置的代理是否包含认证密码 */
   proxy_has_auth?: boolean;
+  /** magpie 网关管理页面的配置；仅 magpie 预设接入点且已配置时存在 */
+  magpie_web?: MagpieWebView;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -89,9 +91,26 @@ export interface InstancePayload {
   failover_statuses?: number[];
   /** 可选网络代理地址；编辑时省略表示保留原有配置，空字符串表示清除 */
   proxy_url?: string;
+  /**
+   * magpie 网关管理页面的配置；编辑时省略表示保留原有配置，
+   * url 与 key 都为空表示清除
+   */
+  magpie_web?: MagpieWebPayload;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;
+}
+
+/** magpie 管理页面的读形式：地址可见，Key 只回显脱敏提示 */
+export interface MagpieWebView {
+  url: string;
+  key_hint?: string;
+}
+
+/** magpie 管理页面的写形式 */
+export interface MagpieWebPayload {
+  url: string;
+  key: string;
 }
 
 /** 单个协议端点的连通性探测状态 */
@@ -207,74 +226,6 @@ export interface QuotaReport {
 /** GET /admin/api/quota 的响应 */
 export interface QuotaReports {
   reports: QuotaReport[] | null;
-}
-
-/** magpie 自己的调用统计 */
-export interface MagpieRouted {
-  calls?: number;
-  tokens?: number;
-  cache_read?: number;
-  cost?: number;
-}
-
-/** 某个额度窗口在 magpie 侧的统计 */
-export interface MagpieHolds {
-  tokens?: number;
-  cost?: number;
-  used?: number;
-  since?: string;
-  routed?: MagpieRouted;
-}
-
-/** magpie 账号的一个额度窗口 */
-export interface MagpieWindow {
-  name: string;
-  /** 已用百分比；纯文本窗口没有该字段 */
-  used?: number;
-  /** 剩余百分比 */
-  remaining?: number;
-  resets_at?: string;
-  /** 上游给出的展示文本，例如 “3297 / 5000000” */
-  display?: string;
-  amount?: number;
-  limit?: number;
-  unit?: string;
-  runs_out_at?: string;
-  runs_out?: number;
-  holds_why?: string;
-  /** 纯文本窗口，没有数字额度 */
-  text?: boolean;
-  holds?: MagpieHolds;
-}
-
-/** magpie 网关里的一个账号 */
-export interface MagpieAccount {
-  provider: string;
-  name: string;
-  kind?: string;
-  plan?: string;
-  user?: string;
-  balance?: string;
-  read_at?: string;
-  until?: string;
-  renew?: string;
-  windows: MagpieWindow[];
-}
-
-/** GET /admin/api/magpie/quotas 中单个 magpie 网关的额度 */
-export interface MagpieQuotaReport {
-  instance_id: number;
-  instance: string;
-  preset?: string;
-  supported: boolean;
-  accounts: MagpieAccount[];
-  fetched_at?: string;
-  error?: string;
-}
-
-/** GET /admin/api/magpie/quotas 的响应 */
-export interface MagpieQuotaReports {
-  reports: MagpieQuotaReport[] | null;
 }
 
 /** 候选接入点的一个时间窗口 */

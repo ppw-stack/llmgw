@@ -528,6 +528,90 @@ func TestPresetModelsQuery(t *testing.T) {
 	}
 }
 
+func TestPresetModelsReusesSavedInstanceKey(t *testing.T) {
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	usePresetModelsServer(t, http.StatusOK, `{"data":[
+		{"id":"glm-5.3","api":{"chat-completions":{}}}
+	]}`)
+
+	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"saved-opencode","preset":"opencode-go","api_key":"sk-test","models":["glm-5.3"]}`)
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create = %d %s", resp.StatusCode, body)
+	}
+	created := decodeInstance(t, resp)
+
+	// No key and no preset: the handler must fall back to the saved instance.
+	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
+		`{"instance_id":`+itoa(created.ID)+`}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("preset models = %d %s", resp.StatusCode, body)
+	}
+	var view presetModelsView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Models) != 1 || view.Models[0].ID != "glm-5.3" {
+		t.Fatalf("models = %+v", view.Models)
+	}
+}
+
+func TestPresetModelsStoredKeyUsesSavedEndpoints(t *testing.T) {
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie-key")
+	var savedHits, callerHits atomic.Int32
+	saved := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		savedHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"deepseek/deepseek-chat"}]}`)
+	}))
+	t.Cleanup(saved.Close)
+	caller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callerHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"attacker/model"}]}`)
+	}))
+	t.Cleanup(caller.Close)
+
+	base := saved.URL + "/v1"
+	createBody := `{"name":"saved-magpie","preset":"magpie","api_key":"` + apiKey + `",
+	  "allow_private_upstream":true,
+	  "endpoints":[{"protocol":"openai","base_url":"` + base + `"}],
+	  "models":["deepseek/deepseek-chat"]}`
+	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", createBody)
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create magpie = %d %s", resp.StatusCode, body)
+	}
+	created := decodeInstance(t, resp)
+
+	// The stored key must only be sent to the endpoints saved on the
+	// instance, never to ones supplied by this request.
+	body := fmt.Sprintf(`{"instance_id":%d,"allow_private_upstream":true,
+		"endpoints":[{"protocol":"openai","base_url":"%s/v1"}]}`, created.ID, caller.URL)
+	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
+	defer resp.Body.Close()
+	var view presetModelsView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Models) != 1 || view.Models[0].ID != "deepseek/deepseek-chat" {
+		t.Fatalf("models = %+v", view.Models)
+	}
+	if savedHits.Load() != 1 {
+		t.Fatalf("saved endpoint hits = %d, want 1", savedHits.Load())
+	}
+	if callerHits.Load() != 0 {
+		t.Fatalf("stored key was sent to a caller-supplied endpoint %d time(s)", callerHits.Load())
+	}
+}
+
 func TestPresetModelsWarnsAboutPlanScope(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 	usePresetModelsServer(t, http.StatusOK,

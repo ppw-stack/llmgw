@@ -415,6 +415,14 @@ func (c *Config) normalize() error {
 		}
 		p.QuotaCredential.AccessKeyID = strings.TrimSpace(expandEnv(p.QuotaCredential.AccessKeyID))
 		p.QuotaCredential.SecretAccessKey = strings.TrimSpace(expandEnv(p.QuotaCredential.SecretAccessKey))
+		p.MagpieWeb.URL = strings.TrimSpace(expandEnv(p.MagpieWeb.URL))
+		rawMagpieKey := strings.TrimSpace(p.MagpieWeb.Key)
+		p.MagpieWeb.Key = strings.TrimSpace(expandEnv(p.MagpieWeb.Key))
+		// Same as proxy_url: an unset variable must not leave the management
+		// page configured with the literal placeholder as its key.
+		if p.MagpieWeb.Key == "" && strings.Contains(rawMagpieKey, "${") {
+			return fmt.Errorf("instance %q: magpie_web.key references an environment variable that is empty or unset", p.Name)
+		}
 		for ei := range p.Endpoints {
 			p.Endpoints[ei].BaseURL = strings.TrimSpace(expandEnv(p.Endpoints[ei].BaseURL))
 		}

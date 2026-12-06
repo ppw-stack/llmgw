@@ -64,6 +64,14 @@ interface InstanceForm {
   proxyHasAuth: boolean;
   /** 编辑含密码的存量代理时，勾选表示清空已有代理 */
   clearProxy: boolean;
+  /** magpie 网关管理页面地址；仅 magpie 预设接入点可填 */
+  magpieWebUrl: string;
+  /** magpie 管理页面的 Key；编辑时留空表示保留已保存的 Key */
+  magpieWebKey: string;
+  /** 存量 Key 的脱敏展示值 */
+  magpieWebKeyHint: string;
+  /** 存量管理页面地址，用于判断地址是否被修改 */
+  magpieWebStoredUrl: string;
   maxFails: string;
   cooldownSecs: string;
   timeoutSecs: string;
@@ -98,6 +106,19 @@ const quotaReports = ref<QuotaReport[]>([]);
 const quotaError = ref('');
 /** 当前时间，用于倒计时。 */
 const now = ref(Date.now());
+
+/** 正在查看管理页面的 magpie 接入点。 */
+const magpieWebOpen = ref<Instance | null>(null);
+
+/** 已配置管理页面的接入点：只有它能打开。 */
+function canOpenMagpieWeb(inst: Instance): boolean {
+  return inst.preset === 'magpie' && Boolean(inst.magpie_web?.url);
+}
+
+/** 管理页面在网关内的地址：同一来源，由网关代理并注入 Key。 */
+function magpieWebSrc(inst: Instance): string {
+  return `/admin/magpie/${inst.id}/`;
+}
 
 let quotaTimer: number | undefined;
 let tickTimer: number | undefined;
@@ -201,6 +222,9 @@ const selectedPreset = computed<InstancePreset | null>(() => {
 
 /** 该预设的地址由部署位置决定，控制台允许填写/覆盖端点。 */
 const isSelfHostedPreset = computed<boolean>(() => selectedPreset.value?.self_hosted === true);
+
+/** 该预设是 magpie 自托管网关：只有它能配置管理页面。 */
+const isMagpiePreset = computed<boolean>(() => selectedPreset.value?.id === 'magpie');
 
 /** 该预设需要单独配置额度查询凭证：火山方舟读套餐额度要用 Access Key 对。 */
 const needsQuotaCredential = computed<boolean>(() => selectedPreset.value?.quota?.kind === 'ark');
@@ -316,6 +340,10 @@ function newForm(): InstanceForm {
     proxyUrlHint: '',
     proxyHasAuth: false,
     clearProxy: false,
+    magpieWebUrl: '',
+    magpieWebKey: '',
+    magpieWebKeyHint: '',
+    magpieWebStoredUrl: '',
     maxFails: '3',
     cooldownSecs: '30',
     timeoutSecs: '0',
@@ -423,13 +451,11 @@ async function queryCandidates() {
   if (!preset) {
     return;
   }
-  if (form.id !== null && !form.apiKey.trim()) {
-    candidatesError.value = '编辑时拉取模型需要重新填写上游 API Key';
-    return;
-  }
 
   const apiKey = form.apiKey.trim();
-  if (!apiKey) {
+  // 编辑已保存的接入点时可以留空：后端会复用已存储的 Key、端点与代理。
+  const reuseStored = form.id !== null && !apiKey;
+  if (form.id === null && !apiKey) {
     candidatesError.value = '请先填写上游 API Key';
     return;
   }
@@ -439,27 +465,35 @@ async function queryCandidates() {
   candidatesError.value = '';
   try {
     const reqBody: {
+      instance_id?: number;
       preset: string;
-      api_key: string;
+      api_key?: string;
       proxy_url?: string;
       endpoints?: InstanceEndpoint[];
       allow_private_upstream?: boolean;
     } = {
       preset: form.preset,
-      api_key: apiKey,
     };
-    if (preset.self_hosted) {
-      const endpoints = collectEndpoints(form);
-      if (!endpoints) {
-        candidatesError.value = error.value || '请先填写合法的端点地址';
-        return;
-      }
-      reqBody.endpoints = endpoints;
-      reqBody.allow_private_upstream = form.allowPrivateUpstream;
+    if (form.id !== null) {
+      reqBody.instance_id = form.id;
     }
-    const proxyUrl = form.proxyUrl.trim();
-    if (proxyUrl) {
-      reqBody.proxy_url = proxyUrl;
+    if (apiKey) {
+      reqBody.api_key = apiKey;
+    }
+    if (!reuseStored) {
+      if (preset.self_hosted) {
+        const endpoints = collectEndpoints(form);
+        if (!endpoints) {
+          candidatesError.value = error.value || '请先填写合法的端点地址';
+          return;
+        }
+        reqBody.endpoints = endpoints;
+        reqBody.allow_private_upstream = form.allowPrivateUpstream;
+      }
+      const proxyUrl = form.proxyUrl.trim();
+      if (proxyUrl) {
+        reqBody.proxy_url = proxyUrl;
+      }
     }
     const result = await api<PresetModelCandidates>('/preset-models', {
       method: 'POST',
@@ -646,6 +680,10 @@ function openEdit(inst: Instance) {
     proxyUrlHint: inst.proxy_url ?? '',
     proxyHasAuth: Boolean(inst.proxy_has_auth),
     clearProxy: false,
+    magpieWebUrl: inst.magpie_web?.url ?? '',
+    magpieWebKey: '',
+    magpieWebKeyHint: inst.magpie_web?.key_hint ?? '',
+    magpieWebStoredUrl: inst.magpie_web?.url ?? '',
     maxFails: String(inst.max_fails),
     cooldownSecs: String(inst.cooldown_secs),
     timeoutSecs: String(inst.timeout_secs),
@@ -874,6 +912,24 @@ async function save() {
     payload.proxy_url = f.proxyUrl.trim();
   }
 
+  // magpie 管理页面：只有 magpie 预设才有；编辑时 Key 留空表示沿用已保存的 Key。
+  if (isMagpiePreset.value) {
+    const webUrl = f.magpieWebUrl.trim();
+    const webKey = f.magpieWebKey.trim();
+    if (!webUrl) {
+      if (f.magpieWebKeyHint) {
+        // 原来配置过，现在地址被清空：整组清除。
+        payload.magpie_web = { url: '', key: '' };
+      }
+    } else if (webKey) {
+      payload.magpie_web = { url: webUrl, key: webKey };
+    } else if (f.id === null || !f.magpieWebKeyHint || webUrl !== f.magpieWebStoredUrl) {
+      error.value = '请填写 magpie 管理页面的 Key（修改地址后需要重新填写）';
+      return;
+    }
+    // 地址未变且 Key 留空：不提交该字段，后端保留原配置。
+  }
+
   saving.value = true;
   error.value = '';
   const isCreate = f.id === null;
@@ -1042,6 +1098,15 @@ onUnmounted(() => {
             <span>文档</span>
           </a>
           <button
+            v-if="canOpenMagpieWeb(inst)"
+            type="button"
+            class="ghost sm"
+            @click="magpieWebOpen = inst"
+          >
+            <AppIcon name="external" :size="13" />
+            <span>打开 Magpie</span>
+          </button>
+          <button
             type="button"
             class="ghost sm"
             :disabled="Boolean(testingIds[inst.id])"
@@ -1144,6 +1209,25 @@ onUnmounted(() => {
         <code v-for="mName in usedBy(inst.name)" :key="mName">{{ mName }}</code>
       </div>
     </div>
+
+    <BaseModal
+      v-if="magpieWebOpen"
+      :title="`Magpie · ${magpieWebOpen.name}`"
+      full
+      @close="magpieWebOpen = null"
+    >
+      <!-- 管理页面与控制台同源，必须保留同源才能携带会话；网关已注入 magpie 的登录 Key。 -->
+      <iframe
+        class="magpie-web-frame"
+        :src="magpieWebSrc(magpieWebOpen)"
+        :title="`magpie ${magpieWebOpen.name}`"
+      />
+      <template #footer>
+        <p class="field-hint">
+          管理页面由网关代理并使用已保存的 Key 登录，仅在控制台内可见，不对外公开。
+        </p>
+      </template>
+    </BaseModal>
 
     <BaseModal
       v-if="editing"
@@ -1378,14 +1462,14 @@ onUnmounted(() => {
 
           <p class="field-hint">
             <template v-if="selectedPreset?.dynamic_models">
-              模型名由 magpie 决定，通常是 <code>provider/model</code> 形式；先填写 Key
-              再从上游拉取。
+              模型名由 magpie 决定，通常是 <code>provider/model</code> 形式；填写 Key
+              后从上游拉取（已保存的接入点会复用已存 Key）。
             </template>
             模型页绑定该接入点时，仅允许从这里声明的上游模型名中选择。
           </p>
 
           <div
-            v-if="editing.mode === 'builtin' && (editing.id === null || isSelfHostedPreset)"
+            v-if="editing.mode === 'builtin'"
             class="stack"
             style="padding-top: 6px; border-top: 1px solid var(--border-subtle)"
           >
@@ -1394,7 +1478,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="ghost sm"
-                  :disabled="candidatesLoading || !editing.apiKey.trim()"
+                  :disabled="candidatesLoading || (editing.id === null && !editing.apiKey.trim())"
                   @click="queryCandidates"
                 >
                   <AppIcon name="search" :size="13" />
@@ -1409,7 +1493,12 @@ onUnmounted(() => {
                   全部添加（{{ filteredCandidates.length }}）
                 </button>
               </div>
-              <span v-if="!editing.apiKey.trim()" class="field-hint">请先填写上方 API Key</span>
+              <span v-if="editing.id === null && !editing.apiKey.trim()" class="field-hint">
+                请先填写上方 API Key
+              </span>
+              <span v-else-if="editing.id !== null && !editing.apiKey.trim()" class="field-hint">
+                将复用已保存的 API Key
+              </span>
             </div>
 
             <div v-if="candidates.length" class="input-wrap" style="max-width: 300px">
@@ -1552,6 +1641,40 @@ onUnmounted(() => {
                   </label>
                 </div>
               </div>
+              <template v-if="isMagpiePreset">
+                <div class="field">
+                  <label for="instance-magpie-web-url">Magpie 管理页面地址（可选）</label>
+                  <input
+                    id="instance-magpie-web-url"
+                    v-model="editing.magpieWebUrl"
+                    type="text"
+                    autocomplete="off"
+                    placeholder="例如 http://magpie:3430"
+                  />
+                </div>
+                <div class="field">
+                  <label for="instance-magpie-web-key">
+                    Magpie 管理页面 Key
+                    <span v-if="editing.magpieWebKeyHint" class="muted">
+                      （当前 {{ editing.magpieWebKeyHint }}，留空保持不变）
+                    </span>
+                  </label>
+                  <input
+                    id="instance-magpie-web-key"
+                    v-model="editing.magpieWebKey"
+                    type="password"
+                    autocomplete="new-password"
+                    :placeholder="editing.magpieWebKeyHint ? '留空保留已有 Key' : 'MAGPIE_WEB_KEY'"
+                  />
+                </div>
+                <div class="field span-2">
+                  <p class="field-hint">
+                    填写后，接入点卡片会出现「打开
+                    Magpie」按钮，管理页面由网关代理并在控制台内打开， Key
+                    只保存在网关，不需要对外公开管理页面地址。
+                  </p>
+                </div>
+              </template>
             </div>
           </div>
         </details>

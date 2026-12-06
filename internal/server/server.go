@@ -84,6 +84,7 @@ type Server struct {
 	loginSem     chan struct{}
 	quota        *quota.Service
 	magpieQuota  *magpieQuotaCache
+	magpieWeb    *magpieWebCache
 	alert        *alert.Notifier
 }
 
@@ -134,6 +135,7 @@ func New(o Options) (*Server, error) {
 		loginSem:       make(chan struct{}, 4),
 		quota:          quotaService,
 		magpieQuota:    newMagpieQuotaCache(),
+		magpieWeb:      newMagpieWebCache(),
 		alert:          o.Alert,
 	}
 	s.SetMetricsToken(o.MetricsToken)
@@ -239,6 +241,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/readyz", s.handleReady)
 	mux.Handle("/metrics", s.metricsHandler())
 	mux.Handle("/admin/api/", s.adminGuard(http.HandlerFunc(s.handleAdmin)))
+	mux.Handle(magpieWebPrefix, s.adminGuard(http.HandlerFunc(s.handleMagpieWeb)))
 	mux.HandleFunc("/", s.handleRoot)
 	return s.securityHeaders(s.recoverer(s.withRequestID(normalizePath(mux))))
 }
@@ -262,6 +265,15 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// handleMagpieWeb guards the proxied magpie management page with the console
+// session, exactly like the admin API, and hands the request to the proxy.
+func (s *Server) handleMagpieWeb(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	s.adminMagpieWeb(w, r)
 }
 
 // isHTTPS reports whether the request reached the gateway over TLS. A forwarded

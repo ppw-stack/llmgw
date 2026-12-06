@@ -36,6 +36,9 @@ type InstanceSpec struct {
 	FailoverStatuses []int
 	// EncryptedProxyURL holds the encrypted optional outbound proxy URL.
 	EncryptedProxyURL string
+	// EncryptedMagpieWeb holds the encrypted management page configuration of
+	// a self-hosted magpie gateway. It is empty when the instance has none.
+	EncryptedMagpieWeb string
 }
 
 // InstanceRecord is the storage form of an instance.
@@ -97,7 +100,7 @@ func (s *Store) CountInstances() (int, error) {
 // instanceRecordColumns lists the columns of an instance read, in the order
 // scanInstanceRecord expects them.
 const instanceRecordColumns = `id, name, preset, key_enc, quota_cred_enc, endpoints_json, models_json,
-	allow_private, session_header, failover_statuses_json, proxy_url_enc, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
+	allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
 type rowScanner interface {
@@ -150,7 +153,7 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 	)
 	if err := row.Scan(&rec.ID, &rec.Name, &rec.Preset, &rec.EncryptedKey, &rec.EncryptedQuotaCredential,
 		&endpoints, &models, &allowPrivate, &rec.SessionHeader, &statuses, &rec.EncryptedProxyURL,
-		&rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs,
+		&rec.EncryptedMagpieWeb, &rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs,
 		&created, &updated); err != nil {
 		return InstanceRecord{}, err
 	}
@@ -200,12 +203,12 @@ func (s *Store) CreateInstance(spec InstanceSpec) (*InstanceRecord, error) {
 	}
 	now := nowStamp()
 	res, err := s.db.Exec(`INSERT INTO instances(name, preset, key_enc, quota_cred_enc, endpoints_json,
-		models_json, allow_private, session_header, failover_statuses_json, proxy_url_enc, max_fails, cooldown_secs, timeout_secs,
-		created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		models_json, allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc,
+		max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
-		spec.EncryptedProxyURL, spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, now, now)
+		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -237,11 +240,11 @@ func (s *Store) UpdateInstance(id int64, spec InstanceSpec) error {
 		statusesJSON = []byte("[]")
 	}
 	res, err := s.db.Exec(`UPDATE instances SET name=?, preset=?, key_enc=?, quota_cred_enc=?, endpoints_json=?,
-		models_json=?, allow_private=?, session_header=?, failover_statuses_json=?, proxy_url_enc=?, max_fails=?, cooldown_secs=?,
-		timeout_secs=?, updated_at=? WHERE id=?`,
+		models_json=?, allow_private=?, session_header=?, failover_statuses_json=?, proxy_url_enc=?, magpie_web_enc=?,
+		max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
-		spec.EncryptedProxyURL, spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
+		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
 	if err != nil {
 		return err
 	}
@@ -471,6 +474,10 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 			}
 			proxyURL = plain
 		}
+		magpieWeb, err := decryptMagpieWeb(box, rec.EncryptedMagpieWeb)
+		if err != nil {
+			return nil, nil, fmt.Errorf("instance %q: cannot decrypt magpie web: %w", rec.Name, err)
+		}
 		instances = append(instances, config.Instance{
 			Name:                 rec.Name,
 			Preset:               rec.Preset,
@@ -485,6 +492,7 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 			SessionHeader:        sessionHeaderFor(rec),
 			FailoverStatuses:     rec.FailoverStatuses,
 			ProxyURL:             proxyURL,
+			MagpieWeb:            magpieWeb,
 		})
 	}
 
@@ -535,6 +543,10 @@ func (s *Store) ImportTopology(instances []config.Instance, models []config.Mode
 			}
 			encryptedProxyURL = enc
 		}
+		encryptedMagpieWeb, err := encryptMagpieWeb(box, inst.MagpieWeb)
+		if err != nil {
+			return fmt.Errorf("instance %q: encrypt magpie web: %w", inst.Name, err)
+		}
 		spec := InstanceSpec{
 			Name:                     inst.Name,
 			Preset:                   inst.Preset,
@@ -549,6 +561,7 @@ func (s *Store) ImportTopology(instances []config.Instance, models []config.Mode
 			SessionHeader:            inst.SessionHeader,
 			FailoverStatuses:         inst.FailoverStatuses,
 			EncryptedProxyURL:        encryptedProxyURL,
+			EncryptedMagpieWeb:       encryptedMagpieWeb,
 		}
 		if _, err := s.CreateInstance(spec); err != nil {
 			if isUniqueViolation(err) {
@@ -631,6 +644,42 @@ func decryptQuotaCredential(box *secret.Box, encrypted string) (config.QuotaCred
 		return config.QuotaCredential{}, fmt.Errorf("decode quota credential: %w", err)
 	}
 	return cred, nil
+}
+
+// encryptMagpieWeb encrypts the management page configuration of a magpie
+// gateway. The key it carries is a secret like the upstream API key, and the
+// address is stored with it so one ciphertext describes one destination. An
+// empty configuration is stored as an empty string.
+func encryptMagpieWeb(box *secret.Box, web config.MagpieWeb) (string, error) {
+	if web.Empty() {
+		return "", nil
+	}
+	raw, err := json.Marshal(web)
+	if err != nil {
+		return "", fmt.Errorf("encode magpie web: %w", err)
+	}
+	encrypted, err := box.Encrypt(string(raw))
+	if err != nil {
+		return "", fmt.Errorf("encrypt magpie web: %w", err)
+	}
+	return encrypted, nil
+}
+
+// decryptMagpieWeb reads the management page configuration of an instance
+// back.
+func decryptMagpieWeb(box *secret.Box, encrypted string) (config.MagpieWeb, error) {
+	if encrypted == "" {
+		return config.MagpieWeb{}, nil
+	}
+	raw, err := box.Decrypt(encrypted)
+	if err != nil {
+		return config.MagpieWeb{}, err
+	}
+	var web config.MagpieWeb
+	if err := json.Unmarshal([]byte(raw), &web); err != nil {
+		return config.MagpieWeb{}, fmt.Errorf("decode magpie web: %w", err)
+	}
+	return web, nil
 }
 
 // isUniqueViolation reports whether the error is a unique constraint failure.

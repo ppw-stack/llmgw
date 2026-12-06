@@ -94,6 +94,29 @@ type Instance struct {
 	// ProxyURL is an optional outbound proxy for this instance (http, https,
 	// socks5, or socks5h). Empty inherits the process proxy environment.
 	ProxyURL string `yaml:"proxy_url"`
+	// MagpieWeb is the configuration of the management page of a self-hosted
+	// magpie gateway. It is only read for the magpie preset: the console
+	// proxies that page through the gateway so it is reachable from the
+	// console without being published on the network.
+	MagpieWeb MagpieWeb `yaml:"magpie_web"`
+}
+
+// MagpieWeb describes how to reach the management page of a magpie gateway.
+// The page runs on its own port beside the OpenAI-compatible API, and is
+// guarded by a key that is traded for a cookie; the gateway holds the key
+// and never hands it to the browser.
+type MagpieWeb struct {
+	// URL is the base address of the magpie web page, without a trailing
+	// slash (for example http://magpie:3430).
+	URL string `yaml:"url"`
+	// Key is the MAGPIE_WEB_KEY of that magpie. It is stored encrypted like
+	// the upstream API key and never echoed back.
+	Key string `yaml:"key"`
+}
+
+// Empty reports whether the management page is not configured.
+func (m MagpieWeb) Empty() bool {
+	return m.URL == "" && m.Key == ""
 }
 
 // ModelInstance binds a model to one concrete upstream model of one instance.
@@ -375,6 +398,36 @@ func NormalizeInstance(in *Instance) error {
 		return err
 	}
 	in.ProxyURL = proxyURL
+	return in.normalizeMagpieWeb()
+}
+
+// normalizeMagpieWeb validates the management page configuration of a
+// self-hosted magpie gateway. It is refused on any other preset: the console
+// would otherwise offer a "open magpie" action that proxies an unrelated
+// address with the operator's session. The address goes through the same
+// check as an endpoint, so a page on loopback or a private network needs
+// allow_private_upstream exactly like the API itself.
+func (in *Instance) normalizeMagpieWeb() error {
+	in.MagpieWeb.URL = strings.TrimSpace(in.MagpieWeb.URL)
+	in.MagpieWeb.Key = strings.TrimSpace(in.MagpieWeb.Key)
+	if in.MagpieWeb.Empty() {
+		return nil
+	}
+	pr, ok := preset.Lookup(in.Preset)
+	if !ok || pr.Family != "magpie" {
+		return fmt.Errorf("instance %q: magpie_web is only supported on the magpie preset", in.Name)
+	}
+	if in.MagpieWeb.URL == "" || in.MagpieWeb.Key == "" {
+		return fmt.Errorf("instance %q: magpie_web needs both url and key", in.Name)
+	}
+	if strings.ContainsAny(in.MagpieWeb.Key, " \t\r\n") {
+		return fmt.Errorf("instance %q: magpie_web.key must not contain whitespace", in.Name)
+	}
+	base, err := normalizeBaseURL(in.Name, "magpie_web.url", in.MagpieWeb.URL, in.AllowPrivateUpstream)
+	if err != nil {
+		return err
+	}
+	in.MagpieWeb.URL = base
 	return nil
 }
 

@@ -122,6 +122,12 @@ instances:
   #     - {protocol: openai, base_url: "http://127.0.0.1:3425/v1"}
   #     - {protocol: anthropic, base_url: "http://127.0.0.1:3425"}
   #   models: [deepseek/deepseek-chat]
+  #   # 可选：magpie 管理页面（`magpie web`，默认 3430 端口）。配置后控制台卡片出现
+  #   # 「打开 Magpie」按钮，页面由网关代理后在控制台内打开，无需对外公开 3430 端口。
+  #   # key 即 magpie 的 MAGPIE_WEB_KEY，加密保存、不回显。
+  #   # magpie_web:
+  #   #   url: "http://127.0.0.1:3430"
+  #   #   key: "${MAGPIE_WEB_KEY}"
 
   # 自定义端点：任意 code plan 都是「一个 Key + 1~2 个端点」。
   #

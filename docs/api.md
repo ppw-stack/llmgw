@@ -181,7 +181,7 @@ OpenCode Go 与 MiniMax 编码套餐直接用上游 Key 查额度；火山方舟
 
 #### 查询上游可用模型
 
-创建内置端点时，可以用待保存的 Key 向上游模型列表接口查询候选模型。该接口只用于本次查询，Key 不会落库。
+创建内置端点时，可以用待保存的 Key 向上游模型列表接口查询候选模型。该接口只用于本次查询，Key 不会落库。编辑已保存的接入点时可只提交 `instance_id`，复用已存储的 Key 重新拉取；若显式提交新的 `api_key`，则按请求里的端点与代理查询。
 
 ```
 POST /admin/api/preset-models
@@ -222,6 +222,17 @@ POST /admin/api/preset-models
   ]
 }
 ```
+
+- 编辑已保存的接入点时，只需提交 `instance_id` 即可复用已存储的 Key、端点、代理与内网放行策略，无需重新粘贴 API Key：
+
+```
+POST /admin/api/preset-models
+{
+  "instance_id": 3
+}
+```
+
+  此时请求里的 `preset`、`endpoints`、`proxy_url` 与 `allow_private_upstream` 都会被忽略，已存储的 Key 只会发往该接入点保存的目标；如需用新 Key 查询新地址，请显式提交 `api_key`。
 
 - 内置端点只支持预设目录里的 `preset`；自定义端点不提供该查询。
 
@@ -355,6 +366,27 @@ PUT /admin/api/instances/1
 - `allow_private_upstream` **省略即关闭**：这个开关一旦放行内网地址就相当于把网关
   变成内网代理，所以后端按「没带就是关」处理。更新时要保留已放行的状态，必须显式
   带上 `"allow_private_upstream": true`。
+- `proxy_url` 省略保留现有代理，空字符串清除，非空值整体替换（含密码时代理地址只回显脱敏值）。
+- `magpie_web` 仅 `magpie` 预设可用，其它预设提交返回 `400`。省略保留现有配置；
+  `url` 与 `key` 都为空表示清除；非空时两者必须同时提供。地址指向本机 / 内网同样要求
+  `allow_private_upstream: true`。Key 加密存储，读取时只回显 `key_hint`。
+
+#### Magpie 管理页面
+
+`magpie` 预设接入点可以配置管理页面（`magpie_web`），配置后控制台卡片出现「打开 Magpie」按钮，
+页面由网关反向代理后在控制台内打开，**不需要把 magpie 的管理端口对外公开**：
+
+```
+GET /admin/magpie/{instance_id}/          → magpie 管理页面（同源，要求控制台会话）
+GET /admin/magpie/{instance_id}/api/...   → 转发到 magpie 页面自己的 API
+```
+
+- 鉴权与 `/admin/api/` 一致（控制台会话 cookie 或 Bearer Token），没有会话返回 `401`。
+- 网关把保存的 `magpie_web.key` 作为 magpie 期望的登录 cookie 注入上游请求，浏览器**拿不到这个 Key**，
+  上游返回的 `Set-Cookie` 也不会透传给浏览器。
+- 页面里根相对引用（`/api/`、`/icons/`、`/plugins/`、`/_magpie/` 等）会被改写到 `/admin/magpie/{id}/` 下，
+  使页面能在控制台来源内工作。
+- 地址未配置返回 `400`；magpie 不可达返回 `502`。
 
 #### 删除
 
@@ -681,7 +713,7 @@ POST /admin/api/instances
 
 ### Magpie 账号额度
 
-Magpie 的额度不是固定窗口，而是网关里每个账号自己的套餐 / 积分窗口。控制台的「Magpie 额度」页走独立接口，不会混进上面的 `/admin/api/quota`。
+Magpie 的额度不是固定窗口，而是网关里每个账号自己的套餐 / 积分窗口。接口独立于上面的 `/admin/api/quota`，供脚本或嵌入的 magpie 管理页面之外的只读场景使用。
 
 ```
 GET /admin/api/magpie/quotas

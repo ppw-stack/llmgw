@@ -1,0 +1,434 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pw/llmgw/internal/store"
+)
+
+// magpieWebPrefix is the path the management page of a magpie gateway is
+// served under, followed by the instance id: /admin/magpie/{id}/. Keeping the
+// id in the path lets the proxy read the destination from the stored
+// instance on every request, so a changed address or key applies without a
+// restart, and lets the console show one gateway per access point.
+const magpieWebPrefix = "/admin/magpie/"
+
+// magpieCookiePrefix is the prefix of the cookie magpie's web page trades
+// its key for. The name carries the port magpie itself listens on, which is
+// not necessarily the port of the configured address, so the proxy reads
+// the exact name from magpie's own sign-in answer instead of guessing it.
+const magpieCookiePrefix = "magpie_web_"
+
+// magpieWebHandshakeTimeout bounds the one request that learns the cookie
+// name of a magpie page.
+const magpieWebHandshakeTimeout = 10 * time.Second
+
+// magpieMaxRewriteBody caps how much of a text response is read to rewrite
+// root-relative references. The scripts of the page are a few hundred
+// kilobytes; anything far larger is not something to buffer.
+const magpieMaxRewriteBody = 8 << 20
+
+// magpieRootPrefixes are the root-relative path prefixes the magpie page
+// refers to its own origin with. Under this proxy the page lives at
+// /admin/magpie/{id}/, so each of them has to be answered there.
+var magpieRootPrefixes = []string{"/api/", "/_magpie/", "/icons/", "/plugins/", "/manifest.json", "/a/"}
+
+// magpieFrameContentSecurityPolicy is the policy of the proxied magpie page.
+// Unlike the console, it must be framable by the console, so it allows one
+// ancestor: itself. The scripts come from the same origin through this
+// proxy, so the rest of the console policy applies unchanged.
+const magpieFrameContentSecurityPolicy = "default-src 'self'; script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
+	"connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+
+// magpieWebSession is everything the proxy needs for one magpie page: where
+// it is, the key it expects, the cookie name that key goes into, and a
+// transport to reach it. The transport is kept because the page loads
+// dozens of files, each of which would otherwise build a connection pool of
+// its own.
+type magpieWebSession struct {
+	target    *url.URL
+	key       string
+	cookie    string
+	transport http.RoundTripper
+}
+
+// magpieWebCache keeps the session of each configured magpie access point.
+// An entry is reused while the stored address and key stay the same; any
+// change makes the next request sign in again. At most one sign-in runs per
+// access point: the requests arriving while it runs wait for its result
+// instead of each signing in on their own.
+type magpieWebCache struct {
+	mu       sync.Mutex
+	sessions map[int64]magpieWebSession
+	pending  map[int64]*magpieWebPending
+}
+
+// magpieWebPending is a sign-in in progress for one access point. done is
+// closed once session and err are set.
+type magpieWebPending struct {
+	done    chan struct{}
+	session magpieWebSession
+	err     error
+}
+
+func newMagpieWebCache() *magpieWebCache {
+	return &magpieWebCache{
+		sessions: map[int64]magpieWebSession{},
+		pending:  map[int64]*magpieWebPending{},
+	}
+}
+
+// delete drops the session of an instance, e.g. when it is updated or removed.
+func (c *magpieWebCache) delete(id int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s, ok := c.sessions[id]; ok {
+		closeIdleMagpieConns(s.transport)
+	}
+	delete(c.sessions, id)
+}
+
+// closeIdleMagpieConns releases the connections of a transport that no
+// session uses any more, instead of leaving them to its idle timeout.
+func closeIdleMagpieConns(transport http.RoundTripper) {
+	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// adminMagpieWeb serves the management page of one magpie access point.
+// The browser never learns the magpie key: the proxy adds it as the cookie
+// the page expects, and the request is already authorised by the console
+// session, so the page is reachable from the console and from nowhere else.
+func (s *Server) adminMagpieWeb(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, magpieWebPrefix)
+	idText, _, _ := strings.Cut(rest, "/")
+	id, ok := parseID(idText)
+	if !ok {
+		writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+		return
+	}
+	rec, err := s.findInstanceRecord(id)
+	if err != nil {
+		s.log.Error("find instance for magpie web", "request_id", requestID(r), "instance_id", id, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if rec == nil {
+		writeAdminError(w, http.StatusNotFound, "instance not found")
+		return
+	}
+	target, key, err := s.magpieWebTarget(r.Context(), rec)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx := r.Context()
+	if rec.AllowPrivateUpstream {
+		ctx = context.WithValue(ctx, instanceTestAllowPrivateKey{}, true)
+	}
+	session, err := s.magpieWebSessionFor(ctx, id, target, key)
+	if err != nil {
+		s.log.Warn("magpie web sign-in", "request_id", requestID(r), "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusBadGateway, "magpie 拒绝了管理页面 Key，或管理页面无法访问；请检查接入点里的地址与 MAGPIE_WEB_KEY")
+		return
+	}
+
+	prefix := magpieWebPrefix + strconv.FormatInt(id, 10)
+	// ingress.Normalize drops a trailing slash, so the frame document arrives
+	// as the prefix itself; the page is served under prefix + "/".
+	r.URL.Path = strings.TrimPrefix(r.URL.Path, prefix)
+	if r.URL.Path == "" {
+		r.URL.Path = "/"
+	}
+	// securityHeaders already marked this response "do not frame", which is
+	// right for the console but wrong for the page the console frames. The
+	// frame document is served from this path, and only from here, so the
+	// console's policy is replaced by one that allows exactly the console
+	// as its ancestor. An error answer above keeps the strict policy.
+	w.Header().Del("X-Frame-Options")
+	w.Header().Set("Content-Security-Policy", magpieFrameContentSecurityPolicy)
+	newMagpieWebProxy(s, session, prefix+"/", rec.AllowPrivateUpstream).ServeHTTP(w, r.WithContext(ctx))
+}
+
+// magpieWebTarget resolves the stored management page configuration of an
+// instance into a proxy destination and the key magpie expects.
+func (s *Server) magpieWebTarget(ctx context.Context, rec *store.InstanceRecord) (*url.URL, string, error) {
+	// The page is only part of the magpie preset. Checking it here keeps a
+	// record that no longer matches its preset (an import or an older row)
+	// from forwarding the console with a stored key.
+	if rec.Preset != "magpie" {
+		return nil, "", errors.New("this access point is not on the magpie preset")
+	}
+	if rec.EncryptedMagpieWeb == "" {
+		return nil, "", errors.New("this access point has no magpie management page configured")
+	}
+	web, err := s.decryptMagpieWeb(rec.EncryptedMagpieWeb)
+	if err != nil {
+		s.log.Error("decrypt magpie web", "request_id", requestIDFromContext(ctx), "instance", rec.Name, "err", err)
+		return nil, "", errors.New("cannot read the magpie management page configuration")
+	}
+	if web.URL == "" || web.Key == "" {
+		return nil, "", errors.New("this access point has no magpie management page configured")
+	}
+	target, err := url.Parse(web.URL)
+	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") {
+		return nil, "", errors.New("the magpie management page address is not an absolute http(s) URL")
+	}
+	return target, web.Key, nil
+}
+
+// magpieWebSessionFor returns the cached session of an access point, signing
+// in again when the address or the key changed since it was made. The page
+// loads dozens of files at once, and each would be a cache miss while the
+// first sign-in is still running, so the requests of one access point share
+// a single sign-in instead of sending one each.
+func (s *Server) magpieWebSessionFor(ctx context.Context, id int64, target *url.URL, key string) (magpieWebSession, error) {
+	for {
+		// The cache lock is global to the access points, so neither the
+		// sign-in request nor the wait for one may happen under it: one
+		// slow or unreachable magpie would otherwise hold up the pages of
+		// every other access point.
+		s.magpieWeb.mu.Lock()
+		cached, ok := s.magpieWeb.sessions[id]
+		if ok && cached.key == key && cached.target.String() == target.String() {
+			s.magpieWeb.mu.Unlock()
+			return cached, nil
+		}
+		if pending, ok := s.magpieWeb.pending[id]; ok {
+			s.magpieWeb.mu.Unlock()
+			select {
+			case <-pending.done:
+			case <-ctx.Done():
+				return magpieWebSession{}, fmt.Errorf("wait for magpie sign-in: %w", ctx.Err())
+			}
+			// The sign-in may have been for another address or key (the
+			// access point changed meanwhile); look at the cache again
+			// and sign in only if it still does not answer this request.
+			continue
+		}
+		pending := &magpieWebPending{done: make(chan struct{})}
+		s.magpieWeb.pending[id] = pending
+		s.magpieWeb.mu.Unlock()
+
+		pending.session, pending.err = s.magpieWebSignInInstance(ctx, id, target, key)
+		close(pending.done)
+		s.magpieWeb.mu.Lock()
+		delete(s.magpieWeb.pending, id)
+		s.magpieWeb.mu.Unlock()
+		return pending.session, pending.err
+	}
+}
+
+// magpieWebSignInInstance signs in to an access point and stores the
+// resulting session as the one of its instance.
+func (s *Server) magpieWebSignInInstance(ctx context.Context, id int64, target *url.URL, key string) (magpieWebSession, error) {
+	// Every request waiting on this sign-in shares its result, so it must
+	// not be cut short because the request that started it went away; the
+	// timeout of the sign-in request bounds it instead.
+	signInCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), magpieWebHandshakeTimeout)
+	defer cancel()
+	transport := s.connectivityTestClient().Transport
+	cookie, err := magpieWebSignIn(signInCtx, transport, target, key)
+	if err != nil {
+		closeIdleMagpieConns(transport)
+		return magpieWebSession{}, err
+	}
+	session := magpieWebSession{target: target, key: key, cookie: cookie, transport: transport}
+
+	s.magpieWeb.mu.Lock()
+	defer s.magpieWeb.mu.Unlock()
+	// The pending marker makes this request the only writer for the
+	// instance, so the entry found here is one this sign-in replaces: its
+	// address or key no longer match, and nothing reaches its connections
+	// any more. They are released now rather than at their idle timeout.
+	if current, ok := s.magpieWeb.sessions[id]; ok && current.transport != transport {
+		closeIdleMagpieConns(current.transport)
+	}
+	s.magpieWeb.sessions[id] = session
+	return session, nil
+}
+
+// magpieWebSignIn learns the cookie name of a magpie page by making the one
+// request the page's own sign-in link makes: the key in the query, which
+// magpie trades for its cookie and a redirect. The transport is the
+// connectivity-test one, so the private-address guard applies to this
+// request exactly like to the proxied ones.
+//
+// A 401 means magpie does not know the key; it is reported as such so the
+// console can tell the operator. An answer without a cookie falls back to
+// the name magpie derives from its listening port, which is right whenever
+// the configured address is the address magpie listens on.
+func magpieWebSignIn(ctx context.Context, transport http.RoundTripper, target *url.URL, key string) (string, error) {
+	signIn := *target
+	signIn.Path = "/"
+	signIn.RawQuery = "k=" + url.QueryEscape(key)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, signIn.String(), nil)
+	if err != nil {
+		return "", fmt.Errorf("build magpie sign-in request: %w", err)
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   magpieWebHandshakeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", magpieSignInError(err, key)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", errors.New("magpie does not accept the configured key")
+	}
+	if cookies := resp.Cookies(); len(cookies) > 0 && cookies[0].Name != "" {
+		return cookies[0].Name + "=" + key, nil
+	}
+	return magpieCookiePrefix + target.Port() + "=" + key, nil
+}
+
+// magpieSignInError makes a failed sign-in safe to log. net/http wraps a
+// request failure in *url.Error, whose text is the full request URL, and this
+// URL carries the key in its query. The wrapper is dropped and any remaining
+// occurrence of the key is masked, so the credential never reaches a log.
+func magpieSignInError(err error, key string) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	message := err.Error()
+	masked := message
+	if key != "" {
+		for _, secret := range []string{key, url.QueryEscape(key)} {
+			masked = strings.ReplaceAll(masked, secret, "***")
+		}
+	}
+	if masked != message {
+		return fmt.Errorf("reach magpie sign-in: %s", masked)
+	}
+	return fmt.Errorf("reach magpie sign-in: %w", err)
+}
+
+// newMagpieWebProxy builds the reverse proxy in front of one magpie page.
+//
+// Every request the browser frame makes already carries the console
+// session; what magpie wants instead is its own key in its own cookie, so
+// the proxy swaps the cookies and presents the request as the page itself
+// would: an Origin magpie trusts. The destination is reached through the
+// connectivity-test transport, so the private-address guard and the
+// per-instance proxy apply as for the API.
+func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allowPrivate bool) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Transport:     session.transport,
+		FlushInterval: -1, // the page polls and streams; do not hold answers back
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(session.target)
+			// The console session cookie must not leave the gateway, and
+			// magpie must see the key it expects, in the cookie it reads.
+			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del("Referer")
+			// magpie judges a write against its own page by Origin and
+			// Sec-Fetch-Site. The frame is a same-origin document of the
+			// console, so the browser marks the request same-origin, but
+			// the Origin it sends names the console; present magpie's own.
+			if pr.In.Header.Get("Origin") != "" {
+				pr.Out.Header.Set("Origin", session.target.Scheme+"://"+session.target.Host)
+			}
+			pr.Out.Header.Set("Cookie", session.cookie)
+			// The proxy rewrites text answers, so it needs them uncompressed.
+			// magpie gzips what the browser would take; asking for identity
+			// keeps the bytes plain.
+			pr.Out.Header.Set("Accept-Encoding", "identity")
+			if allowPrivate {
+				pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), instanceTestAllowPrivateKey{}, true))
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			return rewriteMagpieResponse(resp, prefix)
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			s.log.Warn("magpie web proxy request", "request_id", requestID(r), "err", err)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "magpie 管理页面无法访问")
+		},
+	}
+}
+
+// rewriteMagpieResponse adapts an answer of the magpie page to the path it is
+// served under. The page refers to its own origin with root-relative paths,
+// so each such reference is answered under the proxy prefix instead. The
+// frame-breaking headers of the upstream are dropped: the console frames the
+// page, and its own policy on this path allows exactly that.
+func rewriteMagpieResponse(resp *http.Response, prefix string) error {
+	// The console frames this page, so the upstream's own frame-breaking
+	// headers go; the frame document's policy is set by the handler.
+	resp.Header.Del("X-Frame-Options")
+	resp.Header.Del("Content-Security-Policy")
+	// No cookie of magpie's reaches the browser: the proxy holds the key,
+	// and the console's own session is the only cookie on this origin.
+	resp.Header.Del("Set-Cookie")
+	// A redirect of the page names its own root, which the browser could
+	// not reach; it is answered under the prefix instead.
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") {
+			resp.Header.Set("Location", prefix+strings.TrimPrefix(loc, "/"))
+		} else {
+			resp.Header.Del("Location")
+		}
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !isRewritableMagpieContent(ct) || resp.StatusCode == http.StatusNotModified {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, magpieMaxRewriteBody+1))
+	resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("read magpie response: %w", err)
+	}
+	if len(body) > magpieMaxRewriteBody {
+		return errors.New("magpie response exceeds the rewrite limit")
+	}
+	rewritten := rewriteMagpieBody(body, prefix)
+	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
+	resp.ContentLength = int64(len(rewritten))
+	resp.Header.Del("Content-Length")
+	resp.Header.Del("Content-Encoding")
+	return nil
+}
+
+func isRewritableMagpieContent(ct string) bool {
+	return strings.HasPrefix(ct, "text/html") || strings.Contains(ct, "javascript")
+}
+
+// rewriteMagpieBody points the root-relative references of the page at the
+// proxy prefix. The page is served from prefix, so a path such as /api/x
+// becomes /admin/magpie/{id}/api/x. The references appear as quoted string
+// literals in the page's scripts and as attribute values in its markup; both
+// are a quote followed by the path, so one pass over each prefix covers them.
+// A relative reference such as "app.css" already resolves against the
+// prefix, so it is left alone.
+func rewriteMagpieBody(body []byte, prefix string) []byte {
+	out := body
+	for _, p := range magpieRootPrefixes {
+		for _, q := range []string{"\"", "'", "`"} {
+			out = bytes.ReplaceAll(out, []byte(q+p), []byte(q+prefix+p[1:]))
+		}
+	}
+	return out
+}

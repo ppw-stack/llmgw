@@ -14,7 +14,6 @@ import ModelsView from './views/ModelsView.vue';
 import KeysView from './views/KeysView.vue';
 import LogsView from './views/LogsView.vue';
 import AccessView from './views/AccessView.vue';
-import MagpieQuotaView from './views/MagpieQuotaView.vue';
 
 interface NavTab {
   id: string;
@@ -27,13 +26,6 @@ interface NavTab {
 const tabs = [
   { id: 'overview', label: '概览', icon: 'overview', group: 'observe', component: OverviewView },
   { id: 'logs', label: '请求日志', icon: 'logs', group: 'observe', component: LogsView },
-  {
-    id: 'magpie-quota',
-    label: 'Magpie 额度',
-    icon: 'quota',
-    group: 'observe',
-    component: MagpieQuotaView,
-  },
   {
     id: 'instances',
     label: '上游接入点',

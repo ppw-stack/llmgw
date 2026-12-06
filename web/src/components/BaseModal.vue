@@ -6,8 +6,10 @@ withDefaults(
   defineProps<{
     title: string;
     wide?: boolean;
+    /** full 让面板几乎占满窗口，用于承载嵌入的整页内容。 */
+    full?: boolean;
   }>(),
-  { wide: false },
+  { wide: false, full: false },
 );
 
 const emit = defineEmits<{ close: [] }>();
@@ -85,7 +87,7 @@ onUnmounted(() => {
     <div
       ref="panel"
       class="modal-panel"
-      :class="{ wide }"
+      :class="{ wide, full }"
       role="dialog"
       aria-modal="true"
       :aria-label="title"
@@ -136,6 +138,17 @@ onUnmounted(() => {
 
 .modal-panel.wide {
   max-width: 780px;
+}
+
+/* 承载整页内容（如嵌入的管理页面）：几乎占满窗口，正文不再留内边距。 */
+.modal-panel.full {
+  max-width: min(1200px, 96vw);
+  height: 92vh;
+}
+
+.modal-panel.full .modal-body {
+  padding: 0;
+  gap: 0;
 }
 
 /* 面板本身只承载初始焦点，默认不画焦点框，但键盘操作时保留可见提示。 */

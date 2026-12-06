@@ -47,6 +47,24 @@ type instanceInput struct {
 	// ProxyURL is the optional outbound proxy URL. On update, nil preserves the
 	// stored proxy, "" clears it, and a non-empty value replaces it.
 	ProxyURL *string `json:"proxy_url"`
+	// MagpieWeb is the management page configuration of a magpie gateway. On
+	// update, nil preserves the stored configuration, an object clears or
+	// replaces it (both fields empty clears it).
+	MagpieWeb *magpieWebInput `json:"magpie_web"`
+}
+
+// magpieWebInput is the write form of the magpie management page
+// configuration. The key is only written, never read back.
+type magpieWebInput struct {
+	URL string `json:"url"`
+	Key string `json:"key"`
+}
+
+// magpieWebView is the read form of the magpie management page: the address
+// is safe to show, the key stays masked.
+type magpieWebView struct {
+	URL     string `json:"url"`
+	KeyHint string `json:"key_hint,omitempty"`
 }
 
 // quotaCredentialInput is the write form of the extra credential some
@@ -89,6 +107,9 @@ type instanceView struct {
 	ProxyURL string `json:"proxy_url,omitempty"`
 	// ProxyHasAuth reports whether the stored proxy URL carries a password.
 	ProxyHasAuth bool `json:"proxy_has_auth,omitempty"`
+	// MagpieWeb describes the configured management page of a magpie
+	// gateway, when the instance has one.
+	MagpieWeb *magpieWebView `json:"magpie_web,omitempty"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -254,9 +275,13 @@ const presetModelsTimeout = 10 * time.Second
 var presetModelsEndpoint = config.PresetModelsEndpoint
 
 type presetModelsInput struct {
-	Preset   string `json:"preset"`
-	APIKey   string `json:"api_key"`
-	ProxyURL string `json:"proxy_url"`
+	// InstanceID reuses a saved instance's stored API key, endpoints and
+	// proxy. It lets the console refresh the model list without asking the
+	// operator to paste the key again.
+	InstanceID *int64 `json:"instance_id,omitempty"`
+	Preset     string `json:"preset"`
+	APIKey     string `json:"api_key"`
+	ProxyURL   string `json:"proxy_url"`
 	// Endpoints carry the operator-supplied address of a self-hosted preset.
 	// They are ignored for a preset with compiled URLs.
 	Endpoints []endpointInput `json:"endpoints,omitempty"`
@@ -293,8 +318,10 @@ func presetModelsEndpointFor(pr preset.Preset, endpoints []endpointInput, allowP
 	return config.PresetModelsEndpointFromEndpoints(resolved)
 }
 
-// adminPresetModels queries the model list of a built-in preset with the
-// submitted key. The key is only used for this request; nothing is stored.
+// adminPresetModels queries the model list of a built-in preset. When
+// instance_id is supplied and no new key is sent, the instance's stored key,
+// endpoints and proxy are reused so a saved access point can refresh its
+// candidates without re-entering the secret.
 //
 // The query goes through the connectivity-test client, so the address guard
 // of an instance test applies: a host whose name looks public but resolves to
@@ -311,18 +338,77 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pr, ok := preset.Lookup(strings.TrimSpace(in.Preset))
+	var existing *store.InstanceRecord
+	if in.InstanceID != nil {
+		rec, err := s.findInstanceRecord(*in.InstanceID)
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if rec == nil {
+			writeAdminError(w, http.StatusNotFound, "instance not found")
+			return
+		}
+		existing = rec
+	}
+
+	presetID := strings.TrimSpace(in.Preset)
+	apiKey := strings.TrimSpace(in.APIKey)
+	usingStoredKey := apiKey == "" && existing != nil
+	if existing != nil && presetID == "" {
+		presetID = existing.Preset
+	}
+	if usingStoredKey {
+		// A stored key is bound to the saved instance: always query the
+		// preset it was created for, even if the caller sent another one.
+		presetID = existing.Preset
+	}
+	pr, ok := preset.Lookup(presetID)
 	if !ok {
 		writeAdminError(w, http.StatusBadRequest, "unknown preset")
 		return
 	}
-	apiKey := strings.TrimSpace(in.APIKey)
+	if usingStoredKey {
+		decrypted, err := s.decryptOptional(existing.EncryptedKey)
+		if err != nil {
+			s.log.Error("decrypt instance key for preset model list",
+				"request_id", requestID(r), "instance", existing.Name, "err", err)
+			writeAdminError(w, http.StatusInternalServerError, "cannot decrypt stored API key")
+			return
+		}
+		apiKey = strings.TrimSpace(decrypted)
+	}
 	if apiKey == "" {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
+
+	rawProxy := strings.TrimSpace(in.ProxyURL)
+	rawEndpoints := in.Endpoints
+	allowPrivate := in.AllowPrivateUpstream
+	if usingStoredKey {
+		// Reusing a stored key must not let the caller pick where that
+		// credential is sent: query the endpoints, proxy and private-address
+		// policy saved on the instance instead.
+		decryptedProxy, err := s.decryptOptional(existing.EncryptedProxyURL)
+		if err != nil {
+			s.log.Error("decrypt proxy url for preset model list",
+				"request_id", requestID(r), "instance", existing.Name, "err", err)
+			writeAdminError(w, http.StatusInternalServerError, "cannot decrypt stored proxy url")
+			return
+		}
+		rawProxy = strings.TrimSpace(decryptedProxy)
+		rawEndpoints = make([]endpointInput, 0, len(existing.Endpoints))
+		for _, ep := range existing.Endpoints {
+			rawEndpoints = append(rawEndpoints, endpointInput{
+				Protocol: ep.Protocol,
+				BaseURL:  ep.BaseURL,
+			})
+		}
+		allowPrivate = existing.AllowPrivateUpstream
+	}
 	var proxyURL *url.URL
-	if rawProxy := strings.TrimSpace(in.ProxyURL); rawProxy != "" {
+	if rawProxy != "" {
 		normalizedProxy, err := config.NormalizeProxyURL("preset-models", "proxy_url", rawProxy)
 		if err != nil {
 			writeAdminError(w, http.StatusBadRequest, err.Error())
@@ -343,7 +429,7 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusInternalServerError, "failed to load preset models")
 		return
 	}
-	endpoint, protocol, err := presetModelsEndpointFor(pr, in.Endpoints, in.AllowPrivateUpstream)
+	endpoint, protocol, err := presetModelsEndpointFor(pr, rawEndpoints, allowPrivate)
 	if err != nil {
 		s.log.Error("resolve preset model list endpoint", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", err)
@@ -361,7 +447,7 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	if proxyURL != nil {
 		ctx = netproxy.WithURL(ctx, proxyURL)
 	}
-	if in.AllowPrivateUpstream {
+	if allowPrivate {
 		ctx = context.WithValue(ctx, instanceTestAllowPrivateKey{}, true)
 	}
 	client := *s.connectivityTestClient()
@@ -474,6 +560,14 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 			view.ProxyURL, view.ProxyHasAuth = config.RedactProxyURL(plain)
 		}
 	}
+	if rec.EncryptedMagpieWeb != "" {
+		web, err := s.decryptMagpieWeb(rec.EncryptedMagpieWeb)
+		if err != nil {
+			s.log.Error("read magpie web", "method", r.Method, "path", r.URL.Path, "request_id", requestID(r), "instance", rec.Name, "err", err)
+		} else {
+			view.MagpieWeb = &magpieWebView{URL: web.URL, KeyHint: secretHint(web.Key)}
+		}
+	}
 	for _, ep := range rec.Endpoints {
 		view.Endpoints = append(view.Endpoints, endpointView{Protocol: ep.Protocol, BaseURL: ep.BaseURL})
 	}
@@ -575,6 +669,11 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	encryptedMagpieWeb, err := s.encryptMagpieWeb(instance.MagpieWeb)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	rec, err := s.store.CreateInstance(store.InstanceSpec{
 		Name:                     instance.Name,
 		Preset:                   instance.Preset,
@@ -589,6 +688,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		SessionHeader:            instance.SessionHeader,
 		FailoverStatuses:         instance.FailoverStatuses,
 		EncryptedProxyURL:        encryptedProxyURL,
+		EncryptedMagpieWeb:       encryptedMagpieWeb,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -685,6 +785,32 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		}
 		instance.ProxyURL = plain
 	}
+	// The magpie management page follows the same rule as the quota
+	// credential: an omitted field keeps the stored configuration, so an
+	// edit that does not touch it never loses the key. A submitted object
+	// replaces it; both fields empty clears it. The page only exists on the
+	// magpie preset, so an instance that is no longer on it never keeps a
+	// page (and its key) that the console can no longer show or clear.
+	encryptedMagpieWeb := ""
+	if instance.Preset == "magpie" {
+		encryptedMagpieWeb = existing.EncryptedMagpieWeb
+	}
+	if in.MagpieWeb != nil {
+		encryptedMagpieWeb, err = s.encryptMagpieWeb(instance.MagpieWeb)
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else if encryptedMagpieWeb != "" {
+		plain, derr := s.decryptMagpieWeb(existing.EncryptedMagpieWeb)
+		if derr != nil {
+			s.log.Error("decrypt magpie web", "method", r.Method, "path", r.URL.Path,
+				"request_id", requestID(r), "instance", existing.Name, "err", derr)
+			writeAdminError(w, http.StatusInternalServerError, "cannot decrypt the stored magpie web configuration; fix or clear it first")
+			return
+		}
+		instance.MagpieWeb = plain
+	}
 	instances, models, err := s.store.Topology(s.box)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -717,6 +843,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		SessionHeader:            instance.SessionHeader,
 		FailoverStatuses:         instance.FailoverStatuses,
 		EncryptedProxyURL:        encryptedProxyURL,
+		EncryptedMagpieWeb:       encryptedMagpieWeb,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -732,6 +859,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 	s.quota.Invalidate(instanceID)
 	s.magpieQuota.delete(instanceID)
+	s.magpieWeb.delete(instanceID)
 	s.audit(r, id.Username, "instance.update", instance.Name, "success")
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
@@ -749,6 +877,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			SessionHeader:            instance.SessionHeader,
 			FailoverStatuses:         instance.FailoverStatuses,
 			EncryptedProxyURL:        encryptedProxyURL,
+			EncryptedMagpieWeb:       encryptedMagpieWeb,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),
@@ -772,6 +901,7 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request, id *admi
 		return
 	}
 	s.magpieQuota.delete(instanceID)
+	s.magpieWeb.delete(instanceID)
 	s.audit(r, id.Username, "instance.delete", strconv.FormatInt(instanceID, 10), "success")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1046,6 +1176,12 @@ func (in instanceInput) toInstance(presetID string) (config.Instance, error) {
 	if in.ProxyURL != nil {
 		instance.ProxyURL = strings.TrimSpace(*in.ProxyURL)
 	}
+	if in.MagpieWeb != nil {
+		instance.MagpieWeb = config.MagpieWeb{
+			URL: strings.TrimSpace(in.MagpieWeb.URL),
+			Key: strings.TrimSpace(in.MagpieWeb.Key),
+		}
+	}
 	if in.QuotaCredential != nil {
 		instance.QuotaCredential = config.QuotaCredential{
 			AccessKeyID:     strings.TrimSpace(in.QuotaCredential.AccessKeyID),
@@ -1188,6 +1324,37 @@ func (s *Server) encryptQuotaCredential(cred config.QuotaCredential) (string, er
 		return "", fmt.Errorf("encrypt quota credential: %w", err)
 	}
 	return encrypted, nil
+}
+
+// encryptMagpieWeb encrypts the management page configuration of a magpie
+// gateway for storage.
+func (s *Server) encryptMagpieWeb(web config.MagpieWeb) (string, error) {
+	if web.Empty() {
+		return "", nil
+	}
+	raw, err := json.Marshal(web)
+	if err != nil {
+		return "", fmt.Errorf("encode magpie web: %w", err)
+	}
+	encrypted, err := s.box.Encrypt(string(raw))
+	if err != nil {
+		return "", fmt.Errorf("encrypt magpie web: %w", err)
+	}
+	return encrypted, nil
+}
+
+// decryptMagpieWeb reads the management page configuration of an instance
+// back from its stored form.
+func (s *Server) decryptMagpieWeb(encrypted string) (config.MagpieWeb, error) {
+	raw, err := s.box.Decrypt(encrypted)
+	if err != nil {
+		return config.MagpieWeb{}, fmt.Errorf("decrypt magpie web: %w", err)
+	}
+	var web config.MagpieWeb
+	if err := json.Unmarshal([]byte(raw), &web); err != nil {
+		return config.MagpieWeb{}, fmt.Errorf("decode magpie web: %w", err)
+	}
+	return web, nil
 }
 
 // quotaCredentialView masks the secret of the quota credential. The access key

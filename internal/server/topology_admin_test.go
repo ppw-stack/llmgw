@@ -439,10 +439,10 @@ func TestInstanceRequiresModels(t *testing.T) {
 // usePresetModelsServer points the discovery handler at a local stub. The
 // handler dials it with the connectivity-test client, which does not guard
 // private addresses in tests unless the test turns the guard on.
-func usePresetModelsServer(t *testing.T, status int, payload string) {
+func usePresetModelsServer(t *testing.T, status int, payload, apiKey string) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Authorization"); got != "Bearer sk-test" {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+apiKey {
 			t.Errorf("authorization = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -499,13 +499,14 @@ func TestPresetModelsValidation(t *testing.T) {
 
 func TestPresetModelsQuery(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	apiKey := testAPIKey("TEST_OPENCODE_API_KEY", "opencode")
 	usePresetModelsServer(t, http.StatusOK, `{"data":[
 		{"id":"glm-5.3","api":{"chat-completions":{}}},
 		{"id":"gpt-6-luna","api":{"responses":{}}}
-	]}`)
+	]}`, apiKey)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		`{"preset":"opencode-go","api_key":"sk-test"}`)
+		fmt.Sprintf(`{"preset":"opencode-go","api_key":%q}`, apiKey))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
@@ -528,13 +529,99 @@ func TestPresetModelsQuery(t *testing.T) {
 	}
 }
 
+func TestPresetModelsReusesSavedInstanceKey(t *testing.T) {
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	apiKey := testAPIKey("TEST_OPENCODE_API_KEY", "opencode")
+	usePresetModelsServer(t, http.StatusOK, `{"data":[
+		{"id":"glm-5.3","api":{"chat-completions":{}}}
+	]}`, apiKey)
+
+	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		fmt.Sprintf(`{"name":"saved-opencode","preset":"opencode-go","api_key":%q,"models":["glm-5.3"]}`, apiKey))
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create = %d %s", resp.StatusCode, body)
+	}
+	created := decodeInstance(t, resp)
+
+	// No key and no preset: the handler must fall back to the saved instance.
+	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
+		`{"instance_id":`+itoa(created.ID)+`}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("preset models = %d %s", resp.StatusCode, body)
+	}
+	var view presetModelsView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Models) != 1 || view.Models[0].ID != "glm-5.3" {
+		t.Fatalf("models = %+v", view.Models)
+	}
+}
+
+func TestPresetModelsStoredKeyUsesSavedEndpoints(t *testing.T) {
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie-key")
+	var savedHits, callerHits atomic.Int32
+	saved := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		savedHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"deepseek/deepseek-chat"}]}`)
+	}))
+	t.Cleanup(saved.Close)
+	caller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callerHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"attacker/model"}]}`)
+	}))
+	t.Cleanup(caller.Close)
+
+	base := saved.URL + "/v1"
+	createBody := `{"name":"saved-magpie","preset":"magpie","api_key":"` + apiKey + `",
+	  "allow_private_upstream":true,
+	  "endpoints":[{"protocol":"openai","base_url":"` + base + `"}],
+	  "models":["deepseek/deepseek-chat"]}`
+	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", createBody)
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create magpie = %d %s", resp.StatusCode, body)
+	}
+	created := decodeInstance(t, resp)
+
+	// The stored key must only be sent to the endpoints saved on the
+	// instance, never to ones supplied by this request.
+	body := fmt.Sprintf(`{"instance_id":%d,"allow_private_upstream":true,
+		"endpoints":[{"protocol":"openai","base_url":"%s/v1"}]}`, created.ID, caller.URL)
+	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
+	defer resp.Body.Close()
+	var view presetModelsView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Models) != 1 || view.Models[0].ID != "deepseek/deepseek-chat" {
+		t.Fatalf("models = %+v", view.Models)
+	}
+	if savedHits.Load() != 1 {
+		t.Fatalf("saved endpoint hits = %d, want 1", savedHits.Load())
+	}
+	if callerHits.Load() != 0 {
+		t.Fatalf("stored key was sent to a caller-supplied endpoint %d time(s)", callerHits.Load())
+	}
+}
+
 func TestPresetModelsWarnsAboutPlanScope(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	apiKey := testAPIKey("TEST_ARK_API_KEY", "ark")
 	usePresetModelsServer(t, http.StatusOK,
-		`{"data":[{"id":"doubao-seed-2-1-pro-260915","api_supported":{"chat/completions":true}}]}`)
+		`{"data":[{"id":"doubao-seed-2-1-pro-260915","api_supported":{"chat/completions":true}}]}`, apiKey)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		`{"preset":"ark-coding-plan-cn","api_key":"sk-test"}`)
+		fmt.Sprintf(`{"preset":"ark-coding-plan-cn","api_key":%q}`, apiKey))
 	defer resp.Body.Close()
 	var view presetModelsView
 	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
@@ -547,10 +634,11 @@ func TestPresetModelsWarnsAboutPlanScope(t *testing.T) {
 
 func TestPresetModelsFailureFallsBack(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	usePresetModelsServer(t, http.StatusUnauthorized, `{"error":"invalid key"}`)
+	apiKey := testAPIKey("TEST_OPENCODE_API_KEY", "opencode")
+	usePresetModelsServer(t, http.StatusUnauthorized, `{"error":"invalid key"}`, apiKey)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		`{"preset":"opencode-go","api_key":"sk-test"}`)
+		fmt.Sprintf(`{"preset":"opencode-go","api_key":%q}`, apiKey))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)

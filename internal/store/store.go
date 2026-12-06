@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS instances (
     session_header  TEXT    NOT NULL DEFAULT '',
     failover_statuses_json TEXT NOT NULL DEFAULT '[]',
     proxy_url_enc   TEXT    NOT NULL DEFAULT '',
+    magpie_web_enc  TEXT    NOT NULL DEFAULT '',
     max_fails       INTEGER NOT NULL DEFAULT 3,
     cooldown_secs   INTEGER NOT NULL DEFAULT 30,
     timeout_secs    INTEGER NOT NULL DEFAULT 0,
@@ -302,6 +303,10 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	if err := migrateInstanceProxyURL(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance proxy_url: %w", err)
+	}
+	if err := migrateInstanceMagpieWeb(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance magpie_web: %w", err)
 	}
 	if err := migrateModelInstanceWindows(ctx, db, log); err != nil {
 		db.Close()
@@ -712,6 +717,33 @@ func migrateInstanceProxyURL(ctx context.Context, db *sql.DB, log *slog.Logger) 
 		return fmt.Errorf("add instances proxy_url_enc column: %w", err)
 	}
 	log.Info("added the proxy_url_enc column to instances")
+	return nil
+}
+
+// migrateInstanceMagpieWeb adds the column that holds the encrypted
+// management page configuration of a self-hosted magpie gateway. Existing
+// rows keep an empty string, so the console offers no "open magpie" action
+// for them until the operator configures one.
+//
+// The change carries the same properties as migrateInstanceProxyURL: it is
+// additive, a metadata-only ALTER TABLE with a constant DEFAULT, and safe to
+// roll back because the old code never selects magpie_web_enc.
+func migrateInstanceMagpieWeb(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["magpie_web_enc"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN magpie_web_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances magpie_web_enc column: %w", err)
+	}
+	log.Info("added the magpie_web_enc column to instances")
 	return nil
 }
 

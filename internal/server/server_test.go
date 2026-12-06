@@ -155,7 +155,7 @@ func setupConfigServer(t *testing.T, cap *capture, upstreamHandler http.HandlerF
 		Forwarder:  fw,
 		Store:      st,
 		Box:        box,
-		AdminToken: "admin-test",
+		AdminToken: testAdminToken(),
 		MaxBody:    1 << 20,
 		Log:        logger,
 		UI:         webui.Handler(),
@@ -399,7 +399,7 @@ func TestAuthFailures(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPatch,
 		gw.URL+"/admin/api/keys/"+strconv.FormatInt(keys[0].ID, 10),
 		strings.NewReader(`{"enabled":false}`))
-	req.Header.Set("Authorization", "Bearer admin-test")
+	req.Header.Set("Authorization", "Bearer "+testAdminToken())
 	req.Header.Set("Content-Type", "application/json")
 	disableResp, err := http.DefaultClient.Do(req)
 	if err != nil {

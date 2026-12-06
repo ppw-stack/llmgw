@@ -1,16 +1,19 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/pw/llmgw/internal/config"
+	"github.com/pw/llmgw/internal/store"
 )
 
 // magpieWebPageServer stands in for the management page of a magpie gateway.
@@ -63,6 +66,14 @@ func magpieWebPageServer(t *testing.T, calls *atomic.Int64, key string) *httptes
 	return srv
 }
 
+// magpieTestWebKey returns the key of the stand-in management page. Set
+// TEST_MAGPIE_WEB_KEY to use a real one; without it a placeholder is
+// generated from the test helper, so the repository holds no credential
+// literal.
+func magpieTestWebKey() string {
+	return testAPIKey("TEST_MAGPIE_WEB_KEY", "magpie-web")
+}
+
 // createMagpieWebInstance creates a magpie access point with a configured
 // management page and returns its id.
 func createMagpieWebInstance(t *testing.T, gwURL, name, apiURL, webURL, webKey string) int64 {
@@ -102,7 +113,7 @@ func createMagpieWebInstance(t *testing.T, gwURL, name, apiURL, webURL, webKey s
 
 func TestAdminMagpieWebProxiesPageWithKey(t *testing.T) {
 	var calls atomic.Int64
-	const webKey = "magpie-web-key-0123456789"
+	webKey := magpieTestWebKey()
 	page := magpieWebPageServer(t, &calls, webKey)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
@@ -141,7 +152,7 @@ func TestAdminMagpieWebProxiesPageWithKey(t *testing.T) {
 }
 
 func TestAdminMagpieWebRewritesScripts(t *testing.T) {
-	const webKey = "magpie-web-key-0123456789"
+	webKey := magpieTestWebKey()
 	page := magpieWebPageServer(t, nil, webKey)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
@@ -176,13 +187,14 @@ func TestAdminMagpieWebPresentsMagpieOrigin(t *testing.T) {
 	}))
 	t.Cleanup(page.Close)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, "magpie-web-key-0123456789")
+	webKey := magpieTestWebKey()
+	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
 
 	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/admin/magpie/%d/api/write", gw.URL, id), strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer admin-test")
+	req.Header.Set("Authorization", "Bearer "+testAdminToken())
 	req.Header.Set("Origin", "https://llmgw.example.com")
 	req.Header.Set("Cookie", "llmgw_session=console-secret")
 	resp, err := http.DefaultClient.Do(req)
@@ -207,7 +219,7 @@ func TestAdminMagpieWebPresentsMagpieOrigin(t *testing.T) {
 }
 
 func TestAdminMagpieWebRefusesWithoutConsoleSession(t *testing.T) {
-	const webKey = "magpie-web-key-0123456789"
+	webKey := magpieTestWebKey()
 	page := magpieWebPageServer(t, nil, webKey)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
@@ -234,9 +246,11 @@ func TestAdminMagpieWebWithoutConfiguration(t *testing.T) {
 }
 
 func TestAdminMagpieWebRejectsWrongKey(t *testing.T) {
-	page := magpieWebPageServer(t, nil, "the-real-key")
+	webKey := magpieTestWebKey()
+	page := magpieWebPageServer(t, nil, webKey)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, "not-the-real-key")
+	wrongKey := webKey + "-wrong"
+	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, wrongKey)
 
 	// magpie's own answer to a wrong key is its sign-in page, which would
 	// only confuse the operator inside the frame; the proxy says what is
@@ -247,7 +261,7 @@ func TestAdminMagpieWebRejectsWrongKey(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("wrong key = %d %s, want 502", resp.StatusCode, body)
 	}
-	if !strings.Contains(body, "MAGPIE_WEB_KEY") || strings.Contains(body, "not-the-real-key") {
+	if !strings.Contains(body, "MAGPIE_WEB_KEY") || strings.Contains(body, wrongKey) {
 		t.Fatalf("answer should name the setting and hide the key: %s", body)
 	}
 	if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
@@ -256,7 +270,7 @@ func TestAdminMagpieWebRejectsWrongKey(t *testing.T) {
 }
 
 func TestAdminMagpieWebUpdatePreservesKey(t *testing.T) {
-	const webKey = "magpie-web-key-0123456789"
+	webKey := magpieTestWebKey()
 	page := magpieWebPageServer(t, nil, webKey)
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
@@ -347,5 +361,41 @@ func TestNormalizeMagpieWeb(t *testing.T) {
 				t.Fatalf("url = %q, want %q", inst.MagpieWeb.URL, tc.wantURL)
 			}
 		})
+	}
+}
+
+func TestMagpieWebTargetRequiresMagpiePreset(t *testing.T) {
+	_, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"}, nil)
+	encrypted, err := srv.encryptMagpieWeb(config.MagpieWeb{URL: "http://magpie:3430", Key: magpieTestWebKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &store.InstanceRecord{InstanceSpec: store.InstanceSpec{
+		Name:                 "saved",
+		Preset:               "opencode-go",
+		AllowPrivateUpstream: true,
+		EncryptedMagpieWeb:   encrypted,
+	}}
+	if _, _, err := srv.magpieWebTarget(context.Background(), rec); err == nil {
+		t.Fatal("a page of an instance outside the magpie preset was served")
+	}
+}
+
+func TestMagpieSignInErrorHidesKey(t *testing.T) {
+	key := magpieTestWebKey()
+	signInURL := "http://magpie:3430/?k=" + url.QueryEscape(key)
+	// net/http reports a failed request as a *url.Error whose text is the
+	// full URL, and this URL carries the key.
+	raw := &url.Error{
+		Op:  "Get",
+		URL: signInURL,
+		Err: fmt.Errorf("request to %s failed", signInURL),
+	}
+	err := magpieSignInError(raw, key)
+	if strings.Contains(err.Error(), key) {
+		t.Fatalf("sign-in error leaks the key: %v", err)
+	}
+	if !strings.Contains(err.Error(), "request to") {
+		t.Fatalf("sign-in error lost the cause: %v", err)
 	}
 }

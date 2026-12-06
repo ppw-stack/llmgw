@@ -110,7 +110,7 @@ func (s *Server) adminMagpieWeb(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusNotFound, "instance not found")
 		return
 	}
-	target, key, err := s.magpieWebTarget(rec)
+	target, key, err := s.magpieWebTarget(r.Context(), rec)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
@@ -145,13 +145,19 @@ func (s *Server) adminMagpieWeb(w http.ResponseWriter, r *http.Request) {
 
 // magpieWebTarget resolves the stored management page configuration of an
 // instance into a proxy destination and the key magpie expects.
-func (s *Server) magpieWebTarget(rec *store.InstanceRecord) (*url.URL, string, error) {
+func (s *Server) magpieWebTarget(ctx context.Context, rec *store.InstanceRecord) (*url.URL, string, error) {
+	// The page is only part of the magpie preset. Checking it here keeps a
+	// record that no longer matches its preset (an import or an older row)
+	// from forwarding the console with a stored key.
+	if rec.Preset != "magpie" {
+		return nil, "", errors.New("this access point is not on the magpie preset")
+	}
 	if rec.EncryptedMagpieWeb == "" {
 		return nil, "", errors.New("this access point has no magpie management page configured")
 	}
 	web, err := s.decryptMagpieWeb(rec.EncryptedMagpieWeb)
 	if err != nil {
-		s.log.Error("decrypt magpie web", "instance", rec.Name, "err", err)
+		s.log.Error("decrypt magpie web", "request_id", requestIDFromContext(ctx), "instance", rec.Name, "err", err)
 		return nil, "", errors.New("cannot read the magpie management page configuration")
 	}
 	if web.URL == "" || web.Key == "" {
@@ -167,17 +173,36 @@ func (s *Server) magpieWebTarget(rec *store.InstanceRecord) (*url.URL, string, e
 // magpieWebSessionFor returns the cached session of an access point, signing
 // in again when the address or the key changed since it was made.
 func (s *Server) magpieWebSessionFor(ctx context.Context, id int64, target *url.URL, key string) (magpieWebSession, error) {
+	// The cache lock is global to the access points, so the sign-in request
+	// must stay outside it: one slow or unreachable magpie would otherwise
+	// hold up the pages of every other access point.
 	s.magpieWeb.mu.Lock()
-	defer s.magpieWeb.mu.Unlock()
-	if session, ok := s.magpieWeb.sessions[id]; ok && session.key == key && session.target.String() == target.String() {
-		return session, nil
+	cached, ok := s.magpieWeb.sessions[id]
+	s.magpieWeb.mu.Unlock()
+	if ok && cached.key == key && cached.target.String() == target.String() {
+		return cached, nil
 	}
+
 	transport := s.connectivityTestClient().Transport
 	cookie, err := magpieWebSignIn(ctx, transport, target, key)
 	if err != nil {
+		if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
 		return magpieWebSession{}, err
 	}
 	session := magpieWebSession{target: target, key: key, cookie: cookie, transport: transport}
+
+	s.magpieWeb.mu.Lock()
+	defer s.magpieWeb.mu.Unlock()
+	// Another request may have signed in while this one was waiting; reuse
+	// its session so the page keeps a single connection pool.
+	if current, ok := s.magpieWeb.sessions[id]; ok && current.key == key && current.target.String() == target.String() {
+		if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
+		return current, nil
+	}
 	s.magpieWeb.sessions[id] = session
 	return session, nil
 }
@@ -209,7 +234,7 @@ func magpieWebSignIn(ctx context.Context, transport http.RoundTripper, target *u
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("reach magpie sign-in: %w", err)
+		return "", magpieSignInError(err, key)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -220,6 +245,28 @@ func magpieWebSignIn(ctx context.Context, transport http.RoundTripper, target *u
 		return cookies[0].Name + "=" + key, nil
 	}
 	return magpieCookiePrefix + target.Port() + "=" + key, nil
+}
+
+// magpieSignInError makes a failed sign-in safe to log. net/http wraps a
+// request failure in *url.Error, whose text is the full request URL, and this
+// URL carries the key in its query. The wrapper is dropped and any remaining
+// occurrence of the key is masked, so the credential never reaches a log.
+func magpieSignInError(err error, key string) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	message := err.Error()
+	masked := message
+	if key != "" {
+		for _, secret := range []string{key, url.QueryEscape(key)} {
+			masked = strings.ReplaceAll(masked, secret, "***")
+		}
+	}
+	if masked != message {
+		return fmt.Errorf("reach magpie sign-in: %s", masked)
+	}
+	return fmt.Errorf("reach magpie sign-in: %w", err)
 }
 
 // newMagpieWebProxy builds the reverse proxy in front of one magpie page.

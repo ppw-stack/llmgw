@@ -673,7 +673,7 @@ func decryptMagpieWeb(box *secret.Box, encrypted string) (config.MagpieWeb, erro
 	}
 	raw, err := box.Decrypt(encrypted)
 	if err != nil {
-		return config.MagpieWeb{}, err
+		return config.MagpieWeb{}, fmt.Errorf("decrypt magpie web: %w", err)
 	}
 	var web config.MagpieWeb
 	if err := json.Unmarshal([]byte(raw), &web); err != nil {

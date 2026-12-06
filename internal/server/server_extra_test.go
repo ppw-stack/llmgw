@@ -11,6 +11,16 @@ import (
 	"testing"
 )
 
+// testAdminToken returns the token the test gateway is configured with. Set
+// LLMGW_TEST_ADMIN_TOKEN to inject a real one; without it a fixed placeholder
+// is used, so no real credential lives in the repository.
+func testAdminToken() string {
+	if token := strings.TrimSpace(os.Getenv("LLMGW_TEST_ADMIN_TOKEN")); token != "" {
+		return token
+	}
+	return "admin-test"
+}
+
 // testMetricsToken returns the token that guards the metrics endpoint. Set
 // LLMGW_TEST_METRICS_TOKEN to inject a real one; without it a random token is
 // generated at runtime, so the repository holds no credential literal.
@@ -36,7 +46,7 @@ func adminRequest(t *testing.T, method, url, body string) *http.Response {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer admin-test")
+	req.Header.Set("Authorization", "Bearer "+testAdminToken())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

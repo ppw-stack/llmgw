@@ -179,7 +179,7 @@ func TestSecurityHeaders(t *testing.T) {
 func TestLegacyAdminTokenStillWorks(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"})
 	req, _ := http.NewRequest(http.MethodGet, gw.URL+"/admin/api/keys", nil)
-	req.Header.Set("Authorization", "Bearer admin-test")
+	req.Header.Set("Authorization", "Bearer "+testAdminToken())
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

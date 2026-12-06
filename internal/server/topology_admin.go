@@ -788,15 +788,20 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	// The magpie management page follows the same rule as the quota
 	// credential: an omitted field keeps the stored configuration, so an
 	// edit that does not touch it never loses the key. A submitted object
-	// replaces it; both fields empty clears it.
-	encryptedMagpieWeb := existing.EncryptedMagpieWeb
+	// replaces it; both fields empty clears it. The page only exists on the
+	// magpie preset, so an instance that is no longer on it never keeps a
+	// page (and its key) that the console can no longer show or clear.
+	encryptedMagpieWeb := ""
+	if instance.Preset == "magpie" {
+		encryptedMagpieWeb = existing.EncryptedMagpieWeb
+	}
 	if in.MagpieWeb != nil {
 		encryptedMagpieWeb, err = s.encryptMagpieWeb(instance.MagpieWeb)
 		if err != nil {
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-	} else if existing.EncryptedMagpieWeb != "" {
+	} else if encryptedMagpieWeb != "" {
 		plain, derr := s.decryptMagpieWeb(existing.EncryptedMagpieWeb)
 		if derr != nil {
 			s.log.Error("decrypt magpie web", "method", r.Method, "path", r.URL.Path,

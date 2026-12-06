@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/store"
@@ -23,11 +25,22 @@ import (
 // that cookie, and returns the root-relative references the real page uses.
 func magpieWebPageServer(t *testing.T, calls *atomic.Int64, key string) *httptest.Server {
 	t.Helper()
+	return magpieWebPageServerWithSignIn(t, calls, key, nil)
+}
+
+// magpieWebPageServerWithSignIn is magpieWebPageServer with a hook that runs
+// on every sign-in, before it is answered; a test uses it to hold the
+// sign-in back and to count the sign-ins.
+func magpieWebPageServerWithSignIn(t *testing.T, calls *atomic.Int64, key string, onSignIn func()) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls != nil {
 			calls.Add(1)
 		}
 		if k := r.URL.Query().Get("k"); k != "" {
+			if onSignIn != nil {
+				onSignIn()
+			}
 			if k != key {
 				http.Error(w, "wrong key", http.StatusUnauthorized)
 				return
@@ -311,6 +324,223 @@ func TestAdminMagpieWebUpdatePreservesKey(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"magpie_web"`) {
 		t.Fatalf("cleared magpie_web is still echoed: %s", raw)
+	}
+}
+
+// TestAdminMagpieWebStaysOnMagpiePreset checks that a management page, and
+// with it the stored key, never lives on an access point outside the magpie
+// preset: a preset switch is refused and leaves the stored page alone, a
+// page submitted for another preset is refused and not stored, and a page
+// an older row still carries is dropped by the next save.
+func TestAdminMagpieWebStaysOnMagpiePreset(t *testing.T) {
+	webKey := magpieTestWebKey()
+	page := magpieWebPageServer(t, nil, webKey)
+	gw, st, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"}, nil)
+	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
+	storedMagpieWeb := func(t *testing.T, id int64) string {
+		t.Helper()
+		rec, err := st.GetInstanceRecord(id)
+		if err != nil || rec == nil {
+			t.Fatalf("instance %d not found after the save: %v", id, err)
+		}
+		return rec.EncryptedMagpieWeb
+	}
+
+	// The preset of a saved access point cannot change, and the refused
+	// switch must leave the stored page, and its key, untouched.
+	resp := adminRequest(t, http.MethodPut, fmt.Sprintf("%s/admin/api/instances/%d", gw.URL, id),
+		`{"name":"magpie","preset":"opencode-go"}`)
+	body := readAll(t, resp)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "preset cannot be changed") {
+		t.Fatalf("preset switch = %d %s, want 400", resp.StatusCode, body)
+	}
+	if storedMagpieWeb(t, id) == "" {
+		t.Fatal("the refused preset switch dropped the stored magpie web configuration")
+	}
+
+	// A page submitted for another preset is refused on creation.
+	createOther := fmt.Sprintf(`{"name":"opencode","preset":"opencode-go","api_key":%q,"models":["glm-5.3"]`,
+		magpieTestAPIKey())
+	pageInput := fmt.Sprintf(`,"magpie_web":{"url":%q,"key":%q}}`, page.URL, webKey)
+	records, err := st.ListInstanceRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(records)
+	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", createOther+pageInput)
+	body = readAll(t, resp)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "magpie preset") {
+		t.Fatalf("create with a page outside the magpie preset = %d %s, want 400", resp.StatusCode, body)
+	}
+	if records, err = st.ListInstanceRecords(); err != nil {
+		t.Fatal(err)
+	} else if len(records) != before {
+		t.Fatalf("the refused create stored an instance: %+v", records)
+	}
+
+	// ... and on save.
+	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", createOther+`}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d %s", resp.StatusCode, readAll(t, resp))
+	}
+	other := decodeInstance(t, resp)
+	otherPath := fmt.Sprintf("%s/admin/api/instances/%d", gw.URL, other.ID)
+	resp = adminRequest(t, http.MethodPut, otherPath,
+		fmt.Sprintf(`{"name":"opencode","api_key":"","models":["glm-5.3"],"magpie_web":{"url":%q,"key":%q}}`, page.URL, webKey))
+	body = readAll(t, resp)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "magpie preset") {
+		t.Fatalf("save with a page outside the magpie preset = %d %s, want 400", resp.StatusCode, body)
+	}
+	if storedMagpieWeb(t, other.ID) != "" {
+		t.Fatal("the refused save stored the magpie web configuration")
+	}
+
+	// A row from before this rule (an import, say) may still carry a page on
+	// another preset. The next save that omits magpie_web drops it instead
+	// of carrying a key along that the console can neither show nor clear.
+	encrypted, err := srv.encryptMagpieWeb(config.MagpieWeb{URL: page.URL, Key: webKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := st.GetInstanceRecord(other.ID)
+	if err != nil || legacy == nil {
+		t.Fatalf("instance %d not found: %v", other.ID, err)
+	}
+	spec := legacy.InstanceSpec
+	spec.EncryptedMagpieWeb = encrypted
+	if err := st.UpdateInstance(other.ID, spec); err != nil {
+		t.Fatal(err)
+	}
+	if storedMagpieWeb(t, other.ID) == "" {
+		t.Fatal("the test did not plant a stale magpie web configuration")
+	}
+	resp = adminRequest(t, http.MethodPut, otherPath, `{"name":"opencode","api_key":"","models":["glm-5.3"]}`)
+	body = readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update = %d %s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, `"magpie_web"`) {
+		t.Fatalf("a page outside the magpie preset is still echoed: %s", body)
+	}
+	if storedMagpieWeb(t, other.ID) != "" {
+		t.Fatal("the save kept a stale magpie web configuration, and its key")
+	}
+}
+
+// TestAdminMagpieWebSharesSignInAcrossRequests checks that the files the page
+// loads at once, which all arrive while its first sign-in is still running,
+// share that sign-in instead of sending one each.
+func TestAdminMagpieWebSharesSignInAcrossRequests(t *testing.T) {
+	webKey := magpieTestWebKey()
+	var signIns atomic.Int64
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	page := magpieWebPageServerWithSignIn(t, nil, webKey, func() {
+		signIns.Add(1)
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		<-release
+	})
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
+	pageURL := fmt.Sprintf("%s/admin/magpie/%d/", gw.URL, id)
+
+	// The console opens the page in several places at once; hold the
+	// sign-in back until they are all waiting for it.
+	const openers = 12
+	type result struct {
+		status int
+		err    error
+	}
+	results := make(chan result, openers)
+	for i := 0; i < openers; i++ {
+		go func() {
+			req, err := http.NewRequest(http.MethodGet, pageURL, nil)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+testAdminToken())
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			resp.Body.Close()
+			results <- result{status: resp.StatusCode}
+		}()
+	}
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no sign-in reached magpie")
+	}
+	// The other requests are served by their own goroutines; give them a
+	// moment to reach the sign-in in progress.
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	for i := 0; i < openers; i++ {
+		got := <-results
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if got.status != http.StatusOK {
+			t.Fatalf("page = %d, want 200", got.status)
+		}
+	}
+	if got := signIns.Load(); got != 1 {
+		t.Fatalf("magpie saw %d sign-ins for %d concurrent requests, want 1", got, openers)
+	}
+}
+
+// TestMagpieWebSessionReplacedReleasesConnections checks that replacing the
+// cached session of an access point (its address or key changed) releases
+// the connections of the session it replaces instead of leaving them to the
+// idle timeout.
+func TestMagpieWebSessionReplacedReleasesConnections(t *testing.T) {
+	closed := make(chan struct{}, 4)
+	page := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if k := r.URL.Query().Get("k"); k != "" {
+			http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: k, Path: "/", HttpOnly: true})
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		http.Error(w, "no page", http.StatusNotFound)
+	}))
+	page.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	page.Start()
+	t.Cleanup(page.Close)
+	target, err := url.Parse(page.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"}, nil)
+	ctx := context.WithValue(context.Background(), instanceTestAllowPrivateKey{}, true)
+
+	first, err := srv.magpieWebSessionFor(ctx, 7, target, magpieTestWebKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The sign-in leaves its connection idle in the session's pool, which
+	// is what a replacement has to let go of.
+	second, err := srv.magpieWebSessionFor(ctx, 7, target, magpieTestWebKey()+"-rotated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.transport == second.transport {
+		t.Fatal("the rotated key reused the pool of the old session")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection of the replaced session stayed open")
 	}
 }
 

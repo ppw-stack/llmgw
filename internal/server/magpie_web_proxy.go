@@ -66,14 +66,28 @@ type magpieWebSession struct {
 
 // magpieWebCache keeps the session of each configured magpie access point.
 // An entry is reused while the stored address and key stay the same; any
-// change makes the next request sign in again.
+// change makes the next request sign in again. At most one sign-in runs per
+// access point: the requests arriving while it runs wait for its result
+// instead of each signing in on their own.
 type magpieWebCache struct {
 	mu       sync.Mutex
 	sessions map[int64]magpieWebSession
+	pending  map[int64]*magpieWebPending
+}
+
+// magpieWebPending is a sign-in in progress for one access point. done is
+// closed once session and err are set.
+type magpieWebPending struct {
+	done    chan struct{}
+	session magpieWebSession
+	err     error
 }
 
 func newMagpieWebCache() *magpieWebCache {
-	return &magpieWebCache{sessions: map[int64]magpieWebSession{}}
+	return &magpieWebCache{
+		sessions: map[int64]magpieWebSession{},
+		pending:  map[int64]*magpieWebPending{},
+	}
 }
 
 // delete drops the session of an instance, e.g. when it is updated or removed.
@@ -81,11 +95,17 @@ func (c *magpieWebCache) delete(id int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s, ok := c.sessions[id]; ok {
-		if closer, ok := s.transport.(interface{ CloseIdleConnections() }); ok {
-			closer.CloseIdleConnections()
-		}
+		closeIdleMagpieConns(s.transport)
 	}
 	delete(c.sessions, id)
+}
+
+// closeIdleMagpieConns releases the connections of a transport that no
+// session uses any more, instead of leaving them to its idle timeout.
+func closeIdleMagpieConns(transport http.RoundTripper) {
+	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 // adminMagpieWeb serves the management page of one magpie access point.
@@ -171,37 +191,71 @@ func (s *Server) magpieWebTarget(ctx context.Context, rec *store.InstanceRecord)
 }
 
 // magpieWebSessionFor returns the cached session of an access point, signing
-// in again when the address or the key changed since it was made.
+// in again when the address or the key changed since it was made. The page
+// loads dozens of files at once, and each would be a cache miss while the
+// first sign-in is still running, so the requests of one access point share
+// a single sign-in instead of sending one each.
 func (s *Server) magpieWebSessionFor(ctx context.Context, id int64, target *url.URL, key string) (magpieWebSession, error) {
-	// The cache lock is global to the access points, so the sign-in request
-	// must stay outside it: one slow or unreachable magpie would otherwise
-	// hold up the pages of every other access point.
-	s.magpieWeb.mu.Lock()
-	cached, ok := s.magpieWeb.sessions[id]
-	s.magpieWeb.mu.Unlock()
-	if ok && cached.key == key && cached.target.String() == target.String() {
-		return cached, nil
-	}
-
-	transport := s.connectivityTestClient().Transport
-	cookie, err := magpieWebSignIn(ctx, transport, target, key)
-	if err != nil {
-		if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
-			closer.CloseIdleConnections()
+	for {
+		// The cache lock is global to the access points, so neither the
+		// sign-in request nor the wait for one may happen under it: one
+		// slow or unreachable magpie would otherwise hold up the pages of
+		// every other access point.
+		s.magpieWeb.mu.Lock()
+		cached, ok := s.magpieWeb.sessions[id]
+		if ok && cached.key == key && cached.target.String() == target.String() {
+			s.magpieWeb.mu.Unlock()
+			return cached, nil
 		}
+		if pending, ok := s.magpieWeb.pending[id]; ok {
+			s.magpieWeb.mu.Unlock()
+			select {
+			case <-pending.done:
+			case <-ctx.Done():
+				return magpieWebSession{}, fmt.Errorf("wait for magpie sign-in: %w", ctx.Err())
+			}
+			// The sign-in may have been for another address or key (the
+			// access point changed meanwhile); look at the cache again
+			// and sign in only if it still does not answer this request.
+			continue
+		}
+		pending := &magpieWebPending{done: make(chan struct{})}
+		s.magpieWeb.pending[id] = pending
+		s.magpieWeb.mu.Unlock()
+
+		pending.session, pending.err = s.magpieWebSignInInstance(ctx, id, target, key)
+		close(pending.done)
+		s.magpieWeb.mu.Lock()
+		delete(s.magpieWeb.pending, id)
+		s.magpieWeb.mu.Unlock()
+		return pending.session, pending.err
+	}
+}
+
+// magpieWebSignInInstance signs in to an access point and stores the
+// resulting session as the one of its instance.
+func (s *Server) magpieWebSignInInstance(ctx context.Context, id int64, target *url.URL, key string) (magpieWebSession, error) {
+	// Every request waiting on this sign-in shares its result, so it must
+	// not be cut short because the request that started it went away; the
+	// timeout of the sign-in request bounds it instead.
+	signInCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), magpieWebHandshakeTimeout)
+	defer cancel()
+	transport := s.connectivityTestClient().Transport
+	cookie, err := magpieWebSignIn(signInCtx, transport, target, key)
+	if err != nil {
+		closeIdleMagpieConns(transport)
 		return magpieWebSession{}, err
 	}
 	session := magpieWebSession{target: target, key: key, cookie: cookie, transport: transport}
 
 	s.magpieWeb.mu.Lock()
 	defer s.magpieWeb.mu.Unlock()
-	// Another request may have signed in while this one was waiting; reuse
-	// its session so the page keeps a single connection pool.
-	if current, ok := s.magpieWeb.sessions[id]; ok && current.key == key && current.target.String() == target.String() {
-		if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
-			closer.CloseIdleConnections()
-		}
-		return current, nil
+	// The pending marker makes this request the only writer for the
+	// instance, so the entry found here is one this sign-in replaces: its
+	// address or key no longer match, and nothing reaches its connections
+	// any more. They are released now rather than at their idle timeout.
+	if current, ok := s.magpieWeb.sessions[id]; ok && current.transport != transport {
+		closeIdleMagpieConns(current.transport)
 	}
 	s.magpieWeb.sessions[id] = session
 	return session, nil

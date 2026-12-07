@@ -6,7 +6,7 @@ withDefaults(
   defineProps<{
     title: string;
     wide?: boolean;
-    /** full 让面板几乎占满窗口，用于承载嵌入的整页内容。 */
+    /** full 让面板占满整个视口，用于承载嵌入的整页内容。 */
     full?: boolean;
   }>(),
   { wide: false, full: false },
@@ -83,7 +83,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="modal-backdrop" role="presentation" @click.self="emit('close')">
+  <div class="modal-backdrop" :class="{ full }" role="presentation" @click.self="emit('close')">
     <div
       ref="panel"
       class="modal-panel"
@@ -123,6 +123,10 @@ onUnmounted(() => {
   z-index: 60;
 }
 
+.modal-backdrop.full {
+  padding: 0;
+}
+
 .modal-panel {
   width: 100%;
   max-width: 440px;
@@ -140,15 +144,32 @@ onUnmounted(() => {
   max-width: 780px;
 }
 
-/* 承载整页内容（如嵌入的管理页面）：几乎占满窗口，正文不再留内边距。 */
+/* 承载整页内容（如嵌入的管理页面）：占满整个页面，正文撑满剩余高度且不留内边距。 */
 .modal-panel.full {
-  max-width: min(1200px, 96vw);
-  height: 92vh;
+  width: 100%;
+  max-width: none;
+  height: 100vh;
+  height: 100dvh;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.modal-panel.full .modal-header {
+  padding: 12px 16px;
 }
 
 .modal-panel.full .modal-body {
+  flex: 1;
+  min-height: 0;
   padding: 0;
   gap: 0;
+  overflow: hidden;
+}
+
+.modal-panel.full .modal-footer {
+  padding: 10px 16px;
 }
 
 /* 面板本身只承载初始焦点，默认不画焦点框，但键盘操作时保留可见提示。 */
@@ -162,6 +183,7 @@ onUnmounted(() => {
 }
 
 .modal-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -179,6 +201,7 @@ onUnmounted(() => {
 }
 
 .modal-footer {
+  flex-shrink: 0;
   padding: 14px 20px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-elevated);

@@ -1715,3 +1715,16 @@ onUnmounted(() => {
     </BaseModal>
   </section>
 </template>
+
+<style scoped>
+/* 嵌入的 magpie 管理页面：撑满全屏弹窗正文区域，并保留最小高度避免塌缩为 0。 */
+.magpie-web-frame {
+  display: block;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 320px;
+  border: 0;
+  background: var(--bg-elevated);
+}
+</style>

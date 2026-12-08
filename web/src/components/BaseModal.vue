@@ -149,11 +149,18 @@ onUnmounted(() => {
   width: 100%;
   max-width: none;
   height: 100vh;
-  height: 100dvh;
   max-height: none;
   border: 0;
   border-radius: 0;
   box-shadow: none;
+}
+
+/* 支持 dvh 的引擎用动态视口高度，移动端工具栏收起时也不留空白；
+   vh 作为兜底保留在独立规则里，避免被压缩器当作重复声明删除。 */
+@supports (height: 100dvh) {
+  .modal-panel.full {
+    height: 100dvh;
+  }
 }
 
 .modal-panel.full .modal-header {

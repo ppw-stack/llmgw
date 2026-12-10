@@ -3,12 +3,18 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +49,29 @@ const magpieMaxRewriteBody = 8 << 20
 // refers to its own origin with. Under this proxy the page lives at
 // /admin/magpie/{id}/, so each of them has to be answered there.
 var magpieRootPrefixes = []string{"/api/", "/_magpie/", "/icons/", "/plugins/", "/manifest.json", "/a/"}
+
+// magpiePluginPathPrefix is the root of a community plugin's sandboxed page,
+// assets, and local service. These responses carry their own restrictive CSP.
+const magpiePluginPathPrefix = "/_magpie/plugin/"
+
+// magpiePluginFallbackCSP keeps a plugin response isolated when its upstream
+// sent no policy of its own: a transport error, or a page or asset that omits
+// the header. Without it the response would inherit nothing on this path — the
+// handler drops the console's policy there so it cannot block a plugin's own
+// hashed scripts — and a plugin page that forgot its policy would run with no
+// restrictions at all, on the console's origin and with the console session.
+const magpiePluginFallbackCSP = "sandbox allow-scripts; default-src 'none'; " +
+	"style-src 'unsafe-inline'; frame-ancestors 'self'"
+
+// magpieInlineScriptRE and magpieInlineStyleRE find the inline content of a
+// plugin page. A plugin's bridge script is inline and its policy names it by
+// hash, so rewriting the bytes of one invalidates that hash unless the policy
+// is re-pointed at the rewritten content. A script with src has no inline
+// content worth hashing; its (empty) body matches and is left alone.
+var (
+	magpieInlineScriptRE = regexp.MustCompile(`(?is)<script\b[^>]*>(.*?)</script\s*>`)
+	magpieInlineStyleRE  = regexp.MustCompile(`(?is)<style\b[^>]*>(.*?)</style\s*>`)
+)
 
 // magpieFrameContentSecurityPolicy is the policy of the proxied magpie page.
 // Unlike the console, it must be framable by the console, so it allows one
@@ -155,12 +184,25 @@ func (s *Server) adminMagpieWeb(w http.ResponseWriter, r *http.Request) {
 	}
 	// securityHeaders already marked this response "do not frame", which is
 	// right for the console but wrong for the page the console frames. The
-	// frame document is served from this path, and only from here, so the
-	// console's policy is replaced by one that allows exactly the console
-	// as its ancestor. An error answer above keeps the strict policy.
+	// main frame gets the console's adapted policy. A community plugin has
+	// its own stricter sandbox and script hashes: leave room for that policy
+	// instead of combining it with the main frame's and blocking its scripts.
+	// An error answer above keeps the strict policy.
 	w.Header().Del("X-Frame-Options")
-	w.Header().Set("Content-Security-Policy", magpieFrameContentSecurityPolicy)
-	newMagpieWebProxy(s, session, prefix+"/", rec.AllowPrivateUpstream).ServeHTTP(w, r.WithContext(ctx))
+	if strings.HasPrefix(r.URL.Path, magpiePluginPathPrefix) {
+		w.Header().Del("Content-Security-Policy")
+	} else {
+		w.Header().Set("Content-Security-Policy", magpieFrameContentSecurityPolicy)
+	}
+	// A plugin's policy names the sources of its scripts and service calls by
+	// the origin it knows itself under. What the browser loads them from is
+	// this console, so the proxy retargets those sources at the origin of
+	// this request: the same host the frame document is served from.
+	consoleOrigin := "http://" + r.Host
+	if s.isHTTPS(r) {
+		consoleOrigin = "https://" + r.Host
+	}
+	newMagpieWebProxy(s, session, prefix+"/", rec.AllowPrivateUpstream, consoleOrigin).ServeHTTP(w, r.WithContext(ctx))
 }
 
 // magpieWebTarget resolves the stored management page configuration of an
@@ -331,7 +373,8 @@ func magpieSignInError(err error, key string) error {
 // would: an Origin magpie trusts. The destination is reached through the
 // connectivity-test transport, so the private-address guard and the
 // per-instance proxy apply as for the API.
-func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allowPrivate bool) *httputil.ReverseProxy {
+func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allowPrivate bool, consoleOrigin string) *httputil.ReverseProxy {
+	upstreamOrigin := session.target.Scheme + "://" + session.target.Host
 	return &httputil.ReverseProxy{
 		Transport:     session.transport,
 		FlushInterval: -1, // the page polls and streams; do not hold answers back
@@ -346,7 +389,14 @@ func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allow
 			// Sec-Fetch-Site. The frame is a same-origin document of the
 			// console, so the browser marks the request same-origin, but
 			// the Origin it sends names the console; present magpie's own.
-			if pr.In.Header.Get("Origin") != "" {
+			// A sandboxed plugin instead sends Origin: null, which its local
+			// service explicitly requires; keep that opaque-origin marker.
+			origin := pr.In.Header.Get("Origin")
+			switch {
+			case origin == "":
+			case origin == "null" && strings.HasPrefix(pr.Out.URL.Path, magpiePluginPathPrefix):
+				pr.Out.Header.Set("Origin", "null")
+			default:
 				pr.Out.Header.Set("Origin", session.target.Scheme+"://"+session.target.Host)
 			}
 			pr.Out.Header.Set("Cookie", session.cookie)
@@ -359,10 +409,13 @@ func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allow
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			return rewriteMagpieResponse(resp, prefix)
+			return rewriteMagpieResponse(resp, prefix, consoleOrigin, upstreamOrigin, s.log)
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log.Warn("magpie web proxy request", "request_id", requestID(r), "err", err)
+			if strings.HasPrefix(r.URL.Path, magpiePluginPathPrefix) {
+				w.Header().Set("Content-Security-Policy", magpiePluginFallbackCSP)
+			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = io.WriteString(w, "magpie 管理页面无法访问")
@@ -372,14 +425,23 @@ func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allow
 
 // rewriteMagpieResponse adapts an answer of the magpie page to the path it is
 // served under. The page refers to its own origin with root-relative paths,
-// so each such reference is answered under the proxy prefix instead. The
-// frame-breaking headers of the upstream are dropped: the console frames the
-// page, and its own policy on this path allows exactly that.
-func rewriteMagpieResponse(resp *http.Response, prefix string) error {
+// so each such reference is answered under the proxy prefix instead. Frame-
+// breaking headers are dropped for the main page; sandboxed plugins retain
+// their own CSP, with source paths moved under the same proxy prefix.
+func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamOrigin string, log *slog.Logger) error {
+	requestPath := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		requestPath = resp.Request.URL.Path
+	}
+	plugin := strings.HasPrefix(requestPath, magpiePluginPathPrefix)
 	// The console frames this page, so the upstream's own frame-breaking
-	// headers go; the frame document's policy is set by the handler.
+	// headers go. The main frame's policy is set by the handler. A plugin's
+	// sandbox, script hashes, and source paths are essential to its security
+	// and operation; preserve them and adapt only the proxied source paths.
 	resp.Header.Del("X-Frame-Options")
-	resp.Header.Del("Content-Security-Policy")
+	if !plugin {
+		resp.Header.Del("Content-Security-Policy")
+	}
 	// No cookie of magpie's reaches the browser: the proxy holds the key,
 	// and the console's own session is the only cookie on this origin.
 	resp.Header.Del("Set-Cookie")
@@ -393,27 +455,383 @@ func rewriteMagpieResponse(resp *http.Response, prefix string) error {
 		}
 	}
 	ct := resp.Header.Get("Content-Type")
-	if !isRewritableMagpieContent(ct) || resp.StatusCode == http.StatusNotModified {
-		return nil
+	// A body this proxy cannot see is a body it must not adapt. A 304 carries
+	// no body; a partial answer holds a fragment of the page; and an answer
+	// that arrived encoded despite the identity request cannot be made sense
+	// of here. Rewriting any of them would produce a policy for bytes the
+	// browser never executes. Any other answer, an error page included, is a
+	// complete page whose root-relative references move under the prefix.
+	rewritable := resp.StatusCode != http.StatusNotModified &&
+		isRewritableMagpieContent(ct, requestPath) &&
+		resp.Header.Get("Content-Range") == ""
+	// An answer that arrived encoded despite the identity request keeps bytes
+	// this proxy cannot read. Touching them would corrupt the response, and a
+	// policy adapted to unseen bytes would describe a page the browser never
+	// executes, so such an answer passes through whole. `identity` names no
+	// encoding, so an upstream that echoes it back is still readable.
+	contentEncoding := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+	undecodable := contentEncoding != "" && !strings.EqualFold(contentEncoding, "identity") && !resp.Uncompressed
+	if undecodable {
+		rewritable = false
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, magpieMaxRewriteBody+1))
-	resp.Body.Close()
-	if err != nil {
-		return fmt.Errorf("read magpie response: %w", err)
+	// A plugin page this proxy cannot adapt keeps its upstream policy, whose
+	// sources still name the upstream host, so it is likely to fail in the
+	// browser. That is the safer failure, but it is silent: log it so the
+	// degraded state shows up in the console's logs rather than as a plugin
+	// that merely stopped working.
+	if plugin && !rewritable && resp.StatusCode != http.StatusNotModified &&
+		isRewritableMagpieContent(ct, requestPath) && log != nil {
+		requestID := ""
+		if resp.Request != nil {
+			requestID = requestIDFromContext(resp.Request.Context())
+		}
+		log.Warn("magpie plugin page served without rewriting",
+			"request_id", requestID,
+			"path", requestPath,
+			"status", resp.StatusCode,
+			"content_encoding", resp.Header.Get("Content-Encoding"),
+			"content_range", resp.Header.Get("Content-Range"))
 	}
-	if len(body) > magpieMaxRewriteBody {
-		return errors.New("magpie response exceeds the rewrite limit")
+	// The policy of a plugin response is rewritten after its body: a hash it
+	// names covers the bytes the browser receives, and rewriting an inline
+	// script changes those bytes.
+	var hashUpdates map[string]string
+	if rewritable {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, magpieMaxRewriteBody+1))
+		resp.Body.Close()
+		if err != nil {
+			return fmt.Errorf("read magpie response: %w", err)
+		}
+		if len(body) > magpieMaxRewriteBody {
+			return errors.New("magpie response exceeds the rewrite limit")
+		}
+		var rewritten []byte
+		if plugin && strings.HasPrefix(ct, "text/html") {
+			rewritten, hashUpdates = rewriteMagpiePluginHTML(body, prefix)
+		} else {
+			rewritten = rewriteMagpieBody(body, prefix)
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(rewritten))
+		resp.ContentLength = int64(len(rewritten))
+		resp.Header.Del("Content-Length")
+		resp.Header.Del("Content-Encoding")
 	}
-	rewritten := rewriteMagpieBody(body, prefix)
-	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
-	resp.ContentLength = int64(len(rewritten))
-	resp.Header.Del("Content-Length")
-	resp.Header.Del("Content-Encoding")
+	if plugin {
+		switch {
+		case resp.StatusCode == http.StatusNotModified:
+			// A 304 updates the cached response headers: whatever it carries
+			// replaces the cached value of that header. The upstream policy it
+			// sends names the hashes of its original bytes, while the cached
+			// body and policy are the rewritten ones, so forwarding it would
+			// make the browser drop the hashes that match what it executes.
+			// Dropping it leaves the adapted, cached policy in force.
+			//
+			// This holds because body and policy always come from the same 200:
+			// the body rewrite injects only origin-relative prefix paths, so it
+			// does not depend on the Host, and the console origin appears only
+			// in the policy, in a cache partitioned by origin. A strong ETag is
+			// therefore never reused across origins, and the cached body and
+			// policy always agree.
+			//
+			// The cost is that an upstream that changes only its policy (say,
+			// tightening connect-src) keeps the cached one until its body
+			// changes or the cache expires: the proxy keeps no state to compare
+			// against. That is accepted — a plugin update normally changes its
+			// body too — but do not "fix" it by forwarding the 304 policy:
+			// that brings back the hash mismatch above.
+			resp.Header.Del("Content-Security-Policy")
+			resp.Header.Del("Content-Security-Policy-Report-Only")
+		case resp.Header.Get("Content-Range") == "" && !undecodable:
+			// Hash replacement happens only for the blocks the body rewrite
+			// actually changed (hashUpdates stays empty otherwise), so a
+			// policy can never name a hash for content the browser did not
+			// receive. This covers any complete page, error pages included.
+			// A HEAD answer comes through here with no body to hash: only its
+			// sources move, and a HEAD is not a cache entry for the GET that
+			// follows.
+			rewriteMagpiePluginPolicies(resp.Header, prefix, consoleOrigin, upstreamOrigin, hashUpdates, true)
+		}
+	}
 	return nil
 }
 
-func isRewritableMagpieContent(ct string) bool {
-	return strings.HasPrefix(ct, "text/html") || strings.Contains(ct, "javascript")
+// rewriteMagpiePluginPolicies keeps every upstream policy, including the
+// multiple policies a plugin's local service may send. What it adapts:
+//
+//   - Source paths the proxy serves move under the proxy prefix, and their
+//     origin becomes the console's: the browser now loads them from there,
+//     so a host-source naming magpie would never match.
+//   - A hash of an inline script or style the body rewrite changed is
+//     replaced by the hash of the rewritten content; unchanged hashes and
+//     nonces are left alone. Sandbox flags and network restrictions are
+//     untouched.
+//
+// A plugin response that carries no policy at all gets the fallback sandbox;
+// without it the console origin would receive a page with no policy, now that
+// the console's own policy is not applied on this path. Its caller keeps this
+// to a full answer: a not-modified or partial one carries no body to protect,
+// and its caller deals with the cached policy instead.
+func rewriteMagpiePluginPolicies(header http.Header, prefix, consoleOrigin, upstreamOrigin string, hashUpdates map[string]string, allowFallback bool) {
+	policies := header.Values("Content-Security-Policy")
+	header.Del("Content-Security-Policy")
+	if len(policies) == 0 {
+		if allowFallback {
+			header.Set("Content-Security-Policy", magpiePluginFallbackCSP)
+		}
+		return
+	}
+	for _, policy := range policies {
+		header.Add("Content-Security-Policy", rewriteMagpiePluginPolicy(policy, prefix, consoleOrigin, upstreamOrigin, hashUpdates))
+	}
+}
+
+// rewriteMagpiePluginPolicy rewrites the source expressions of one policy,
+// leaving its directives and their order as they were.
+func rewriteMagpiePluginPolicy(policy, prefix, consoleOrigin, upstreamOrigin string, hashUpdates map[string]string) string {
+	directives := strings.Split(policy, ";")
+	for i, directive := range directives {
+		fields := strings.Fields(directive)
+		if len(fields) == 0 {
+			continue
+		}
+		for j := 1; j < len(fields); j++ {
+			fields[j] = rewriteMagpiePluginSource(fields[0], fields[j], prefix, consoleOrigin, upstreamOrigin)
+			fields[j] = rewriteMagpieHash(fields[j], hashUpdates)
+		}
+		directives[i] = strings.Join(fields, " ")
+	}
+	// The proxy drops the upstream's X-Frame-Options, so a policy without
+	// frame-ancestors would leave the plugin page embeddable by any site: the
+	// same value the fallback policy uses keeps what the upstream header said.
+	// The directive is added, never replaced: an upstream that refuses to be
+	// framed ('none' or a host list) keeps its decision.
+	if !magpiePolicyHasDirective(directives, "frame-ancestors") {
+		directives = append(directives, "frame-ancestors 'self'")
+	}
+	return strings.Join(directives, "; ")
+}
+
+// magpiePolicyHasDirective reports whether any directive names name. The CSP
+// gives directives no order, so presence is all that matters.
+func magpiePolicyHasDirective(directives []string, name string) bool {
+	for _, directive := range directives {
+		if fields := strings.Fields(directive); len(fields) > 0 && strings.EqualFold(fields[0], name) {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteMagpiePluginSource retargets one source expression of directive at
+// the console. The paths the proxy serves (/api/, /icons/, /_magpie/, ...) are
+// the ones it rewrites in the body too, so a policy naming one of them
+// describes a resource the browser will ask the console for.
+func rewriteMagpiePluginSource(directive, source, prefix, consoleOrigin, upstreamOrigin string) string {
+	host, path := splitMagpieSource(source)
+	// frame-ancestors names the document that may embed the page. What is
+	// matched is that document's origin, not a path the proxied page is served
+	// under: adding the prefix there would stop the console page itself, which
+	// sits outside the prefix, from framing the plugin.
+	frameAncestors := strings.EqualFold(directive, "frame-ancestors")
+	if path == "" {
+		// A bare origin names a whole site. If it is magpie itself, the
+		// browser now reaches that site through the proxy prefix, so the
+		// source names the prefix and not the whole console: a console-wide
+		// source would let a plugin with the console's session read
+		// /admin/api/*. Anything else (a keyword, a scheme, a hash, another
+		// host) is left alone.
+		if host == "" || !isMagpieUpstreamHost(host, upstreamOrigin) {
+			return source
+		}
+		console := magpieConsoleOrigin(source, consoleOrigin)
+		if console == "" {
+			return source
+		}
+		if frameAncestors {
+			return console
+		}
+		return console + prefix
+	}
+	if !isMagpieServedPath(path) {
+		return source
+	}
+	// /_magpie/ is magpie's own namespace: whatever host the upstream policy
+	// names it under, the browser loads it from the console. A path-only
+	// source is relative to the document, which is now the console. The other
+	// roots are ordinary paths, so a policy naming them on another host (an
+	// API a plugin calls) keeps its host and is left alone.
+	if !strings.HasPrefix(path, magpiePluginPathPrefix) && host != "" && !isMagpieUpstreamHost(host, upstreamOrigin) {
+		return source
+	}
+	console := magpieConsoleOrigin(source, consoleOrigin)
+	if console == "" {
+		return source
+	}
+	if frameAncestors {
+		return console
+	}
+	return console + prefix + path[1:]
+}
+
+// magpieConsoleOrigin maps the scheme of a source expression onto the console
+// that will serve it. A websocket source keeps a websocket scheme — CSP only
+// matches ws sources against ws and wss — chosen by whether the console itself
+// is served over TLS, because that is the scheme the proxied connection uses.
+func magpieConsoleOrigin(source, consoleOrigin string) string {
+	if consoleOrigin == "" {
+		return ""
+	}
+	scheme, rest, ok := strings.Cut(consoleOrigin, "://")
+	if !ok {
+		return consoleOrigin
+	}
+	if i := strings.Index(source, "://"); i > 0 {
+		switch strings.ToLower(source[:i]) {
+		case "ws", "wss":
+			if scheme == "https" {
+				return "wss://" + rest
+			}
+			return "ws://" + rest
+		}
+	}
+	return consoleOrigin
+}
+
+// splitMagpieSource splits a source expression into the host part in front of
+// its path (empty for a path-only source such as /api/x) and the path.
+func splitMagpieSource(source string) (host, path string) {
+	rest := source
+	prefix := ""
+	if strings.HasPrefix(rest, "//") {
+		prefix, rest = "//", rest[2:]
+	} else if i := strings.Index(rest, "://"); i > 0 {
+		prefix, rest = rest[:i+3], rest[i+3:]
+	}
+	j := strings.IndexByte(rest, '/')
+	if j < 0 {
+		// A bare host, scheme, keyword or hash: nothing to retarget.
+		return source, ""
+	}
+	return prefix + rest[:j], rest[j:]
+}
+
+// isMagpieServedPath reports whether a policy path names something the proxy
+// answers below its prefix.
+func isMagpieServedPath(path string) bool {
+	for _, p := range magpieRootPrefixes {
+		if strings.HasPrefix(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isMagpieUpstreamHost reports whether a source host names the magpie the
+// request was proxied to, with or without a scheme.
+func isMagpieUpstreamHost(host, upstreamOrigin string) bool {
+	if host == "" {
+		return false
+	}
+	return normalizeMagpieHost(host) == normalizeMagpieHost(upstreamOrigin)
+}
+
+// normalizeMagpieHost lowercases a source host and drops a port that is the
+// default for its scheme, so `https://magpie`, `https://MAGPIE:443` and
+// `//magpie` all name the same origin. Without it a policy that spells the
+// default port would miss the comparison and keep a host the browser can no
+// longer reach once the page is served from the console.
+func normalizeMagpieHost(source string) string {
+	scheme := ""
+	host := strings.TrimPrefix(source, "//")
+	if before, after, ok := strings.Cut(source, "://"); ok {
+		scheme, host = strings.ToLower(before), after
+	}
+	host = strings.ToLower(host)
+	name, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return host
+	}
+	switch {
+	case (port == "80" && (scheme == "" || scheme == "http" || scheme == "ws")) ||
+		(port == "443" && (scheme == "" || scheme == "https" || scheme == "wss")):
+		return name
+	}
+	return host
+}
+
+// rewriteMagpieHash replaces a source expression that names the hash of an
+// inline script or style the body rewrite changed. The quotes are kept: a
+// policy may spell its hashes either way.
+func rewriteMagpieHash(source string, hashUpdates map[string]string) string {
+	if len(hashUpdates) == 0 {
+		return source
+	}
+	quote := ""
+	body := source
+	if len(body) >= 2 && (body[0] == '\'' || body[0] == '"') && body[len(body)-1] == body[0] {
+		quote, body = body[:1], body[1:len(body)-1]
+	}
+	updated, ok := hashUpdates[body]
+	if !ok {
+		return source
+	}
+	return quote + updated + quote
+}
+
+// rewriteMagpiePluginHTML rewrites a plugin page like any other page, and
+// reports how the inline scripts and styles it changed correspond to their
+// originals. A plugin policy names its bridge script by hash; the bytes the
+// browser checks are the rewritten ones, so the hash has to follow them or
+// the browser refuses to run the script under a policy without
+// 'unsafe-inline'.
+func rewriteMagpiePluginHTML(body []byte, prefix string) ([]byte, map[string]string) {
+	var hashUpdates map[string]string
+	for _, re := range []*regexp.Regexp{magpieInlineScriptRE, magpieInlineStyleRE} {
+		for _, m := range re.FindAllSubmatch(body, -1) {
+			content := m[1]
+			rewritten := rewriteMagpieBody(content, prefix)
+			if bytes.Equal(content, rewritten) {
+				continue
+			}
+			if hashUpdates == nil {
+				hashUpdates = map[string]string{}
+			}
+			addMagpieHashUpdates(hashUpdates, content, rewritten)
+		}
+	}
+	// The whole-body pass produces the same bytes inside those elements as
+	// the content rewrite above: the replacements are local byte sequences
+	// that never span an element boundary.
+	return rewriteMagpieBody(body, prefix), hashUpdates
+}
+
+// addMagpieHashUpdates records the hash a rewritten element now matches, for
+// every algorithm a policy may name. CSP allows base64 with or without its
+// padding, so both spellings become keys.
+func addMagpieHashUpdates(hashUpdates map[string]string, original, rewritten []byte) {
+	sum256Old, sum256New := sha256.Sum256(original), sha256.Sum256(rewritten)
+	sum384Old, sum384New := sha512.Sum384(original), sha512.Sum384(rewritten)
+	sum512Old, sum512New := sha512.Sum512(original), sha512.Sum512(rewritten)
+	pairs := [][2]string{
+		{"sha256-" + base64.StdEncoding.EncodeToString(sum256Old[:]), "sha256-" + base64.StdEncoding.EncodeToString(sum256New[:])},
+		{"sha384-" + base64.StdEncoding.EncodeToString(sum384Old[:]), "sha384-" + base64.StdEncoding.EncodeToString(sum384New[:])},
+		{"sha512-" + base64.StdEncoding.EncodeToString(sum512Old[:]), "sha512-" + base64.StdEncoding.EncodeToString(sum512New[:])},
+	}
+	for _, pair := range pairs {
+		hashUpdates[pair[0]] = pair[1]
+		hashUpdates[strings.TrimRight(pair[0], "=")] = strings.TrimRight(pair[1], "=")
+	}
+}
+
+func isRewritableMagpieContent(ct, requestPath string) bool {
+	if strings.HasPrefix(ct, "text/html") || strings.Contains(ct, "javascript") {
+		return true
+	}
+	// Plugin pages and panels put their iframe and icon URLs in JSON. Limit
+	// JSON rewriting to those indexes: rewriting every JSON string could
+	// corrupt logs or other user data that merely resembles a root path.
+	return strings.HasPrefix(ct, "application/json") &&
+		(requestPath == "/api/plugin-pages" || requestPath == "/api/plugin-panels")
 }
 
 // rewriteMagpieBody points the root-relative references of the page at the

@@ -1214,6 +1214,7 @@ onUnmounted(() => {
       v-if="magpieWebOpen"
       :title="`Magpie · ${magpieWebOpen.name}`"
       full
+      fullscreen
       @close="magpieWebOpen = null"
     >
       <!-- 管理页面与控制台同源，必须保留同源才能携带会话；网关已注入 magpie 的登录 Key。 -->
@@ -1221,6 +1222,8 @@ onUnmounted(() => {
         class="magpie-web-frame"
         :src="magpieWebSrc(magpieWebOpen)"
         :title="`magpie ${magpieWebOpen.name}`"
+        allow="fullscreen"
+        allowfullscreen
       />
       <template #footer>
         <p class="field-hint">

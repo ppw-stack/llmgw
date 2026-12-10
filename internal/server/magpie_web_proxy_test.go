@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -304,7 +305,7 @@ func TestRewriteMagpieResponseReframesPluginPage(t *testing.T) {
 		Body:    io.NopCloser(strings.NewReader(body)),
 		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
 	}
-	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
 	if got := resp.Header.Get("X-Frame-Options"); got != "" {
@@ -336,7 +337,7 @@ func TestRewriteMagpieResponseDropsPolicyOfNotModifiedPluginAnswer(t *testing.T)
 		Body:    io.NopCloser(strings.NewReader("")),
 		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
 	}
-	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
 	if got := resp.Header.Get("Content-Security-Policy"); got != "" {
@@ -364,7 +365,7 @@ func TestRewriteMagpieResponsePassesThroughPartialAnswer(t *testing.T) {
 		Body:    io.NopCloser(strings.NewReader(fragment)),
 		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
 	}
-	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
@@ -393,7 +394,7 @@ func TestRewriteMagpieResponsePassesThroughEncodedAnswer(t *testing.T) {
 		Body:    io.NopCloser(strings.NewReader(gzipped)),
 		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
 	}
-	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
@@ -443,6 +444,36 @@ func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 	}
 	if !strings.Contains(got, "sandbox allow-scripts") {
 		t.Fatalf("sandbox directive changed:\n%s", got)
+	}
+}
+
+// TestRewriteMagpiePluginPolicyFillsOnlyMissingFrameAncestors pins the two
+// halves of the framing rule: dropping the upstream X-Frame-Options must not
+// leave a policy without framing protection, and an upstream that decides not
+// to be framed keeps that decision. Whether the upstream sandbox is weak is
+// its own call, so no sandbox is injected into a policy that has any.
+func TestRewriteMagpiePluginPolicyFillsOnlyMissingFrameAncestors(t *testing.T) {
+	const (
+		prefix   = "/admin/magpie/7/"
+		console  = "https://console.example.com"
+		upstream = "http://magpie:3430"
+	)
+	// No frame-ancestors and no sandbox: frame-ancestors is added, sandbox is
+	// not (the weak-policy tightening is a separate change).
+	got := rewriteMagpiePluginPolicy("default-src 'none'", prefix, console, upstream, nil)
+	if !strings.Contains(got, "frame-ancestors 'self'") {
+		t.Fatalf("policy without frame-ancestors got none: %s", got)
+	}
+	if strings.Contains(got, "sandbox") {
+		t.Fatalf("policy gained a sandbox it did not have: %s", got)
+	}
+	// An explicit refusal to be framed stays a refusal, and is not duplicated.
+	got = rewriteMagpiePluginPolicy("frame-ancestors 'none'", prefix, console, upstream, nil)
+	if n := strings.Count(got, "frame-ancestors"); n != 1 {
+		t.Fatalf("policy has %d frame-ancestors directives, want 1: %s", n, got)
+	}
+	if !strings.Contains(got, "frame-ancestors 'none'") {
+		t.Fatalf("policy lost the upstream's refusal to be framed: %s", got)
 	}
 }
 

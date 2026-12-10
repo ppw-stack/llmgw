@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -408,7 +409,7 @@ func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allow
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			return rewriteMagpieResponse(resp, prefix, consoleOrigin, upstreamOrigin)
+			return rewriteMagpieResponse(resp, prefix, consoleOrigin, upstreamOrigin, s.log)
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log.Warn("magpie web proxy request", "request_id", requestID(r), "err", err)
@@ -427,7 +428,7 @@ func newMagpieWebProxy(s *Server, session magpieWebSession, prefix string, allow
 // so each such reference is answered under the proxy prefix instead. Frame-
 // breaking headers are dropped for the main page; sandboxed plugins retain
 // their own CSP, with source paths moved under the same proxy prefix.
-func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamOrigin string) error {
+func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamOrigin string, log *slog.Logger) error {
 	requestPath := ""
 	if resp.Request != nil && resp.Request.URL != nil {
 		requestPath = resp.Request.URL.Path
@@ -470,6 +471,19 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 	if undecodable {
 		rewritable = false
 	}
+	// A plugin page this proxy cannot adapt keeps its upstream policy, whose
+	// sources still name the upstream host, so it is likely to fail in the
+	// browser. That is the safer failure, but it is silent: log it so the
+	// degraded state shows up in the console's logs rather than as a plugin
+	// that merely stopped working.
+	if plugin && !rewritable && resp.StatusCode != http.StatusNotModified &&
+		isRewritableMagpieContent(ct, requestPath) && log != nil {
+		log.Warn("magpie plugin page served without rewriting",
+			"path", requestPath,
+			"status", resp.StatusCode,
+			"content_encoding", resp.Header.Get("Content-Encoding"),
+			"content_range", resp.Header.Get("Content-Range"))
+	}
 	// The policy of a plugin response is rewritten after its body: a hash it
 	// names covers the bytes the browser receives, and rewriting an inline
 	// script changes those bytes.
@@ -503,13 +517,22 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 			// body and policy are the rewritten ones, so forwarding it would
 			// make the browser drop the hashes that match what it executes.
 			// Dropping it leaves the adapted, cached policy in force.
+			//
+			// This holds because body and policy always come from the same 200:
+			// the body rewrite injects only origin-relative prefix paths, so it
+			// does not depend on the Host, and the console origin appears only
+			// in the policy, in a cache partitioned by origin. A strong ETag is
+			// therefore never reused across origins, and the cached body and
+			// policy always agree.
 			resp.Header.Del("Content-Security-Policy")
 			resp.Header.Del("Content-Security-Policy-Report-Only")
 		case resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Range") == "" && !undecodable:
 			// Hash replacement happens only for the blocks the body rewrite
 			// actually changed (hashUpdates stays empty otherwise), so a
 			// policy can never name a hash for content the browser did not
-			// receive.
+			// receive. A HEAD answer comes through here with no body to hash:
+			// only its sources move, and a HEAD is not a cache entry for the
+			// GET that follows.
 			rewriteMagpiePluginPolicies(resp.Header, prefix, consoleOrigin, upstreamOrigin, hashUpdates, true)
 		}
 	}
@@ -561,7 +584,26 @@ func rewriteMagpiePluginPolicy(policy, prefix, consoleOrigin, upstreamOrigin str
 		}
 		directives[i] = strings.Join(fields, " ")
 	}
+	// The proxy drops the upstream's X-Frame-Options, so a policy without
+	// frame-ancestors would leave the plugin page embeddable by any site: the
+	// same value the fallback policy uses keeps what the upstream header said.
+	// The directive is added, never replaced: an upstream that refuses to be
+	// framed ('none' or a host list) keeps its decision.
+	if !magpiePolicyHasDirective(directives, "frame-ancestors") {
+		directives = append(directives, "frame-ancestors 'self'")
+	}
 	return strings.Join(directives, "; ")
+}
+
+// magpiePolicyHasDirective reports whether any directive names name. The CSP
+// gives directives no order, so presence is all that matters.
+func magpiePolicyHasDirective(directives []string, name string) bool {
+	for _, directive := range directives {
+		if fields := strings.Fields(directive); len(fields) > 0 && strings.EqualFold(fields[0], name) {
+			return true
+		}
+	}
+	return false
 }
 
 // rewriteMagpiePluginSource retargets one source expression at the console.

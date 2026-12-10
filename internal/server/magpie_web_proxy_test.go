@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -210,6 +211,10 @@ func TestAdminMagpieWebRewritesScripts(t *testing.T) {
 	}
 }
 
+// TestAdminMagpieWebRewritesPluginPagesAndPreservesSandbox checks a proxied
+// plugin page end to end: the bridge script's root paths move under the proxy
+// prefix, the upstream sandbox survives, and the policy names the rewritten
+// script's hash and the console origin instead of the upstream host.
 func TestAdminMagpieWebRewritesPluginPagesAndPreservesSandbox(t *testing.T) {
 	webKey := magpieTestWebKey()
 	page := magpieWebPageServer(t, nil, webKey)
@@ -403,6 +408,45 @@ func TestRewriteMagpieResponsePassesThroughEncodedAnswer(t *testing.T) {
 	}
 	if got := resp.Header.Get("Content-Security-Policy"); got != policy {
 		t.Fatalf("encoded answer's policy was rewritten: %q", got)
+	}
+}
+
+// TestRewriteMagpieResponseLogsDegradedPluginPage checks that a plugin page the
+// proxy cannot adapt is announced: without the warning the only evidence on a
+// deployment is a plugin that silently stopped working. A page the proxy did
+// adapt must not log, or the signal drowns in noise.
+func TestRewriteMagpieResponseLogsDegradedPluginPage(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	partial := &http.Response{
+		StatusCode: http.StatusPartialContent,
+		Header: http.Header{
+			"Content-Type":  {"text/html"},
+			"Content-Range": {"bytes 0-9/100"},
+		},
+		Body:    io.NopCloser(strings.NewReader("<html>")),
+		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(partial, "/admin/magpie/7/", "https://console.example.com", "http://magpie:3430", log); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	got := buf.String()
+	for _, want := range []string{"level=WARN", "magpie plugin page served without rewriting", "path=/_magpie/plugin/token/index.html", "status=206"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("log lacks %q: %s", want, got)
+		}
+	}
+	whole := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/html"}},
+		Body:       io.NopCloser(strings.NewReader("<html></html>")),
+		Request:    &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(whole, "/admin/magpie/7/", "https://console.example.com", "http://magpie:3430", log); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if n := strings.Count(buf.String(), "served without rewriting"); n != 1 {
+		t.Fatalf("adapted page logged the degraded warning: %s", buf.String())
 	}
 }
 

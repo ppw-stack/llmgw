@@ -524,6 +524,13 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 			// in the policy, in a cache partitioned by origin. A strong ETag is
 			// therefore never reused across origins, and the cached body and
 			// policy always agree.
+			//
+			// The cost is that an upstream that changes only its policy (say,
+			// tightening connect-src) keeps the cached one until its body
+			// changes or the cache expires: the proxy keeps no state to compare
+			// against. That is accepted — a plugin update normally changes its
+			// body too — but do not "fix" it by forwarding the 304 policy:
+			// that brings back the hash mismatch above.
 			resp.Header.Del("Content-Security-Policy")
 			resp.Header.Del("Content-Security-Policy-Report-Only")
 		case resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Range") == "" && !undecodable:

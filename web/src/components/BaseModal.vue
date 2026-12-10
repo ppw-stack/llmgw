@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, onUnmounted, ref } from 'vue';
 import AppIcon from './AppIcon.vue';
 
 withDefaults(
@@ -115,13 +115,18 @@ onMounted(() => {
   document.addEventListener('fullscreenchange', onFullscreenChange);
 });
 
-onUnmounted(() => {
-  window.removeEventListener('keydown', onKeydown);
-  document.removeEventListener('fullscreenchange', onFullscreenChange);
+onBeforeUnmount(() => {
+  // 模板 ref 在 onUnmounted 时已置空，必须在此之前判断面板内是否有全屏元素；
+  // 否则退出全屏分支是死代码，用户会停在无内容的原生全屏里。
   if (hasFullscreenWithinPanel()) {
     // 关闭弹窗时同步退出原生全屏；文档销毁后浏览器也会完成清理。
     void document.exitFullscreen().catch(() => undefined);
   }
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown);
+  document.removeEventListener('fullscreenchange', onFullscreenChange);
 });
 </script>
 

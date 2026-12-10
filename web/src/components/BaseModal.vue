@@ -8,13 +8,17 @@ withDefaults(
     wide?: boolean;
     /** full 让面板占满整个视口，用于承载嵌入的整页内容。 */
     full?: boolean;
+    /** fullscreen 在标题栏提供浏览器原生全屏开关。 */
+    fullscreen?: boolean;
   }>(),
-  { wide: false, full: false },
+  { wide: false, full: false, fullscreen: false },
 );
 
 const emit = defineEmits<{ close: [] }>();
 
 const panel = ref<HTMLElement | null>(null);
+const isFullscreen = ref(false);
+const fullscreenError = ref('');
 
 const FIELD_SELECTOR = 'input, textarea, select, [contenteditable]';
 
@@ -57,8 +61,41 @@ function hasUnsavedChanges(): boolean {
   return false;
 }
 
+/** 全屏可能来自面板本身，也可能来自嵌入页面里的 iframe。 */
+function hasFullscreenWithinPanel(): boolean {
+  const fullscreenElement = document.fullscreenElement;
+  return Boolean(fullscreenElement && panel.value?.contains(fullscreenElement));
+}
+
+function onFullscreenChange() {
+  isFullscreen.value = document.fullscreenElement === panel.value;
+  if (isFullscreen.value) {
+    fullscreenError.value = '';
+  }
+}
+
+/** 浏览器拒绝全屏请求时保留弹窗，并在标题栏说明原因。 */
+async function toggleFullscreen() {
+  fullscreenError.value = '';
+  try {
+    if (hasFullscreenWithinPanel()) {
+      await document.exitFullscreen();
+    } else if (panel.value) {
+      await panel.value.requestFullscreen();
+    }
+  } catch {
+    fullscreenError.value = '当前浏览器无法切换全屏，请检查浏览器权限';
+  }
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.defaultPrevented) {
+    return;
+  }
+  // 原生全屏下的第一次 Esc 只退出全屏，不直接关闭弹窗。
+  if (hasFullscreenWithinPanel()) {
+    event.preventDefault();
+    void toggleFullscreen();
     return;
   }
   // 仅在存在未保存改动时不关闭；焦点在面板、按钮或未改动的字段时都允许 Esc 关闭。
@@ -75,10 +112,16 @@ onMounted(() => {
   // 让面板获得初始焦点，Esc 才能在任何场景下都到达全局监听器。
   panel.value?.focus();
   window.addEventListener('keydown', onKeydown);
+  document.addEventListener('fullscreenchange', onFullscreenChange);
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
+  document.removeEventListener('fullscreenchange', onFullscreenChange);
+  if (hasFullscreenWithinPanel()) {
+    // 关闭弹窗时同步退出原生全屏；文档销毁后浏览器也会完成清理。
+    void document.exitFullscreen().catch(() => undefined);
+  }
 });
 </script>
 
@@ -96,9 +139,24 @@ onUnmounted(() => {
     >
       <div class="modal-header">
         <h3>{{ title }}</h3>
-        <button type="button" class="icon-btn" aria-label="关闭弹窗" @click="emit('close')">
-          <AppIcon name="close" :size="16" />
-        </button>
+        <div class="modal-actions">
+          <span v-if="fullscreenError" class="modal-fullscreen-error" role="alert">
+            {{ fullscreenError }}
+          </span>
+          <button
+            v-if="fullscreen"
+            type="button"
+            class="icon-btn"
+            :aria-label="isFullscreen ? '退出全屏' : '全屏展示'"
+            :title="isFullscreen ? '退出全屏' : '全屏展示'"
+            @click="toggleFullscreen"
+          >
+            <AppIcon :name="isFullscreen ? 'minimize' : 'maximize'" :size="16" />
+          </button>
+          <button type="button" class="icon-btn" aria-label="关闭弹窗" @click="emit('close')">
+            <AppIcon name="close" :size="16" />
+          </button>
+        </div>
       </div>
       <div class="modal-body">
         <slot />
@@ -197,6 +255,18 @@ onUnmounted(() => {
   gap: 12px;
   padding: 16px 20px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.modal-fullscreen-error {
+  color: var(--danger);
+  font-size: 12px;
 }
 
 .modal-body {

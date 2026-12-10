@@ -68,6 +68,15 @@ func magpieWebPageServerWithSignIn(t *testing.T, calls *atomic.Int64, key string
 		case "/api/state":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`)
+		case "/api/plugin-pages":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = io.WriteString(w, `[{"url":"/_magpie/plugin/token/index.html","icon":"/_magpie/plugin/token/icon.svg","service":"_magpie/service/"}]`)
+		case "/_magpie/plugin/token/index.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; "+
+				"script-src https://llmgw.example.com/_magpie/plugin/token/ 'sha256-bridge'; "+
+				"style-src 'unsafe-inline'; connect-src 'none'; frame-ancestors 'self'")
+			_, _ = io.WriteString(w, `<html><body><script>globalThis.__pluginBridge = true;</script></body></html>`)
 		case "/manifest.json":
 			w.Header().Set("Content-Type", "application/manifest+json")
 			_, _ = io.WriteString(w, `{"start_url":"./"}`)
@@ -181,6 +190,56 @@ func TestAdminMagpieWebRewritesScripts(t *testing.T) {
 	}
 }
 
+func TestAdminMagpieWebRewritesPluginPagesAndPreservesSandbox(t *testing.T) {
+	webKey := magpieTestWebKey()
+	page := magpieWebPageServer(t, nil, webKey)
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
+	prefix := fmt.Sprintf("/admin/magpie/%d/", id)
+
+	resp := adminRequest(t, http.MethodGet, fmt.Sprintf("%s%sapi/plugin-pages", gw.URL, prefix), "")
+	defer resp.Body.Close()
+	body := readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("plugin index = %d %s", resp.StatusCode, body)
+	}
+	for _, want := range []string{
+		`"url":"` + prefix + `_magpie/plugin/token/index.html"`,
+		`"icon":"` + prefix + `_magpie/plugin/token/icon.svg"`,
+		`"service":"_magpie/service/"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("plugin index lacks %s:\n%s", want, body)
+		}
+	}
+
+	resp = adminRequest(t, http.MethodGet, fmt.Sprintf("%s%s_magpie/plugin/token/index.html", gw.URL, prefix), "")
+	defer resp.Body.Close()
+	body = readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("plugin page = %d %s", resp.StatusCode, body)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	for _, want := range []string{
+		"sandbox allow-scripts",
+		"default-src 'none'",
+		"'sha256-bridge'",
+		"connect-src 'none'",
+		"frame-ancestors 'self'",
+		"https://llmgw.example.com" + prefix + "_magpie/plugin/token/",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("plugin CSP lacks %q: %s", want, csp)
+		}
+	}
+	if strings.Contains(csp, "https://llmgw.example.com/_magpie/") {
+		t.Fatalf("plugin CSP kept the unproxied source path: %s", csp)
+	}
+	if !strings.Contains(body, "globalThis.__pluginBridge = true;") {
+		t.Fatalf("plugin bridge script was changed: %s", body)
+	}
+}
+
 func TestAdminMagpieWebPresentsMagpieOrigin(t *testing.T) {
 	var gotOrigin atomic.Value
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -224,6 +283,30 @@ func TestAdminMagpieWebPresentsMagpieOrigin(t *testing.T) {
 	if got := gotOrigin.Load(); got != page.URL {
 		t.Fatalf("origin seen by magpie = %v, want %q", got, page.URL)
 	}
+
+	// A plugin's sandboxed local service requires the opaque origin marker.
+	// Turning it into the management page's origin makes Magpie refuse it.
+	pluginReq, err := http.NewRequest(http.MethodPost,
+		fmt.Sprintf("%s/admin/magpie/%d/_magpie/plugin/token/_magpie/service/write", gw.URL, id),
+		strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginReq.Header.Set("Authorization", "Bearer "+testAdminToken())
+	pluginReq.Header.Set("Origin", "null")
+	pluginResp, err := http.DefaultClient.Do(pluginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pluginResp.Body.Close()
+	_ = readAll(t, pluginResp)
+	if pluginResp.StatusCode != http.StatusOK {
+		t.Fatalf("plugin service write = %d", pluginResp.StatusCode)
+	}
+	if got := gotOrigin.Load(); got != "null" {
+		t.Fatalf("plugin origin seen by magpie = %v, want null", got)
+	}
+
 	// magpie's cookie must not reach the browser: the console session is the
 	// only cookie on this origin, and the key stays inside the gateway.
 	if got := resp.Header.Get("Set-Cookie"); got != "" {

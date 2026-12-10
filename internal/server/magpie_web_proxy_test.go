@@ -317,6 +317,79 @@ func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 			t.Fatalf("policy lacks %q:\n%s", want, got)
 		}
 	}
+	// The sandbox directive is the plugin's isolation: it must come through
+	// untouched, as its own directive and with its value unchanged.
+	if n := strings.Count(got, "sandbox"); n != 1 {
+		t.Fatalf("policy has %d sandbox directives, want 1:\n%s", n, got)
+	}
+	if !strings.HasPrefix(got, "sandbox allow-scripts; ") {
+		t.Fatalf("sandbox directive changed:\n%s", got)
+	}
+}
+
+// TestRewriteMagpiePluginSourceMapsSchemesAndHosts pins the two edge cases the
+// scheme and host comparison share: a websocket source takes the console's
+// scheme in both directions (CSP only matches ws sources against ws/wss), and
+// a host spelled with its default port or in another case names the same
+// upstream.
+func TestRewriteMagpiePluginSourceMapsSchemesAndHosts(t *testing.T) {
+	const prefix = "/admin/magpie/7/"
+	cases := []struct {
+		name              string
+		source            string
+		console, upstream string
+		want              string
+	}{
+		{
+			name:   "ws on a plain console stays ws",
+			source: "ws://magpie:3430/api/", console: "http://console.example.com",
+			upstream: "http://magpie:3430",
+			want:     "ws://console.example.com" + prefix + "api/",
+		},
+		{
+			name:   "ws on a tls console becomes wss",
+			source: "ws://magpie:3430/api/", console: "https://console.example.com",
+			upstream: "http://magpie:3430",
+			want:     "wss://console.example.com" + prefix + "api/",
+		},
+		{
+			name:   "wss on a tls console stays wss",
+			source: "wss://magpie:3430/api/", console: "https://console.example.com",
+			upstream: "http://magpie:3430",
+			want:     "wss://console.example.com" + prefix + "api/",
+		},
+		{
+			name:   "wss on a plain console follows it down to ws",
+			source: "wss://magpie:3430/api/", console: "http://console.example.com",
+			upstream: "http://magpie:3430",
+			want:     "ws://console.example.com" + prefix + "api/",
+		},
+		{
+			name:   "default port and case name the same host",
+			source: "https://MAGPIE:443/api/", console: "https://console.example.com",
+			upstream: "https://magpie",
+			want:     "https://console.example.com" + prefix + "api/",
+		},
+		{
+			name:   "bare origin with a default port",
+			source: "http://magpie:80", console: "https://console.example.com",
+			upstream: "http://magpie",
+			want:     "https://console.example.com",
+		},
+		{
+			name:   "another host is left alone",
+			source: "https://api.example.com/api/", console: "https://console.example.com",
+			upstream: "http://magpie:3430",
+			want:     "https://api.example.com/api/",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rewriteMagpiePluginSource(tc.source, prefix, tc.console, tc.upstream); got != tc.want {
+				t.Fatalf("rewrite(%q) = %q, want %q", tc.source, got, tc.want)
+			}
+		})
+	}
 }
 
 // TestRewriteMagpiePluginHTMLUpdatesOnlyChangedInlineScripts checks the hash

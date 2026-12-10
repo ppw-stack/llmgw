@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -573,8 +574,8 @@ func rewriteMagpiePluginSource(source, prefix, consoleOrigin, upstreamOrigin str
 
 // magpieConsoleOrigin maps the scheme of a source expression onto the console
 // that will serve it. A websocket source keeps a websocket scheme — CSP only
-// matches ws sources against ws and wss — upgraded to wss when the console is
-// served over TLS.
+// matches ws sources against ws and wss — chosen by whether the console itself
+// is served over TLS, because that is the scheme the proxied connection uses.
 func magpieConsoleOrigin(source, consoleOrigin string) string {
 	if consoleOrigin == "" {
 		return ""
@@ -585,13 +586,11 @@ func magpieConsoleOrigin(source, consoleOrigin string) string {
 	}
 	if i := strings.Index(source, "://"); i > 0 {
 		switch strings.ToLower(source[:i]) {
-		case "ws":
+		case "ws", "wss":
 			if scheme == "https" {
 				return "wss://" + rest
 			}
 			return "ws://" + rest
-		case "wss":
-			return "wss://" + rest
 		}
 	}
 	return consoleOrigin
@@ -632,12 +631,31 @@ func isMagpieUpstreamHost(host, upstreamOrigin string) bool {
 	if host == "" {
 		return false
 	}
-	host = strings.TrimPrefix(host, "//")
-	if _, after, ok := strings.Cut(host, "://"); ok {
-		host = after
+	return normalizeMagpieHost(host) == normalizeMagpieHost(upstreamOrigin)
+}
+
+// normalizeMagpieHost lowercases a source host and drops a port that is the
+// default for its scheme, so `https://magpie`, `https://MAGPIE:443` and
+// `//magpie` all name the same origin. Without it a policy that spells the
+// default port would miss the comparison and keep a host the browser can no
+// longer reach once the page is served from the console.
+func normalizeMagpieHost(source string) string {
+	scheme := ""
+	host := strings.TrimPrefix(source, "//")
+	if before, after, ok := strings.Cut(source, "://"); ok {
+		scheme, host = strings.ToLower(before), after
 	}
-	_, upstreamHost, _ := strings.Cut(upstreamOrigin, "://")
-	return strings.EqualFold(host, upstreamHost)
+	host = strings.ToLower(host)
+	name, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return host
+	}
+	switch {
+	case (port == "80" && (scheme == "" || scheme == "http" || scheme == "ws")) ||
+		(port == "443" && (scheme == "" || scheme == "https" || scheme == "wss")):
+		return name
+	}
+	return host
 }
 
 // rewriteMagpieHash replaces a source expression that names the hash of an

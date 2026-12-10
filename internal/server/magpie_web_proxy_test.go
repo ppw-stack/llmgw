@@ -287,6 +287,40 @@ func TestAdminMagpieWebPluginWithoutPolicyGetsFallback(t *testing.T) {
 	}
 }
 
+// TestRewriteMagpieResponseReframesPluginPage checks the framing side: the
+// console embeds a plugin page in an iframe, so the upstream's own
+// frame-breaking header goes and a frame-ancestors naming the upstream host
+// follows the source retarget to the console.
+func TestRewriteMagpieResponseReframesPluginPage(t *testing.T) {
+	const prefix = "/admin/magpie/7/"
+	const body = `<html><body>plugin</body></html>`
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":            {"text/html"},
+			"X-Frame-Options":         {"DENY"},
+			"Content-Security-Policy": {"sandbox allow-scripts; frame-ancestors https://magpie:3430 'self'"},
+		},
+		Body:    io.NopCloser(strings.NewReader(body)),
+		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if got := resp.Header.Get("X-Frame-Options"); got != "" {
+		t.Fatalf("plugin response kept X-Frame-Options %q; the console could not frame it", got)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	for _, want := range []string{"sandbox allow-scripts", "frame-ancestors https://console.example.com 'self'"} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("plugin CSP lacks %q: %s", want, csp)
+		}
+	}
+	if strings.Contains(csp, "https://magpie") {
+		t.Fatalf("frame-ancestors still names the upstream: %s", csp)
+	}
+}
+
 // TestRewriteMagpieResponseDropsPolicyOfNotModifiedPluginAnswer pins the 304
 // path: the browser merges a 304's headers over its cached copy, so the
 // upstream policy it carries would replace the adapted one the cache holds and
@@ -380,6 +414,7 @@ func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 	policy := "sandbox allow-scripts; default-src 'none'; " +
 		"script-src https://elsewhere.example.com/_magpie/plugin/token/ 'self' 'strict-dynamic'; " +
 		"connect-src http://magpie:3430/api/ https://api.example.com/api/ /plugins/ ws://magpie:3430/api/ http://magpie:3430; " +
+		"frame-ancestors https://magpie:3430 'self'; " +
 		"img-src data: blob: * https://cdn.example.com/icons/"
 	got := rewriteMagpiePluginPolicy(policy, prefix, console, upstream, nil)
 	for _, want := range []string{
@@ -388,6 +423,9 @@ func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 			// A websocket keeps its scheme: CSP matches ws sources against
 			// ws/wss only. A bare origin of magpie becomes the console's.
 			"wss://console.example.com" + prefix + "api/ https://console.example.com",
+		// A frame-ancestors naming the upstream host would stop the console
+		// from framing the page, so it has to follow the retarget too.
+		"frame-ancestors https://console.example.com 'self'",
 		// Keywords, schemes, wildcards and another host's paths are not this
 		// proxy's to move.
 		"img-src data: blob: * https://cdn.example.com/icons/",
@@ -398,11 +436,12 @@ func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 		}
 	}
 	// The sandbox directive is the plugin's isolation: it must come through
-	// untouched, as its own directive and with its value unchanged.
+	// untouched. CSP gives directives no order, so only presence, value and
+	// "not injected twice" are asserted here.
 	if n := strings.Count(got, "sandbox"); n != 1 {
 		t.Fatalf("policy has %d sandbox directives, want 1:\n%s", n, got)
 	}
-	if !strings.HasPrefix(got, "sandbox allow-scripts; ") {
+	if !strings.Contains(got, "sandbox allow-scripts") {
 		t.Fatalf("sandbox directive changed:\n%s", got)
 	}
 }
@@ -439,10 +478,19 @@ func TestRewriteMagpiePluginSourceMapsSchemesAndHosts(t *testing.T) {
 			want:     "wss://console.example.com" + prefix + "api/",
 		},
 		{
+			// wss on a plain console is aligned explicitly, not left to CSP's
+			// scheme-upgrade matching: the connection the proxy serves is
+			// plain, so the source names ws.
 			name:   "wss on a plain console follows it down to ws",
 			source: "wss://magpie:3430/api/", console: "http://console.example.com",
 			upstream: "http://magpie:3430",
 			want:     "ws://console.example.com" + prefix + "api/",
+		},
+		{
+			name:   "hosts without a port match each other",
+			source: "https://magpie/api/", console: "https://console.example.com",
+			upstream: "https://magpie",
+			want:     "https://console.example.com" + prefix + "api/",
 		},
 		{
 			name:   "default port and case name the same host",

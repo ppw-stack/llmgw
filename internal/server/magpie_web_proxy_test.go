@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,11 +74,21 @@ func magpieWebPageServerWithSignIn(t *testing.T, calls *atomic.Int64, key string
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			_, _ = io.WriteString(w, `[{"url":"/_magpie/plugin/token/index.html","icon":"/_magpie/plugin/token/icon.svg","service":"_magpie/service/"}]`)
 		case "/_magpie/plugin/token/index.html":
+			// The bridge script names a plugin path, so rewriting the page
+			// changes the bytes its policy hashes; the fixture spells that
+			// hash exactly as a real policy would.
+			bridge := `globalThis.__pluginBridge = true; fetch("/_magpie/plugin/token/info");`
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; "+
-				"script-src https://llmgw.example.com/_magpie/plugin/token/ 'sha256-bridge'; "+
+				"script-src https://llmgw.example.com/_magpie/plugin/token/ "+cspSHA256(bridge)+"; "+
 				"style-src 'unsafe-inline'; connect-src 'none'; frame-ancestors 'self'")
-			_, _ = io.WriteString(w, `<html><body><script>globalThis.__pluginBridge = true;</script></body></html>`)
+			_, _ = io.WriteString(w, `<html><body><script>`+bridge+`</script></body></html>`)
+		case "/_magpie/plugin/token/plain.html":
+			// A plugin page that omits a policy of its own: the proxy has to
+			// supply the sandbox instead of leaving the console origin a page
+			// it no longer covers with its own policy.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body>plain</body></html>`)
 		case "/manifest.json":
 			w.Header().Set("Content-Type", "application/manifest+json")
 			_, _ = io.WriteString(w, `{"start_url":"./"}`)
@@ -86,6 +98,13 @@ func magpieWebPageServerWithSignIn(t *testing.T, calls *atomic.Int64, key string
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// cspSHA256 spells the CSP hash of the content of an inline script or style,
+// the way an upstream policy names the bridge script it allows.
+func cspSHA256(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
 }
 
 // magpieTestWebKey returns the key of the stand-in management page. Set
@@ -219,24 +238,80 @@ func TestAdminMagpieWebRewritesPluginPagesAndPreservesSandbox(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("plugin page = %d %s", resp.StatusCode, body)
 	}
+	// The bridge script names a plugin path; the browser checks the rewritten
+	// bytes against the policy, so the fixture's hash has to follow them.
+	rewrittenBridge := `globalThis.__pluginBridge = true; fetch("` + prefix + `_magpie/plugin/token/info");`
+	if !strings.Contains(body, rewrittenBridge) {
+		t.Fatalf("plugin bridge script was not rewritten:\n%s", body)
+	}
 	csp := resp.Header.Get("Content-Security-Policy")
 	for _, want := range []string{
 		"sandbox allow-scripts",
 		"default-src 'none'",
-		"'sha256-bridge'",
+		// The upstream names its own host; the browser loads the source from
+		// the console, so the policy has to name that origin instead.
+		gw.URL + prefix + "_magpie/plugin/token/",
+		cspSHA256(rewrittenBridge),
 		"connect-src 'none'",
 		"frame-ancestors 'self'",
-		"https://llmgw.example.com" + prefix + "_magpie/plugin/token/",
 	} {
 		if !strings.Contains(csp, want) {
 			t.Fatalf("plugin CSP lacks %q: %s", want, csp)
 		}
 	}
-	if strings.Contains(csp, "https://llmgw.example.com/_magpie/") {
-		t.Fatalf("plugin CSP kept the unproxied source path: %s", csp)
+	if strings.Contains(csp, "llmgw.example.com") {
+		t.Fatalf("plugin CSP kept the upstream host: %s", csp)
 	}
-	if !strings.Contains(body, "globalThis.__pluginBridge = true;") {
-		t.Fatalf("plugin bridge script was changed: %s", body)
+}
+
+// TestAdminMagpieWebPluginWithoutPolicyGetsFallback checks that a plugin
+// response which carries no policy of its own is served with the sandbox
+// fallback: on this path the console's own policy is deliberately not applied,
+// so nothing else would keep the plugin page from running unrestricted on the
+// console's origin with the console session.
+func TestAdminMagpieWebPluginWithoutPolicyGetsFallback(t *testing.T) {
+	webKey := magpieTestWebKey()
+	page := magpieWebPageServer(t, nil, webKey)
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	id := createMagpieWebInstance(t, gw.URL, "magpie", page.URL+"/v1", page.URL, webKey)
+	prefix := fmt.Sprintf("/admin/magpie/%d/", id)
+
+	resp := adminRequest(t, http.MethodGet, fmt.Sprintf("%s%s_magpie/plugin/token/plain.html", gw.URL, prefix), "")
+	defer resp.Body.Close()
+	body := readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("plugin page = %d %s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != magpiePluginFallbackCSP {
+		t.Fatalf("plugin CSP without an upstream policy = %q, want the sandbox fallback", got)
+	}
+}
+
+// TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources checks which source
+// expressions the policy rewrite moves under the console: magpie's own
+// namespace and its own root paths, never another host's path that merely
+// looks like one.
+func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
+	const (
+		prefix   = "/admin/magpie/7/"
+		console  = "https://console.example.com"
+		upstream = "http://magpie:3430"
+	)
+	policy := "sandbox allow-scripts; default-src 'none'; " +
+		"script-src https://elsewhere.example.com/_magpie/plugin/token/ 'self'; " +
+		"connect-src http://magpie:3430/api/ https://api.example.com/api/ /plugins/; " +
+		"img-src https://cdn.example.com/icons/"
+	got := rewriteMagpiePluginPolicy(policy, prefix, console, upstream, nil)
+	for _, want := range []string{
+		"script-src " + console + prefix + "_magpie/plugin/token/ 'self'",
+		"connect-src " + console + prefix + "api/ https://api.example.com/api/ " + console + prefix + "plugins/",
+		// Another host's paths are not this proxy's to move.
+		"img-src https://cdn.example.com/icons/",
+		"sandbox allow-scripts",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("policy lacks %q:\n%s", want, got)
+		}
 	}
 }
 

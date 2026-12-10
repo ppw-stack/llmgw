@@ -287,10 +287,90 @@ func TestAdminMagpieWebPluginWithoutPolicyGetsFallback(t *testing.T) {
 	}
 }
 
-// TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources checks which source
-// expressions the policy rewrite moves under the console: magpie's own
-// namespace and its own root paths, never another host's path that merely
-// looks like one.
+// TestRewriteMagpieResponseDropsPolicyOfNotModifiedPluginAnswer pins the 304
+// path: the browser merges a 304's headers over its cached copy, so the
+// upstream policy it carries would replace the adapted one the cache holds and
+// make the rewritten body fail its own hashes. The proxy drops it instead.
+func TestRewriteMagpieResponseDropsPolicyOfNotModifiedPluginAnswer(t *testing.T) {
+	const prefix = "/admin/magpie/7/"
+	resp := &http.Response{
+		StatusCode: http.StatusNotModified,
+		Header: http.Header{
+			"Content-Security-Policy":             {"script-src " + cspSHA256(`fetch("/api/state");`)},
+			"Content-Security-Policy-Report-Only": {"script-src 'none'"},
+		},
+		Body:    io.NopCloser(strings.NewReader("")),
+		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != "" {
+		t.Fatalf("304 kept an upstream CSP that would replace the cached adapted one: %q", got)
+	}
+	if got := resp.Header.Get("Content-Security-Policy-Report-Only"); got != "" {
+		t.Fatalf("304 kept an upstream report-only CSP: %q", got)
+	}
+}
+
+// TestRewriteMagpieResponsePassesThroughPartialAnswer checks that a 206 is not
+// treated as a whole page: rewriting a fragment would hand the browser bytes
+// that differ from what its policy hashes describe.
+func TestRewriteMagpieResponsePassesThroughPartialAnswer(t *testing.T) {
+	const prefix = "/admin/magpie/7/"
+	const fragment = `<html><body><script>fetch("/api/state");</script></body>`
+	policy := "sandbox allow-scripts; script-src " + cspSHA256(`fetch("/api/state");`)
+	resp := &http.Response{
+		StatusCode: http.StatusPartialContent,
+		Header: http.Header{
+			"Content-Type":            {"text/html"},
+			"Content-Range":           {"bytes 0-99/1000"},
+			"Content-Security-Policy": {policy},
+		},
+		Body:    io.NopCloser(strings.NewReader(fragment)),
+		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != fragment {
+		t.Fatalf("partial body was rewritten:\n%s", body)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != policy {
+		t.Fatalf("partial answer's policy was rewritten: %q", got)
+	}
+}
+
+// TestRewriteMagpieResponsePassesThroughEncodedAnswer checks the branch for an
+// upstream that ignores the identity request: the proxy cannot read the bytes,
+// so it must not rewrite them, and must leave the policy alone as well.
+func TestRewriteMagpieResponsePassesThroughEncodedAnswer(t *testing.T) {
+	const prefix = "/admin/magpie/7/"
+	const gzipped = "\x1f\x8b\x08\x00not-really-gzip"
+	policy := "sandbox allow-scripts; script-src https://magpie:3430/api/"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":            {"text/html"},
+			"Content-Encoding":        {"gzip"},
+			"Content-Security-Policy": {policy},
+		},
+		Body:    io.NopCloser(strings.NewReader(gzipped)),
+		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430"); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != gzipped {
+		t.Fatalf("encoded body was rewritten")
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != policy {
+		t.Fatalf("encoded answer's policy was rewritten: %q", got)
+	}
+}
+
 func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 	const (
 		prefix   = "/admin/magpie/7/"

@@ -454,11 +454,27 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 		}
 	}
 	ct := resp.Header.Get("Content-Type")
+	// A body this proxy cannot see is a body it must not adapt. A 304 carries
+	// no body; a partial answer holds a fragment of the page; and an answer
+	// that arrived encoded despite the identity request cannot be made sense
+	// of here. Rewriting any of them would produce a policy for bytes the
+	// browser never executes.
+	rewritable := resp.StatusCode == http.StatusOK &&
+		isRewritableMagpieContent(ct, requestPath) &&
+		resp.Header.Get("Content-Range") == ""
+	// An answer that arrived encoded despite the identity request keeps bytes
+	// this proxy cannot read. Touching them would corrupt the response, and a
+	// policy adapted to unseen bytes would describe a page the browser never
+	// executes, so such an answer passes through whole.
+	undecodable := resp.Header.Get("Content-Encoding") != "" && !resp.Uncompressed
+	if undecodable {
+		rewritable = false
+	}
 	// The policy of a plugin response is rewritten after its body: a hash it
 	// names covers the bytes the browser receives, and rewriting an inline
 	// script changes those bytes.
 	var hashUpdates map[string]string
-	if isRewritableMagpieContent(ct, requestPath) && resp.StatusCode != http.StatusNotModified {
+	if rewritable {
 		body, err := io.ReadAll(io.LimitReader(resp.Body, magpieMaxRewriteBody+1))
 		resp.Body.Close()
 		if err != nil {
@@ -479,11 +495,23 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 		resp.Header.Del("Content-Encoding")
 	}
 	if plugin {
-		// A 304 updates only the headers it carries: adding the fallback here
-		// would replace the cached, hashed policy of the page with one that
-		// blocks the very scripts it allows.
-		allowFallback := resp.StatusCode != http.StatusNotModified
-		rewriteMagpiePluginPolicies(resp.Header, prefix, consoleOrigin, upstreamOrigin, hashUpdates, allowFallback)
+		switch {
+		case resp.StatusCode == http.StatusNotModified:
+			// A 304 updates the cached response headers: whatever it carries
+			// replaces the cached value of that header. The upstream policy it
+			// sends names the hashes of its original bytes, while the cached
+			// body and policy are the rewritten ones, so forwarding it would
+			// make the browser drop the hashes that match what it executes.
+			// Dropping it leaves the adapted, cached policy in force.
+			resp.Header.Del("Content-Security-Policy")
+			resp.Header.Del("Content-Security-Policy-Report-Only")
+		case resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Range") == "" && !undecodable:
+			// Hash replacement happens only for the blocks the body rewrite
+			// actually changed (hashUpdates stays empty otherwise), so a
+			// policy can never name a hash for content the browser did not
+			// receive.
+			rewriteMagpiePluginPolicies(resp.Header, prefix, consoleOrigin, upstreamOrigin, hashUpdates, true)
+		}
 	}
 	return nil
 }
@@ -501,9 +529,9 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 //
 // A plugin response that carries no policy at all gets the fallback sandbox;
 // without it the console origin would receive a page with no policy, now that
-// the console's own policy is not applied on this path. A not-modified answer
-// is the one exception, and its caller says so: it updates only the headers it
-// carries, so the cached policy is still the one that protects the page.
+// the console's own policy is not applied on this path. Its caller keeps this
+// to a full answer: a not-modified or partial one carries no body to protect,
+// and its caller deals with the cached policy instead.
 func rewriteMagpiePluginPolicies(header http.Header, prefix, consoleOrigin, upstreamOrigin string, hashUpdates map[string]string, allowFallback bool) {
 	policies := header.Values("Content-Security-Policy")
 	header.Del("Content-Security-Policy")

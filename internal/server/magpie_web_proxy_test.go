@@ -373,7 +373,10 @@ func TestRewriteMagpieResponsePassesThroughPartialAnswer(t *testing.T) {
 	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read rewritten body: %v", err)
+	}
 	if string(body) != fragment {
 		t.Fatalf("partial body was rewritten:\n%s", body)
 	}
@@ -402,12 +405,81 @@ func TestRewriteMagpieResponsePassesThroughEncodedAnswer(t *testing.T) {
 	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read rewritten body: %v", err)
+	}
 	if string(body) != gzipped {
 		t.Fatalf("encoded body was rewritten")
 	}
 	if got := resp.Header.Get("Content-Security-Policy"); got != policy {
 		t.Fatalf("encoded answer's policy was rewritten: %q", got)
+	}
+}
+
+// TestRewriteMagpieResponseTreatsIdentityAsReadable checks that an upstream
+// which echoes Content-Encoding: identity is not mistaken for an encoded
+// answer: identity names no encoding, and skipping the rewrite there would
+// bring back the plugin page that loads with the upstream host in its policy.
+func TestRewriteMagpieResponseTreatsIdentityAsReadable(t *testing.T) {
+	const prefix = "/admin/magpie/7/"
+	const script = `fetch("/api/state");`
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":            {"text/html"},
+			"Content-Encoding":        {"Identity"},
+			"Content-Security-Policy": {"sandbox allow-scripts; script-src https://magpie:3430/api/ " + cspSHA256(script)},
+		},
+		Body:    io.NopCloser(strings.NewReader(`<html><script>` + script + `</script></html>`)),
+		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read rewritten body: %v", err)
+	}
+	if !strings.Contains(string(body), prefix+`api/state`) {
+		t.Fatalf("identity answer was not rewritten:\n%s", body)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "https://console.example.com"+prefix+"api/") {
+		t.Fatalf("identity answer's policy was not retargeted: %s", csp)
+	}
+	if !strings.Contains(csp, cspSHA256(`fetch("`+prefix+`api/state");`)) {
+		t.Fatalf("policy lacks the rewritten script's hash: %s", csp)
+	}
+}
+
+// TestRewriteMagpieResponseRewritesErrorPage checks that an error page with a
+// body is still a complete page: its root-relative references have to move
+// under the prefix like those of a 200, or the page's own assets miss.
+func TestRewriteMagpieResponseRewritesErrorPage(t *testing.T) {
+	const prefix = "/admin/magpie/7/"
+	resp := &http.Response{
+		StatusCode: http.StatusNotFound,
+		Header: http.Header{
+			"Content-Type":            {"text/html"},
+			"Content-Security-Policy": {"sandbox allow-scripts; img-src https://magpie:3430/icons/"},
+		},
+		Body:    io.NopCloser(strings.NewReader(`<html><img src="/icons/missing.svg"></html>`)),
+		Request: &http.Request{URL: &url.URL{Path: "/_magpie/plugin/token/index.html"}},
+	}
+	if err := rewriteMagpieResponse(resp, prefix, "https://console.example.com", "http://magpie:3430", slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read rewritten body: %v", err)
+	}
+	if !strings.Contains(string(body), prefix+"icons/missing.svg") {
+		t.Fatalf("error page's root-relative reference was not rewritten:\n%s", body)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "https://console.example.com"+prefix+"icons/") {
+		t.Fatalf("error page's policy was not retargeted: %s", csp)
 	}
 }
 
@@ -466,8 +538,10 @@ func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 		"script-src " + console + prefix + "_magpie/plugin/token/ 'self' 'strict-dynamic'",
 		"connect-src " + console + prefix + "api/ https://api.example.com/api/ " + console + prefix + "plugins/ " +
 			// A websocket keeps its scheme: CSP matches ws sources against
-			// ws/wss only. A bare origin of magpie becomes the console's.
-			"wss://console.example.com" + prefix + "api/ https://console.example.com",
+			// ws/wss only. A bare origin of magpie becomes the proxy prefix on
+			// the console, not the whole console origin: a console-wide source
+			// would let the plugin with the console's session read /admin/api/*.
+			"wss://console.example.com" + prefix + "api/ https://console.example.com" + prefix,
 		// A frame-ancestors naming the upstream host would stop the console
 		// from framing the page, so it has to follow the retarget too.
 		"frame-ancestors https://console.example.com 'self'",
@@ -530,6 +604,7 @@ func TestRewriteMagpiePluginSourceMapsSchemesAndHosts(t *testing.T) {
 	const prefix = "/admin/magpie/7/"
 	cases := []struct {
 		name              string
+		directive         string
 		source            string
 		console, upstream string
 		want              string
@@ -577,7 +652,7 @@ func TestRewriteMagpiePluginSourceMapsSchemesAndHosts(t *testing.T) {
 			name:   "bare origin with a default port",
 			source: "http://magpie:80", console: "https://console.example.com",
 			upstream: "http://magpie",
-			want:     "https://console.example.com",
+			want:     "https://console.example.com" + prefix,
 		},
 		{
 			name:   "another host is left alone",
@@ -585,10 +660,20 @@ func TestRewriteMagpiePluginSourceMapsSchemesAndHosts(t *testing.T) {
 			upstream: "http://magpie:3430",
 			want:     "https://api.example.com/api/",
 		},
+		{
+			// frame-ancestors matches the ancestor document's origin, so it
+			// names the console and not the prefix: the console page that
+			// frames the plugin lives outside the prefix.
+			name:      "frame-ancestors names the console origin only",
+			directive: "frame-ancestors",
+			source:    "https://magpie:3430", console: "https://console.example.com",
+			upstream: "http://magpie:3430",
+			want:     "https://console.example.com",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := rewriteMagpiePluginSource(tc.source, prefix, tc.console, tc.upstream); got != tc.want {
+			if got := rewriteMagpiePluginSource(tc.directive, tc.source, prefix, tc.console, tc.upstream); got != tc.want {
 				t.Fatalf("rewrite(%q) = %q, want %q", tc.source, got, tc.want)
 			}
 		})

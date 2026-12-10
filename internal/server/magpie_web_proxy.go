@@ -459,15 +459,18 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 	// no body; a partial answer holds a fragment of the page; and an answer
 	// that arrived encoded despite the identity request cannot be made sense
 	// of here. Rewriting any of them would produce a policy for bytes the
-	// browser never executes.
-	rewritable := resp.StatusCode == http.StatusOK &&
+	// browser never executes. Any other answer, an error page included, is a
+	// complete page whose root-relative references move under the prefix.
+	rewritable := resp.StatusCode != http.StatusNotModified &&
 		isRewritableMagpieContent(ct, requestPath) &&
 		resp.Header.Get("Content-Range") == ""
 	// An answer that arrived encoded despite the identity request keeps bytes
 	// this proxy cannot read. Touching them would corrupt the response, and a
 	// policy adapted to unseen bytes would describe a page the browser never
-	// executes, so such an answer passes through whole.
-	undecodable := resp.Header.Get("Content-Encoding") != "" && !resp.Uncompressed
+	// executes, so such an answer passes through whole. `identity` names no
+	// encoding, so an upstream that echoes it back is still readable.
+	contentEncoding := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+	undecodable := contentEncoding != "" && !strings.EqualFold(contentEncoding, "identity") && !resp.Uncompressed
 	if undecodable {
 		rewritable = false
 	}
@@ -478,7 +481,12 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 	// that merely stopped working.
 	if plugin && !rewritable && resp.StatusCode != http.StatusNotModified &&
 		isRewritableMagpieContent(ct, requestPath) && log != nil {
+		requestID := ""
+		if resp.Request != nil {
+			requestID = requestIDFromContext(resp.Request.Context())
+		}
 		log.Warn("magpie plugin page served without rewriting",
+			"request_id", requestID,
 			"path", requestPath,
 			"status", resp.StatusCode,
 			"content_encoding", resp.Header.Get("Content-Encoding"),
@@ -533,13 +541,14 @@ func rewriteMagpieResponse(resp *http.Response, prefix, consoleOrigin, upstreamO
 			// that brings back the hash mismatch above.
 			resp.Header.Del("Content-Security-Policy")
 			resp.Header.Del("Content-Security-Policy-Report-Only")
-		case resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Range") == "" && !undecodable:
+		case resp.Header.Get("Content-Range") == "" && !undecodable:
 			// Hash replacement happens only for the blocks the body rewrite
 			// actually changed (hashUpdates stays empty otherwise), so a
 			// policy can never name a hash for content the browser did not
-			// receive. A HEAD answer comes through here with no body to hash:
-			// only its sources move, and a HEAD is not a cache entry for the
-			// GET that follows.
+			// receive. This covers any complete page, error pages included.
+			// A HEAD answer comes through here with no body to hash: only its
+			// sources move, and a HEAD is not a cache entry for the GET that
+			// follows.
 			rewriteMagpiePluginPolicies(resp.Header, prefix, consoleOrigin, upstreamOrigin, hashUpdates, true)
 		}
 	}
@@ -586,7 +595,7 @@ func rewriteMagpiePluginPolicy(policy, prefix, consoleOrigin, upstreamOrigin str
 			continue
 		}
 		for j := 1; j < len(fields); j++ {
-			fields[j] = rewriteMagpiePluginSource(fields[j], prefix, consoleOrigin, upstreamOrigin)
+			fields[j] = rewriteMagpiePluginSource(fields[0], fields[j], prefix, consoleOrigin, upstreamOrigin)
 			fields[j] = rewriteMagpieHash(fields[j], hashUpdates)
 		}
 		directives[i] = strings.Join(fields, " ")
@@ -613,23 +622,35 @@ func magpiePolicyHasDirective(directives []string, name string) bool {
 	return false
 }
 
-// rewriteMagpiePluginSource retargets one source expression at the console.
-// The paths the proxy serves (/api/, /icons/, /_magpie/, ...) are the ones it
-// rewrites in the body too, so a policy naming one of them describes a
-// resource the browser will ask the console for.
-func rewriteMagpiePluginSource(source, prefix, consoleOrigin, upstreamOrigin string) string {
+// rewriteMagpiePluginSource retargets one source expression of directive at
+// the console. The paths the proxy serves (/api/, /icons/, /_magpie/, ...) are
+// the ones it rewrites in the body too, so a policy naming one of them
+// describes a resource the browser will ask the console for.
+func rewriteMagpiePluginSource(directive, source, prefix, consoleOrigin, upstreamOrigin string) string {
 	host, path := splitMagpieSource(source)
+	// frame-ancestors names the document that may embed the page. What is
+	// matched is that document's origin, not a path the proxied page is served
+	// under: adding the prefix there would stop the console page itself, which
+	// sits outside the prefix, from framing the plugin.
+	frameAncestors := strings.EqualFold(directive, "frame-ancestors")
 	if path == "" {
 		// A bare origin names a whole site. If it is magpie itself, the
-		// browser now reaches that site through the console; anything else
-		// (a keyword, a scheme, a hash, another host) is left alone.
+		// browser now reaches that site through the proxy prefix, so the
+		// source names the prefix and not the whole console: a console-wide
+		// source would let a plugin with the console's session read
+		// /admin/api/*. Anything else (a keyword, a scheme, a hash, another
+		// host) is left alone.
 		if host == "" || !isMagpieUpstreamHost(host, upstreamOrigin) {
 			return source
 		}
-		if console := magpieConsoleOrigin(source, consoleOrigin); console != "" {
+		console := magpieConsoleOrigin(source, consoleOrigin)
+		if console == "" {
+			return source
+		}
+		if frameAncestors {
 			return console
 		}
-		return source
+		return console + prefix
 	}
 	if !isMagpieServedPath(path) {
 		return source
@@ -642,11 +663,14 @@ func rewriteMagpiePluginSource(source, prefix, consoleOrigin, upstreamOrigin str
 	if !strings.HasPrefix(path, magpiePluginPathPrefix) && host != "" && !isMagpieUpstreamHost(host, upstreamOrigin) {
 		return source
 	}
-	if consoleOrigin == "" {
-		// No origin to name; the path still moves under the prefix.
-		return host + prefix + path[1:]
+	console := magpieConsoleOrigin(source, consoleOrigin)
+	if console == "" {
+		return source
 	}
-	return magpieConsoleOrigin(source, consoleOrigin) + prefix + path[1:]
+	if frameAncestors {
+		return console
+	}
+	return console + prefix + path[1:]
 }
 
 // magpieConsoleOrigin maps the scheme of a source expression onto the console

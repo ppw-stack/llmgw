@@ -298,20 +298,57 @@ func TestRewriteMagpiePluginPolicyRetargetsOnlyMagpieSources(t *testing.T) {
 		upstream = "http://magpie:3430"
 	)
 	policy := "sandbox allow-scripts; default-src 'none'; " +
-		"script-src https://elsewhere.example.com/_magpie/plugin/token/ 'self'; " +
-		"connect-src http://magpie:3430/api/ https://api.example.com/api/ /plugins/; " +
-		"img-src https://cdn.example.com/icons/"
+		"script-src https://elsewhere.example.com/_magpie/plugin/token/ 'self' 'strict-dynamic'; " +
+		"connect-src http://magpie:3430/api/ https://api.example.com/api/ /plugins/ ws://magpie:3430/api/ http://magpie:3430; " +
+		"img-src data: blob: * https://cdn.example.com/icons/"
 	got := rewriteMagpiePluginPolicy(policy, prefix, console, upstream, nil)
 	for _, want := range []string{
-		"script-src " + console + prefix + "_magpie/plugin/token/ 'self'",
-		"connect-src " + console + prefix + "api/ https://api.example.com/api/ " + console + prefix + "plugins/",
-		// Another host's paths are not this proxy's to move.
-		"img-src https://cdn.example.com/icons/",
+		"script-src " + console + prefix + "_magpie/plugin/token/ 'self' 'strict-dynamic'",
+		"connect-src " + console + prefix + "api/ https://api.example.com/api/ " + console + prefix + "plugins/ " +
+			// A websocket keeps its scheme: CSP matches ws sources against
+			// ws/wss only. A bare origin of magpie becomes the console's.
+			"wss://console.example.com" + prefix + "api/ https://console.example.com",
+		// Keywords, schemes, wildcards and another host's paths are not this
+		// proxy's to move.
+		"img-src data: blob: * https://cdn.example.com/icons/",
 		"sandbox allow-scripts",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("policy lacks %q:\n%s", want, got)
 		}
+	}
+}
+
+// TestRewriteMagpiePluginHTMLUpdatesOnlyChangedInlineScripts checks the hash
+// mapping of a page with two inline scripts: only the script the rewrite
+// changed loses its old hash, and every occurrence of that hash in a policy is
+// replaced, not just the first.
+func TestRewriteMagpiePluginHTMLUpdatesOnlyChangedInlineScripts(t *testing.T) {
+	const (
+		prefix = "/admin/magpie/7/"
+		kept   = `globalThis.other = true;`
+		moved  = `fetch("/api/state");`
+	)
+	body := []byte(`<html><body><script>` + kept + `</script><script>` + moved + `</script></body></html>`)
+	rewritten, updates := rewriteMagpiePluginHTML(body, prefix)
+	wantMoved := `fetch("` + prefix + `api/state");`
+	if !strings.Contains(string(rewritten), wantMoved) {
+		t.Fatalf("script was not rewritten:\n%s", rewritten)
+	}
+	if !strings.Contains(string(rewritten), kept) {
+		t.Fatalf("a script without a served path was rewritten:\n%s", rewritten)
+	}
+	// The unchanged hash is kept; the changed one is replaced everywhere.
+	policy := "script-src " + cspSHA256(kept) + " " + cspSHA256(moved) + " " + cspSHA256(moved)
+	got := rewriteMagpiePluginPolicy(policy, prefix, "https://console.example.com", "http://magpie:3430", updates)
+	if !strings.Contains(got, cspSHA256(kept)) {
+		t.Fatalf("policy lost the hash of an unchanged script: %s", got)
+	}
+	if strings.Contains(got, cspSHA256(moved)) {
+		t.Fatalf("policy kept the hash of the original script: %s", got)
+	}
+	if n := strings.Count(got, cspSHA256(wantMoved)); n != 2 {
+		t.Fatalf("policy has %d new hashes, want both occurrences replaced: %s", n, got)
 	}
 }
 

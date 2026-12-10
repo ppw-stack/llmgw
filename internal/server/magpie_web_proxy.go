@@ -541,7 +541,19 @@ func rewriteMagpiePluginPolicy(policy, prefix, consoleOrigin, upstreamOrigin str
 // resource the browser will ask the console for.
 func rewriteMagpiePluginSource(source, prefix, consoleOrigin, upstreamOrigin string) string {
 	host, path := splitMagpieSource(source)
-	if path == "" || !isMagpieServedPath(path) {
+	if path == "" {
+		// A bare origin names a whole site. If it is magpie itself, the
+		// browser now reaches that site through the console; anything else
+		// (a keyword, a scheme, a hash, another host) is left alone.
+		if host == "" || !isMagpieUpstreamHost(host, upstreamOrigin) {
+			return source
+		}
+		if console := magpieConsoleOrigin(source, consoleOrigin); console != "" {
+			return console
+		}
+		return source
+	}
+	if !isMagpieServedPath(path) {
 		return source
 	}
 	// /_magpie/ is magpie's own namespace: whatever host the upstream policy
@@ -556,7 +568,33 @@ func rewriteMagpiePluginSource(source, prefix, consoleOrigin, upstreamOrigin str
 		// No origin to name; the path still moves under the prefix.
 		return host + prefix + path[1:]
 	}
-	return consoleOrigin + prefix + path[1:]
+	return magpieConsoleOrigin(source, consoleOrigin) + prefix + path[1:]
+}
+
+// magpieConsoleOrigin maps the scheme of a source expression onto the console
+// that will serve it. A websocket source keeps a websocket scheme — CSP only
+// matches ws sources against ws and wss — upgraded to wss when the console is
+// served over TLS.
+func magpieConsoleOrigin(source, consoleOrigin string) string {
+	if consoleOrigin == "" {
+		return ""
+	}
+	scheme, rest, ok := strings.Cut(consoleOrigin, "://")
+	if !ok {
+		return consoleOrigin
+	}
+	if i := strings.Index(source, "://"); i > 0 {
+		switch strings.ToLower(source[:i]) {
+		case "ws":
+			if scheme == "https" {
+				return "wss://" + rest
+			}
+			return "ws://" + rest
+		case "wss":
+			return "wss://" + rest
+		}
+	}
+	return consoleOrigin
 }
 
 // splitMagpieSource splits a source expression into the host part in front of

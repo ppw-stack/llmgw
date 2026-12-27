@@ -34,6 +34,11 @@ export interface WorkBuddyAccountView {
   expires_at?: string;
   refresh_expires_at?: string;
   device_id?: string;
+  proxy_url?: string;
+  proxy_has_auth?: boolean;
+  session_dead?: boolean;
+  session_dead_at?: string;
+  session_dead_reason?: string;
   last_checkin_date?: string;
   last_checkin_at?: string;
   last_checkin_status?: string;
@@ -50,6 +55,8 @@ export interface WorkBuddyLoginView {
   status: 'pending' | 'error';
   error?: string;
   expires_at?: string;
+  proxy_url?: string;
+  proxy_has_auth?: boolean;
 }
 
 /** workbuddy 预设接入点的登录状态 */
@@ -142,6 +149,8 @@ export interface WorkBuddyLoginResponse {
   login_id: string;
   auth_url: string;
   expires_in: number;
+  proxy_url?: string;
+  proxy_has_auth?: boolean;
 }
 
 export interface Instance {

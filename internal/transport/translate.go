@@ -142,9 +142,6 @@ func (f *Forwarder) attemptTranslated(
 	if target.AllowPrivate {
 		ctx = context.WithValue(ctx, allowPrivateKey{}, true)
 	}
-	if target.ProxyURL != nil {
-		ctx = netproxy.WithURL(ctx, target.ProxyURL)
-	}
 	if !in.Meta.Stream {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -192,12 +189,7 @@ func (f *Forwarder) attemptTranslated(
 	crossProtocol := in.Protocol != target.Protocol
 
 	send := func(payload []byte, cred config.AccountCredential) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		f.applyUpstreamHeaders(req, r, in, target, cred, crossProtocol)
-		return f.client.Do(req)
+		return f.sendAccountRequest(ctx, r, in, target, upURL, payload, cred, crossProtocol)
 	}
 
 	var (
@@ -205,20 +197,9 @@ func (f *Forwarder) attemptTranslated(
 		lastErr  error
 		credUsed config.AccountCredential
 	)
-	rawAccounts := targetAccounts(target)
-	accounts := orderAccountsByExpiry(rawAccounts, func(n int) int {
-		return f.nextAccountIndex(target.Instance, n)
-	})
-	stickyKey := accountStickyKey(r, in, target)
-	stickyIdentity := f.accountSticky.get(stickyKey, time.Now())
-	if stickyIdentity != "" {
-		for i := range rawAccounts {
-			if accountIdentity(rawAccounts[i]) == stickyIdentity &&
-				accountInEarliestExpiryGroup(rawAccounts, rawAccounts[i]) {
-				accounts = moveAccountFirst(accounts, stickyIdentity)
-				break
-			}
-		}
+	accounts, stickyKey, allUnavailable := f.selectAccounts(r, in, target)
+	if allUnavailable {
+		return f.handleAllAccountsUnavailable(w, in, target, start, hasFallback, !sameWire)
 	}
 	total := len(accounts)
 	if total == 0 {
@@ -233,6 +214,10 @@ func (f *Forwarder) attemptTranslated(
 		resp, lastErr = send(body, cred)
 		if lastErr != nil {
 			break
+		}
+		if resp.StatusCode == http.StatusUnauthorized && len(target.Accounts) > 0 {
+			f.quarantineAccount(target.Instance, cred)
+			f.notifyAccountUnauthorized(target.Instance, cred)
 		}
 		if n < total-1 && shouldTryAnotherAccount(resp.StatusCode) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
@@ -280,7 +265,7 @@ func (f *Forwarder) attemptTranslated(
 		}
 		f.log.Warn("upstream translated request failed",
 			"request_id", in.RequestID, "instance", target.Instance,
-			"endpoint", target.Endpoint, "err", netproxy.SanitizeError(lastErr, target.ProxyURL), "class", code)
+			"endpoint", target.Endpoint, "err", netproxy.SanitizeError(lastErr, credUsed.EffectiveProxy(target.ProxyURL)), "class", code)
 		observ.UpstreamErrors.WithLabelValues(target.Instance, code).Inc()
 		f.record(in, target, status, start, 0, usageAcc{estimated: true}, code)
 		f.recordFailureAndAlert(target, code, status)

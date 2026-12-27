@@ -177,6 +177,19 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 	instances := make(map[string]config.EffectiveInstance, len(eff.Instances))
 	proxyURLs := make(map[string]*url.URL, len(eff.Instances))
 	for _, inst := range eff.Instances {
+		if len(inst.Accounts) > 0 {
+			accts := append([]config.AccountCredential(nil), inst.Accounts...)
+			for i := range accts {
+				if accts[i].ProxyURL != "" {
+					parsed, err := url.Parse(accts[i].ProxyURL)
+					if err != nil {
+						return nil, fmt.Errorf("instance %q: invalid account proxy_url: %w", inst.Name, err)
+					}
+					accts[i].ParsedProxy = parsed
+				}
+			}
+			inst.Accounts = accts
+		}
 		instances[inst.Name] = inst
 		if inst.ProxyURL != "" {
 			parsed, err := url.Parse(inst.ProxyURL)

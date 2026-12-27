@@ -430,3 +430,237 @@ func TestMultiAccountFallsBackToNextAccount(t *testing.T) {
 		t.Fatalf("body should be the successful answer: %s", rec.Body.String())
 	}
 }
+
+func TestMultiAccountDeviceHeadersAndPerAccountProxy(t *testing.T) {
+	t.Parallel()
+	var (
+		mu             sync.Mutex
+		proxyHits      = map[string][]string{}
+		deviceHeaders  = map[string]string{}
+		channelHeaders = map[string]string{}
+		nameHeaders    = map[string]string{}
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid := r.Header.Get("X-User-Id")
+		mu.Lock()
+		deviceHeaders[uid] = r.Header.Get("X-Device-Id")
+		channelHeaders[uid] = r.Header.Get("X-Channel-Device-Id")
+		nameHeaders[uid] = r.Header.Get("X-Device-Name")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[]}`)
+	}))
+	defer upstream.Close()
+
+	makeProxy := func(label string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			proxyHits[label] = append(proxyHits[label], r.Header.Get("X-User-Id"))
+			mu.Unlock()
+			outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			outReq.Header = r.Header.Clone()
+			resp, err := http.DefaultTransport.RoundTrip(outReq)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+	}
+	proxyA := makeProxy("proxy-a")
+	defer proxyA.Close()
+	proxyB := makeProxy("proxy-b")
+	defer proxyB.Close()
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:   "wb",
+			APIKey: testAccountTokenA,
+			Accounts: []config.AccountCredential{
+				{
+					Token:      testAccountTokenA,
+					UID:        "u-a",
+					Domain:     "www.workbuddy.cn",
+					DeviceID:   "dev-a",
+					DeviceName: "DESKTOP A1",
+					ProxyURL:   proxyA.URL,
+				},
+				{
+					Token:      testAccountTokenB,
+					UID:        "u-b",
+					Domain:     "www.workbuddy.cn",
+					DeviceID:   "dev-b",
+					DeviceName: "DESKTOP B2",
+					ProxyURL:   proxyB.URL,
+				},
+			},
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
+			Models:    []string{"upstream-m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "wb", Upstream: "upstream-m"}},
+		}},
+	}
+	fw, targets := newForwarderForConfig(t, cfg)
+	body := []byte(`{"model":"m","messages":[]}`)
+	for i, sid := range []string{"conv-1", "conv-2"} {
+		req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(body))
+		req.Header.Set("X-Session-Id", sid)
+		rec := httptest.NewRecorder()
+		fw.Forward(rec, req, Request{
+			Protocol:  config.ProtocolOpenAI,
+			Meta:      ingress.Meta{Model: "m", RawBody: body},
+			Targets:   targets,
+			APIKeyID:  1,
+			RequestID: "req-" + sid,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(proxyHits["proxy-a"]) != 1 || proxyHits["proxy-a"][0] != "u-a" {
+		t.Fatalf("proxy-a hits = %v, want [u-a]", proxyHits["proxy-a"])
+	}
+	if len(proxyHits["proxy-b"]) != 1 || proxyHits["proxy-b"][0] != "u-b" {
+		t.Fatalf("proxy-b hits = %v, want [u-b]", proxyHits["proxy-b"])
+	}
+	if deviceHeaders["u-a"] != "dev-a" || channelHeaders["u-a"] != "dev-a" || nameHeaders["u-a"] != "DESKTOP%20A1" {
+		t.Fatalf("u-a device headers = %q / %q / %q", deviceHeaders["u-a"], channelHeaders["u-a"], nameHeaders["u-a"])
+	}
+	if deviceHeaders["u-b"] != "dev-b" || channelHeaders["u-b"] != "dev-b" || nameHeaders["u-b"] != "DESKTOP%20B2" {
+		t.Fatalf("u-b device headers = %q / %q / %q", deviceHeaders["u-b"], channelHeaders["u-b"], nameHeaders["u-b"])
+	}
+}
+
+func TestMultiAccountQuarantines401AndSkipsDeadAccounts(t *testing.T) {
+	t.Parallel()
+	var (
+		mu            sync.Mutex
+		seenUIDs      []string
+		hookTriggered = make(chan string, 4)
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid := r.Header.Get("X-User-Id")
+		mu.Lock()
+		seenUIDs = append(seenUIDs, uid)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if uid == "u-a" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"message":"revoked"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[]}`)
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:   "wb",
+			APIKey: testAccountTokenA,
+			Accounts: []config.AccountCredential{
+				{Token: testAccountTokenA, UID: "u-a"},
+				{Token: testAccountTokenB, UID: "u-b"},
+				{Token: testAccountTokenC, UID: "u-dead", SessionDead: true},
+			},
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
+			Models:    []string{"upstream-m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "wb", Upstream: "upstream-m"}},
+		}},
+	}
+	fw, targets := newForwarderForConfig(t, cfg)
+	fw.SetAccountUnauthorizedHook(func(instance, uid string) {
+		hookTriggered <- instance + ":" + uid
+	})
+	body := []byte(`{"model":"m","messages":[]}`)
+
+	// First request hits u-a (401 -> quarantined) and falls back to u-b (200).
+	// u-dead is never touched.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(body))
+		req.Header.Set("X-Session-Id", "conv-unique-"+string(rune('0'+i)))
+		rec := httptest.NewRecorder()
+		fw.Forward(rec, req, Request{
+			Protocol:  config.ProtocolOpenAI,
+			Meta:      ingress.Meta{Model: "m", RawBody: body},
+			Targets:   targets,
+			APIKeyID:  1,
+			RequestID: "req",
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	select {
+	case got := <-hookTriggered:
+		if got != "wb:u-a" {
+			t.Fatalf("unauthorized hook = %q, want wb:u-a", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unauthorized hook did not fire")
+	}
+
+	mu.Lock()
+	gotSeen := append([]string(nil), seenUIDs...)
+	mu.Unlock()
+	// Call 1 tried u-a -> u-b; Call 2 skipped quarantined u-a and dead u-dead,
+	// going straight to u-b.
+	if len(gotSeen) != 3 || gotSeen[0] != "u-a" || gotSeen[1] != "u-b" || gotSeen[2] != "u-b" {
+		t.Fatalf("seen UIDs = %v, want [u-a u-b u-b]", gotSeen)
+	}
+
+	// When every account is marked dead, Forwarder returns 503 without calling upstream.
+	deadCfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:   "wb-dead",
+			APIKey: testAccountTokenC,
+			Accounts: []config.AccountCredential{
+				{Token: testAccountTokenC, UID: "u-dead", SessionDead: true},
+			},
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
+			Models:    []string{"upstream-m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "wb-dead", Upstream: "upstream-m"}},
+		}},
+	}
+	deadFW, deadTargets := newForwarderForConfig(t, deadCfg)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	deadFW.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Meta:      ingress.Meta{Model: "m", RawBody: body},
+		Targets:   deadTargets,
+		APIKeyID:  1,
+		RequestID: "req-dead",
+	})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("all-dead status = %d, want 503 body=%s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	finalCount := len(seenUIDs)
+	mu.Unlock()
+	if finalCount != 3 {
+		t.Fatalf("all-dead request should not hit upstream; seen=%v", seenUIDs)
+	}
+}

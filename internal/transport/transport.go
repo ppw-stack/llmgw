@@ -1052,6 +1052,9 @@ func stripClientFingerprintHeaders(h http.Header) {
 			delete(h, k)
 		}
 	}
+	// Setting an empty User-Agent instructs net/http to omit the header instead
+	// of falling back to "Go-http-client/1.1" when the preset does not set one.
+	h.Set("User-Agent", "")
 }
 
 // applyUpstreamHeaders populates an outbound upstream request's headers for

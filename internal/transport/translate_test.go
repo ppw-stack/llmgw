@@ -677,3 +677,60 @@ func TestCustomInstancePreservesClientUserAgent(t *testing.T) {
 			got.Get("User-Agent"), got.Get("X-Stainless-Lang"))
 	}
 }
+
+// TestStripClientHeadersOmitsDefaultGoUserAgent ensures enabling
+// StripClientHeaders without a preset User-Agent override omits the header on
+// the wire instead of falling back to Go's default "Go-http-client/1.1".
+func TestStripClientHeadersOmitsDefaultGoUserAgent(t *testing.T) {
+	t.Parallel()
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"strip-1","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:      "strip-only",
+			APIKey:    upstreamTestKey(),
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: up.URL}},
+			Models:    []string{"m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "strip-only", Upstream: "m"}},
+		}},
+	}
+	fwd, rt, _ := openTestRouterAndForwarder(t, cfg)
+	targets, err := rt.Resolve(config.ProtocolOpenAI, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets[0].StripClientHeaders = true
+	targets[0].Headers = nil
+
+	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("User-Agent", "custom-harness/1.0")
+	req.Header.Set("X-Stainless-Lang", "js")
+	rec := httptest.NewRecorder()
+	fwd.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Endpoint:  EndpointDefault,
+		Meta:      ingress.Meta{Model: "m", Stream: false, RawBody: raw},
+		Targets:   targets,
+		APIKeyID:  1,
+		RequestID: "req-strip-no-ua",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if vals := got.Values("User-Agent"); len(vals) != 0 {
+		t.Fatalf("expected User-Agent to be omitted on the wire, got %q", vals)
+	}
+	if got.Get("X-Stainless-Lang") != "" {
+		t.Fatalf("leaked X-Stainless-Lang = %q", got.Get("X-Stainless-Lang"))
+	}
+}

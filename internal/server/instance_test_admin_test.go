@@ -169,19 +169,21 @@ func TestProbeEndpointAppliesPresetHeadersAndPreservesAuth(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
+	apiKey := testAPIKey("TEST_PROBE_API_KEY", "probe")
+	overrideKey := testAPIKey("TEST_PROBE_OVERRIDE_KEY", "override")
 	res := probeEndpoint(context.Background(), upstream.Client(),
 		config.Endpoint{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL},
-		"real-key", nil, true, map[string]string{
+		apiKey, nil, true, map[string]string{
 			"User-Agent":    "WorkBuddy/5.13.2 WorkBuddy/5.13.2",
 			"X-IDE-Type":    "WorkBuddy",
-			"Authorization": "Bearer should-be-overridden",
+			"Authorization": "Bearer " + overrideKey,
 		})
 	if !res.OK {
 		t.Fatalf("probe failed: %+v", res)
 	}
 	if got.Get("User-Agent") != "WorkBuddy/5.13.2 WorkBuddy/5.13.2" ||
 		got.Get("X-IDE-Type") != "WorkBuddy" ||
-		got.Get("Authorization") != "Bearer real-key" {
+		got.Get("Authorization") != "Bearer "+apiKey {
 		t.Fatalf("unexpected probe headers: %v", got)
 	}
 }

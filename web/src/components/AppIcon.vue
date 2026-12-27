@@ -29,7 +29,9 @@ export type IconName =
   | 'activity'
   | 'layers'
   | 'spark'
-  | 'quota';
+  | 'quota'
+  | 'maximize'
+  | 'minimize';
 
 withDefaults(
   defineProps<{
@@ -192,6 +194,18 @@ withDefaults(
       <path d="M4 18a8 8 0 1 1 16 0" />
       <path d="M12 18l4-5" />
       <circle cx="12" cy="18" r="1.4" />
+    </template>
+    <template v-else-if="name === 'maximize'">
+      <path d="M15 3h6v6" />
+      <path d="m21 3-7 7" />
+      <path d="M9 21H3v-6" />
+      <path d="m3 21 7-7" />
+    </template>
+    <template v-else-if="name === 'minimize'">
+      <path d="M4 14h6v6" />
+      <path d="m10 14-7 7" />
+      <path d="M20 10h-6V4" />
+      <path d="m14 10 7-7" />
     </template>
   </svg>
 </template>

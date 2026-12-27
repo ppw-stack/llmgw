@@ -109,10 +109,10 @@ func (m *workBuddyManager) spawn(fn func(context.Context)) {
 func (m *workBuddyManager) shutdown() {
 	m.mu.Lock()
 	cancel := m.cancel
-	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	m.mu.Unlock()
 	m.wg.Wait()
 }
 

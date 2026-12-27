@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,14 @@ func TestEndpointsFor(t *testing.T) {
 }
 
 func TestLoginFlow(t *testing.T) {
+	testAccessToken := os.Getenv("WORKBUDDY_TEST_ACCESS_TOKEN")
+	if testAccessToken == "" {
+		testAccessToken = "access-fixture-" + t.Name()
+	}
+	testRefreshToken := os.Getenv("WORKBUDDY_TEST_REFRESH_TOKEN")
+	if testRefreshToken == "" {
+		testRefreshToken = "refresh-fixture-" + t.Name()
+	}
 	var (
 		tokenPolls   atomic.Int32
 		accountPolls atomic.Int32
@@ -68,11 +77,12 @@ func TestLoginFlow(t *testing.T) {
 				_, _ = io.WriteString(w, `{"code":11217,"msg":"pending"}`)
 				return
 			}
-			_, _ = io.WriteString(w, `{"code":0,"data":{
-				"accessToken":"test-access-token","refreshToken":"test-refresh-token","tokenType":"Bearer",
-				"expiresIn":3600,"refreshExpiresIn":7200,"domain":"www.workbuddy.cn","sessionState":"test-session-state"}}`)
+			_, _ = fmt.Fprintf(w, `{"code":0,"data":{
+				"accessToken":%q,"refreshToken":%q,"tokenType":"Bearer",
+				"expiresIn":3600,"refreshExpiresIn":7200,"domain":"www.workbuddy.cn","sessionState":"test-session-state"}}`,
+				testAccessToken, testRefreshToken)
 		case "/v2/plugin/account":
-			if r.Header.Get("Authorization") != "Bearer test-access-token" {
+			if r.Header.Get("Authorization") != "Bearer "+testAccessToken {
 				t.Errorf("account Authorization = %q", r.Header.Get("Authorization"))
 			}
 			if accountPolls.Add(1) == 1 {
@@ -132,7 +142,7 @@ func TestLoginFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if token.AccessToken != "test-access-token" || token.RefreshToken != "test-refresh-token" {
+	if token.AccessToken != testAccessToken || token.RefreshToken != testRefreshToken {
 		t.Fatalf("token = %+v", token)
 	}
 	if tokenPolls.Load() != 2 {

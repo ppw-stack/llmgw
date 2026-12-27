@@ -161,7 +161,11 @@ func main() {
 	}
 	go cleanupSessions(ctx, st, logger)
 	go srv.StartQuotaRefresh(ctx)
-	go srv.StartWorkBuddyRefresh(ctx)
+	workBuddyDone := make(chan struct{})
+	go func() {
+		defer close(workBuddyDone)
+		srv.StartWorkBuddyRefresh(ctx)
+	}()
 	if days := cfg.Database.RetentionDays; days > 0 {
 		go pruneHistory(ctx, st, logger, days)
 	}
@@ -197,6 +201,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout.Value())
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	<-workBuddyDone
 	notifier.Close()
 	if err := st.Close(); err != nil {
 		logger.Error("close database", "err", err)

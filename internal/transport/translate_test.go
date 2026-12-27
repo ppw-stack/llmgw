@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/ingress"
+	"github.com/pw/llmgw/internal/preset"
 	"github.com/pw/llmgw/internal/router"
 	"github.com/pw/llmgw/internal/store"
 	"github.com/tidwall/gjson"
@@ -490,5 +492,312 @@ func TestTranslatedErrorUsesIngressSchema(t *testing.T) {
 	if gjson.GetBytes(rec.Body.Bytes(), "type").String() != "error" ||
 		gjson.GetBytes(rec.Body.Bytes(), "error.message").String() != "upstream bad param" {
 		t.Fatalf("expected anthropic error envelope, got: %s", rec.Body.String())
+	}
+}
+
+// TestWorkBuddyPresetLocksHeadersAndStripsClientFingerprints verifies both the
+// direct OpenAI streaming path and the translated Anthropic path enforce
+// WorkBuddy's official User-Agent and product headers while stripping caller
+// SDK/harness fingerprint headers such as User-Agent, X-Stainless-*, and
+// Sec-Fetch-*.
+func TestWorkBuddyPresetLocksHeadersAndStripsClientFingerprints(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		captured []http.Header
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		captured = append(captured, r.Header.Clone())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"wb-hdr\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":null}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"id\":\"wb-hdr\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:      "workbuddy",
+			Preset:    "workbuddy",
+			APIKey:    upstreamTestKey(),
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: up.URL}},
+			Models:    []string{"deepseek-v4.1-flash"},
+		}},
+		Models: []config.Model{{
+			Name:      "auto-deepseek-v4.1-flash",
+			Instances: []config.ModelInstance{{Name: "workbuddy", Upstream: "deepseek-v4.1-flash"}},
+		}},
+	}
+	fwd, rt, _ := openTestRouterAndForwarder(t, cfg)
+
+	attachClientHeaders := func(req *http.Request) {
+		req.Header.Set("User-Agent", "deepseek-harness/0.3.0-rc.5 (+https://github.com/deepseek-ai/deepseek-harness)")
+		req.Header.Set("X-Stainless-Lang", "js")
+		req.Header.Set("X-Stainless-OS", "MacOS")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Ch-Ua", `"Chromium";v="120"`)
+		req.Header.Set("Origin", "https://third-party.example")
+		req.Header.Set("Referer", "https://third-party.example/")
+		req.Header.Set("Accept-Language", "*")
+		req.Header.Set("Anthropic-Dangerous-Direct-Browser-Access", "true")
+		// Caller-supplied WorkBuddy identity headers still pass through for manual keys.
+		req.Header.Set("X-User-Id", "manual-uid")
+	}
+
+	// 1. Direct OpenAI streaming path (attempt).
+	oaTargets, err := rt.Resolve(config.ProtocolOpenAI, "auto-deepseek-v4.1-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oaRaw := []byte(`{"model":"auto-deepseek-v4.1-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	oaReq := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(oaRaw))
+	attachClientHeaders(oaReq)
+	oaRec := httptest.NewRecorder()
+	fwd.Forward(oaRec, oaReq, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Endpoint:  EndpointDefault,
+		Meta:      ingress.Meta{Model: "auto-deepseek-v4.1-flash", Stream: true, RawBody: oaRaw},
+		Targets:   oaTargets,
+		APIKeyID:  1,
+		RequestID: "req-wb-hdr-oa",
+	})
+	if oaRec.Code != http.StatusOK {
+		t.Fatalf("openai stream status=%d body=%s", oaRec.Code, oaRec.Body.String())
+	}
+
+	// 2. Translated Anthropic streaming path (attemptTranslated).
+	anTargets, err := rt.Resolve(config.ProtocolAnthropic, "auto-deepseek-v4.1-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	anRaw := []byte(`{"model":"auto-deepseek-v4.1-flash","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`)
+	anReq := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", bytes.NewReader(anRaw))
+	attachClientHeaders(anReq)
+	anRec := httptest.NewRecorder()
+	fwd.Forward(anRec, anReq, Request{
+		Protocol:  config.ProtocolAnthropic,
+		Endpoint:  EndpointDefault,
+		Meta:      ingress.Meta{Model: "auto-deepseek-v4.1-flash", Stream: true, RawBody: anRaw},
+		Targets:   anTargets,
+		APIKeyID:  1,
+		RequestID: "req-wb-hdr-an",
+	})
+	if anRec.Code != http.StatusOK {
+		t.Fatalf("anthropic stream status=%d body=%s", anRec.Code, anRec.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2 {
+		t.Fatalf("captured %d upstream requests, want 2", len(captured))
+	}
+	for i, h := range captured {
+		for k, want := range map[string]string{
+			"User-Agent":          preset.WorkBuddyChatUserAgent,
+			"X-IDE-Type":          "WorkBuddy",
+			"X-IDE-Name":          "WorkBuddy",
+			"X-IDE-Version":       preset.WorkBuddyClientVersion,
+			"X-Product":           "SaaS",
+			"X-Private-Data":      "true",
+			"X-Requested-With":    "XMLHttpRequest",
+			"X-Codebuddy-Request": "1",
+			"X-User-Id":           "manual-uid",
+			"Authorization":       "Bearer " + upstreamTestKey(),
+		} {
+			if got := h.Get(k); got != want {
+				t.Errorf("call %d header %q = %q, want %q", i, k, got, want)
+			}
+		}
+		for _, stripped := range []string{
+			"X-Stainless-Lang",
+			"X-Stainless-Os",
+			"Sec-Fetch-Mode",
+			"Sec-Ch-Ua",
+			"Origin",
+			"Referer",
+			"Accept-Language",
+			"Anthropic-Dangerous-Direct-Browser-Access",
+		} {
+			if got := h.Get(stripped); got != "" {
+				t.Errorf("call %d leaked client header %q = %q", i, stripped, got)
+			}
+		}
+	}
+}
+
+// TestCustomInstancePreservesClientUserAgent ensures non-workbuddy instances
+// keep forwarding caller User-Agent and SDK headers untouched.
+func TestCustomInstancePreservesClientUserAgent(t *testing.T) {
+	t.Parallel()
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c-1","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:      "custom",
+			APIKey:    upstreamTestKey(),
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: up.URL}},
+			Models:    []string{"m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "custom", Upstream: "m"}},
+		}},
+	}
+	fwd, rt, _ := openTestRouterAndForwarder(t, cfg)
+	targets, err := rt.Resolve(config.ProtocolOpenAI, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("User-Agent", "custom-harness/1.0")
+	req.Header.Set("X-Stainless-Lang", "js")
+	rec := httptest.NewRecorder()
+	fwd.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Endpoint:  EndpointDefault,
+		Meta:      ingress.Meta{Model: "m", Stream: false, RawBody: raw},
+		Targets:   targets,
+		APIKeyID:  1,
+		RequestID: "req-custom-ua",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got.Get("User-Agent") != "custom-harness/1.0" || got.Get("X-Stainless-Lang") != "js" {
+		t.Fatalf("custom instance altered client headers: ua=%q stainless=%q",
+			got.Get("User-Agent"), got.Get("X-Stainless-Lang"))
+	}
+}
+
+// TestStripClientHeadersOmitsDefaultGoUserAgent ensures enabling
+// StripClientHeaders without a preset User-Agent override omits the header on
+// the wire instead of falling back to Go's default "Go-http-client/1.1".
+func TestStripClientHeadersOmitsDefaultGoUserAgent(t *testing.T) {
+	t.Parallel()
+	got := make(chan http.Header, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"strip-1","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:      "strip-only",
+			APIKey:    upstreamTestKey(),
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: up.URL}},
+			Models:    []string{"m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "strip-only", Upstream: "m"}},
+		}},
+	}
+	fwd, rt, _ := openTestRouterAndForwarder(t, cfg)
+	targets, err := rt.Resolve(config.ProtocolOpenAI, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets[0].StripClientHeaders = true
+	targets[0].Headers = nil
+
+	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("User-Agent", "custom-harness/1.0")
+	req.Header.Set("X-Stainless-Lang", "js")
+	rec := httptest.NewRecorder()
+	fwd.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Endpoint:  EndpointDefault,
+		Meta:      ingress.Meta{Model: "m", Stream: false, RawBody: raw},
+		Targets:   targets,
+		APIKeyID:  1,
+		RequestID: "req-strip-no-ua",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	select {
+	case headers := <-got:
+		if vals := headers.Values("User-Agent"); len(vals) != 0 {
+			t.Fatalf("expected User-Agent to be omitted on the wire, got %q", vals)
+		}
+		if headers.Get("X-Stainless-Lang") != "" {
+			t.Fatalf("leaked X-Stainless-Lang = %q", headers.Get("X-Stainless-Lang"))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for upstream request")
+	}
+}
+
+// TestStripClientHeadersPreservesPresetUserAgent ensures enabling
+// StripClientHeaders alongside a preset User-Agent forwards the preset value
+// while still stripping client fingerprint headers.
+func TestStripClientHeadersPreservesPresetUserAgent(t *testing.T) {
+	t.Parallel()
+	got := make(chan http.Header, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"strip-2","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:      "strip-with-preset-ua",
+			APIKey:    upstreamTestKey(),
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: up.URL}},
+			Models:    []string{"m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "strip-with-preset-ua", Upstream: "m"}},
+		}},
+	}
+	fwd, rt, _ := openTestRouterAndForwarder(t, cfg)
+	targets, err := rt.Resolve(config.ProtocolOpenAI, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets[0].StripClientHeaders = true
+	targets[0].Headers = map[string]string{"User-Agent": "PresetAgent/1.0"}
+
+	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("User-Agent", "custom-harness/1.0")
+	req.Header.Set("X-Stainless-Lang", "js")
+	rec := httptest.NewRecorder()
+	fwd.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Endpoint:  EndpointDefault,
+		Meta:      ingress.Meta{Model: "m", Stream: false, RawBody: raw},
+		Targets:   targets,
+		APIKeyID:  1,
+		RequestID: "req-strip-preset-ua",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	select {
+	case headers := <-got:
+		if ua := headers.Get("User-Agent"); ua != "PresetAgent/1.0" {
+			t.Fatalf("User-Agent = %q, want %q", ua, "PresetAgent/1.0")
+		}
+		if headers.Get("X-Stainless-Lang") != "" {
+			t.Fatalf("leaked X-Stainless-Lang = %q", headers.Get("X-Stainless-Lang"))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for upstream request")
 	}
 }

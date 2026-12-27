@@ -201,6 +201,11 @@ type EffectiveInstance struct {
 	// the transport knows when to aggregate streams or translate /responses.
 	StreamOnly  bool
 	NoResponses bool
+	// Headers and StripClientHeaders mirror the built-in preset's fixed
+	// User-Agent and product header policy so third-party caller headers are
+	// not leaked to strict vendor gateways.
+	Headers            map[string]string
+	StripClientHeaders bool
 }
 
 // EffectiveEndpoint is one protocol entrance of an instance.
@@ -632,6 +637,8 @@ func (c *Config) Effective() (Effective, error) {
 			}
 			eff.StreamOnly = pr.StreamOnly
 			eff.NoResponses = pr.NoResponses
+			eff.Headers = pr.Headers
+			eff.StripClientHeaders = pr.StripClientHeaders
 			if len(endpoints) == 0 {
 				// A preset instance that was not expanded yet still routes.
 				endpoints = presetEndpoints(pr)

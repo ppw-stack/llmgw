@@ -4,6 +4,7 @@ package router
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"sort"
 	"sync/atomic"
@@ -65,6 +66,12 @@ type Target struct {
 	// NoResponses is true when an OpenAI-compatible upstream only exposes
 	// /chat/completions and does not implement /responses.
 	NoResponses bool
+	// Headers lists fixed outbound headers (User-Agent, product headers)
+	// enforced by a built-in preset.
+	Headers map[string]string
+	// StripClientHeaders strips client SDK and browser fingerprint headers
+	// before applying Headers.
+	StripClientHeaders bool
 }
 
 // ModelInfo is one model visible on a protocol endpoint together with the
@@ -208,28 +215,30 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 				}
 				k := Key{Protocol: ingressProto, Model: m.Name}
 				idx[k] = append(idx[k], Target{
-					Instance:         inst.Name,
-					Model:            m.Name,
-					Priority:         cand.Priority,
-					Endpoint:         ep.Protocol,
-					Protocol:         ep.Protocol,
-					BaseURL:          ep.BaseURL,
-					Version:          version,
-					UpstreamModel:    cand.Upstream,
-					Key:              inst.APIKey,
-					Keys:             append([]string(nil), inst.APIKeys...),
-					Accounts:         append([]config.AccountCredential(nil), inst.Accounts...),
-					Timeout:          timeout,
-					MaxFails:         inst.MaxFails,
-					Cooldown:         time.Duration(inst.CooldownSecs) * time.Second,
-					Windows:          cand.Windows,
-					AllowPrivate:     inst.AllowPrivateUpstream,
-					SessionHeader:    inst.SessionHeader,
-					FailoverStatuses: append([]int(nil), inst.FailoverStatuses...),
-					ProxyURL:         proxyURLs[inst.Name],
-					Translated:       translated,
-					StreamOnly:       inst.StreamOnly,
-					NoResponses:      inst.NoResponses,
+					Instance:           inst.Name,
+					Model:              m.Name,
+					Priority:           cand.Priority,
+					Endpoint:           ep.Protocol,
+					Protocol:           ep.Protocol,
+					BaseURL:            ep.BaseURL,
+					Version:            version,
+					UpstreamModel:      cand.Upstream,
+					Key:                inst.APIKey,
+					Keys:               append([]string(nil), inst.APIKeys...),
+					Accounts:           append([]config.AccountCredential(nil), inst.Accounts...),
+					Timeout:            timeout,
+					MaxFails:           inst.MaxFails,
+					Cooldown:           time.Duration(inst.CooldownSecs) * time.Second,
+					Windows:            cand.Windows,
+					AllowPrivate:       inst.AllowPrivateUpstream,
+					SessionHeader:      inst.SessionHeader,
+					FailoverStatuses:   append([]int(nil), inst.FailoverStatuses...),
+					ProxyURL:           proxyURLs[inst.Name],
+					Translated:         translated,
+					StreamOnly:         inst.StreamOnly,
+					NoResponses:        inst.NoResponses,
+					Headers:            maps.Clone(inst.Headers),
+					StripClientHeaders: inst.StripClientHeaders,
 				})
 				if models[ingressProto] == nil {
 					models[ingressProto] = map[string]struct{}{}

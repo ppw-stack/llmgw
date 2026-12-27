@@ -145,7 +145,10 @@ models:
   `/v1/models` 拉取）。
 - 内置端点 `workbuddy` 只提供 OpenAI 入口，聊天路径是 `/v2/chat/completions`，所以预设的
   OpenAI base 为 `https://www.workbuddy.cn/v2`；`api_key` 填 WorkBuddy 桌面端登录态的
-  access token，调用方按需透传 `X-User-Id` / `X-Enterprise-Id` / `X-Domain` 等产品头。
+  access token（或通过控制台多账号扫码登录），调用方按需透传 `X-User-Id` / `X-Enterprise-Id` /
+  `X-Domain` 等账号身份头。网关发往 `workbuddy` 的请求会自动剥离第三方客户端指纹头（如客户端
+  `User-Agent`、`X-Stainless-*`、`Sec-Fetch-*`、`Origin`/`Referer`），并固定注入官方桌面端
+  `User-Agent` 与 `X-IDE-*` / `X-Product` 等产品头，避免触发上游客户端校验拦截。
 - 指向 loopback / 内网 / 云元数据地址的端点默认被拒绝；自托管预设同样需要显式
   `allow_private_upstream: true`，后端不会因为选了 preset 就静默放行。
 - 模型名全局唯一，重复会**拒绝启动**。

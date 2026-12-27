@@ -94,7 +94,7 @@ func (s *Server) adminTestSavedInstance(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	resp := s.runInstanceConnectivityTest(r.Context(), endpoints, apiKey, proxyURL, rec.AllowPrivateUpstream)
+	resp := s.runInstanceConnectivityTest(r.Context(), rec.Preset, endpoints, apiKey, proxyURL, rec.AllowPrivateUpstream)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -198,7 +198,7 @@ func (s *Server) adminTestInstanceDraft(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp := s.runInstanceConnectivityTest(r.Context(), endpoints, apiKey, proxyURL, allowPrivate)
+	resp := s.runInstanceConnectivityTest(r.Context(), presetID, endpoints, apiKey, proxyURL, allowPrivate)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -353,11 +353,18 @@ func (s *Server) connectivityTestClient() *http.Client {
 
 func (s *Server) runInstanceConnectivityTest(
 	ctx context.Context,
+	presetID string,
 	endpoints []config.Endpoint,
 	apiKey string,
 	proxyURL *url.URL,
 	allowPrivate bool,
 ) instanceTestResponse {
+	var extraHeaders map[string]string
+	if presetID != "" {
+		if pr, ok := preset.Lookup(presetID); ok {
+			extraHeaders = pr.Headers
+		}
+	}
 	client := s.connectivityTestClient()
 	defer client.CloseIdleConnections()
 
@@ -367,7 +374,7 @@ func (s *Server) runInstanceConnectivityTest(
 		wg.Add(1)
 		go func(idx int, endpoint config.Endpoint) {
 			defer wg.Done()
-			results[idx] = probeEndpoint(ctx, client, endpoint, apiKey, proxyURL, allowPrivate)
+			results[idx] = probeEndpoint(ctx, client, endpoint, apiKey, proxyURL, allowPrivate, extraHeaders)
 		}(i, ep)
 	}
 	wg.Wait()
@@ -392,6 +399,7 @@ func probeEndpoint(
 	apiKey string,
 	proxyURL *url.URL,
 	allowPrivate bool,
+	extraHeaders ...map[string]string,
 ) endpointTestResult {
 	res := endpointTestResult{
 		Protocol: ep.Protocol,
@@ -416,6 +424,11 @@ func probeEndpoint(
 		res.Status = "error"
 		res.Message = netproxy.SanitizeError(err, proxyURL)
 		return res
+	}
+	for _, hdrs := range extraHeaders {
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
 	}
 	req.Header.Set("Accept", "application/json")
 	if ep.Protocol == config.ProtocolAnthropic {

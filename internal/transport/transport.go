@@ -407,51 +407,7 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 		if err != nil {
 			return nil, err
 		}
-		copyRequestHeaders(req.Header, r.Header)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Del("Authorization")
-		req.Header.Del("X-Api-Key")
-		req.Header.Del("Anthropic-Version")
-		if target.Protocol == config.ProtocolAnthropic {
-			req.Header.Set("anthropic-version", target.Version)
-			if cred.Token != "" {
-				req.Header.Set("x-api-key", cred.Token)
-			}
-		} else if cred.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+cred.Token)
-		}
-		if cred.UID != "" {
-			// Account-scoped headers follow the selected account of a
-			// multi-account pool so a request never carries one account's
-			// token with another account's identity.
-			req.Header.Set("X-User-Id", cred.UID)
-			req.Header.Del("X-Department-Info")
-			if cred.EnterpriseID != "" {
-				req.Header.Set("X-Enterprise-Id", cred.EnterpriseID)
-				req.Header.Set("X-Tenant-Id", cred.EnterpriseID)
-			} else {
-				req.Header.Del("X-Enterprise-Id")
-				req.Header.Del("X-Tenant-Id")
-			}
-			if cred.Domain != "" {
-				req.Header.Set("X-Domain", cred.Domain)
-			} else {
-				req.Header.Del("X-Domain")
-			}
-		}
-		if target.SessionHeader != "" {
-			value, err := sessionHeaderValue(r, in, target)
-			if err != nil {
-				// The body was already validated before forwarding; this
-				// fallback keeps the required header non-empty while making
-				// the derivation failure visible in the logs.
-				f.log.Warn("derive upstream session header failed; falling back to a per-request value",
-					"method", r.Method, "path", r.URL.Path,
-					"request_id", in.RequestID, "instance", target.Instance, "err", err)
-				value = "ses_" + hex.EncodeToString(byteSeed("request:"+in.RequestID))
-			}
-			req.Header.Set(target.SessionHeader, value)
-		}
+		f.applyUpstreamHeaders(req, r, in, target, cred, false)
 		return f.client.Do(req)
 	}
 
@@ -1055,6 +1011,124 @@ var blockedResponseHeaders = map[string]bool{
 	"x-frame-options":                     true,
 	"x-content-type-options":              true,
 	"referrer-policy":                     true,
+}
+
+// clientFingerprintHeaders are stripped when forwarding to a built-in preset
+// that locks its own User-Agent and product headers. Letting third-party SDK
+// or browser headers (such as a harness's User-Agent, X-Stainless-*, or
+// Sec-Fetch-*) leak to a vendor gateway triggers client-check rejections.
+var clientFingerprintHeaders = map[string]bool{
+	"user-agent":      true,
+	"origin":          true,
+	"referer":         true,
+	"http-referer":    true,
+	"x-title":         true,
+	"accept-language": true,
+	"anthropic-dangerous-direct-browser-access": true,
+	"x-app": true,
+}
+
+var clientFingerprintPrefixes = []string{
+	"x-stainless-",
+	"sec-fetch-",
+	"sec-ch-ua",
+}
+
+func isClientFingerprintHeader(lower string) bool {
+	if clientFingerprintHeaders[lower] {
+		return true
+	}
+	for _, prefix := range clientFingerprintPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripClientFingerprintHeaders(h http.Header) {
+	for k := range h {
+		if isClientFingerprintHeader(strings.ToLower(k)) {
+			delete(h, k)
+		}
+	}
+}
+
+// applyUpstreamHeaders populates an outbound upstream request's headers for
+// both direct forwarding and cross-protocol / stream-aggregated forwarding.
+func (f *Forwarder) applyUpstreamHeaders(
+	req *http.Request,
+	r *http.Request,
+	in Request,
+	target router.Target,
+	cred config.AccountCredential,
+	crossProtocol bool,
+) {
+	copyRequestHeaders(req.Header, r.Header)
+	if crossProtocol {
+		// Strip protocol-specific headers that belong only to the ingress protocol.
+		req.Header.Del("Anthropic-Beta")
+		req.Header.Del("Anthropic-Dangerous-Direct-Browser-Access")
+	}
+	if target.StripClientHeaders {
+		stripClientFingerprintHeaders(req.Header)
+	}
+	for k, v := range target.Headers {
+		req.Header.Set(k, v)
+	}
+	if target.StripClientHeaders && req.Header.Get("User-Agent") == "" {
+		// Setting an empty User-Agent instructs net/http to omit the header instead
+		// of falling back to "Go-http-client/1.1" when the preset does not set one.
+		req.Header.Set("User-Agent", "")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Del("Authorization")
+	req.Header.Del("X-Api-Key")
+	req.Header.Del("Anthropic-Version")
+	if target.Protocol == config.ProtocolAnthropic {
+		version := target.Version
+		if version == "" {
+			version = config.DefaultAnthropicVersion
+		}
+		req.Header.Set("anthropic-version", version)
+		if cred.Token != "" {
+			req.Header.Set("x-api-key", cred.Token)
+		}
+	} else if cred.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+cred.Token)
+	}
+	if cred.UID != "" {
+		// Account-scoped headers follow the selected account of a
+		// multi-account pool so a request never carries one account's
+		// token with another account's identity.
+		req.Header.Set("X-User-Id", cred.UID)
+		req.Header.Del("X-Department-Info")
+		if cred.EnterpriseID != "" {
+			req.Header.Set("X-Enterprise-Id", cred.EnterpriseID)
+			req.Header.Set("X-Tenant-Id", cred.EnterpriseID)
+		} else {
+			req.Header.Del("X-Enterprise-Id")
+			req.Header.Del("X-Tenant-Id")
+		}
+		if cred.Domain != "" {
+			req.Header.Set("X-Domain", cred.Domain)
+		} else {
+			req.Header.Del("X-Domain")
+		}
+	}
+	if target.SessionHeader != "" {
+		value, err := sessionHeaderValue(r, in, target)
+		if err != nil {
+			// The body was already validated before forwarding; this
+			// fallback keeps the required header non-empty while making
+			// the derivation failure visible in the logs.
+			f.log.Warn("derive upstream session header failed; falling back to a per-request value",
+				"method", r.Method, "path", r.URL.Path,
+				"request_id", in.RequestID, "instance", target.Instance, "err", err)
+			value = "ses_" + hex.EncodeToString(byteSeed("request:"+in.RequestID))
+		}
+		req.Header.Set(target.SessionHeader, value)
+	}
 }
 
 func copyRequestHeaders(dst, src http.Header) {

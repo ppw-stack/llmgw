@@ -33,12 +33,21 @@ type Candidate struct {
 // Fetch asks a provider for its model list. protocol selects the auth header
 // so the request matches the way the gateway calls chat completions.
 func Fetch(ctx context.Context, client *http.Client, endpoint, protocol, apiKey string) ([]Candidate, error) {
+	return FetchWithHeaders(ctx, client, endpoint, protocol, apiKey, nil)
+}
+
+// FetchWithHeaders behaves like Fetch and also applies fixed preset headers
+// (such as User-Agent and vendor product headers) before sending the request.
+func FetchWithHeaders(ctx context.Context, client *http.Client, endpoint, protocol, apiKey string, extraHeaders map[string]string) ([]Candidate, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build model list request: %w", err)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
 	}
 	req.Header.Set("Accept", "application/json")
 	if protocol == config.ProtocolAnthropic {

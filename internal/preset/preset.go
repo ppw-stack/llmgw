@@ -7,6 +7,36 @@
 // runs it, so the compiled URL is only a default the console lets them change.
 package preset
 
+// Built-in client identity pinned for WorkBuddy so third-party caller headers
+// (such as another harness's User-Agent) or Go's default HTTP client header do
+// not trigger upstream client-check rejections. Other presets can opt into
+// Preset.Headers / Preset.StripClientHeaders on demand.
+const (
+	// WorkBuddyClientVersion matches the official WorkBuddy desktop release
+	// whose gateway headers this preset mirrors.
+	WorkBuddyClientVersion = "5.13.2"
+	// WorkBuddyUserAgent is the brand User-Agent sent to WorkBuddy control-plane
+	// APIs (login, check-in, travel, credits, model list).
+	WorkBuddyUserAgent = "WorkBuddy/" + WorkBuddyClientVersion
+	// WorkBuddyChatUserAgent mirrors buildVlmGatewayHeaders in WorkBuddy
+	// desktop for /v2/chat/completions requests.
+	WorkBuddyChatUserAgent = WorkBuddyUserAgent + " " + WorkBuddyUserAgent
+)
+
+// WorkBuddyControlHeaders returns the fixed User-Agent and product headers
+// sent on WorkBuddy control-plane API calls (login, check-in, travel, credits,
+// and model discovery).
+func WorkBuddyControlHeaders() map[string]string {
+	return map[string]string{
+		"User-Agent":     WorkBuddyUserAgent,
+		"X-IDE-Type":     "WorkBuddy",
+		"X-IDE-Name":     "WorkBuddy",
+		"X-IDE-Version":  WorkBuddyClientVersion,
+		"X-Product":      "SaaS",
+		"X-Private-Data": "true",
+	}
+}
+
 // QuotaSpec describes how to ask the vendor about the subscription quota of a
 // built-in endpoint.
 //
@@ -68,6 +98,15 @@ type Preset struct {
 	// /chat/completions and does not expose /responses. Requests arriving on
 	// /openai/v1/responses are translated directly to /chat/completions.
 	NoResponses bool `json:"no_responses,omitempty"`
+	// Headers lists fixed outbound HTTP headers (such as User-Agent and
+	// vendor product headers) enforced on every request to this preset.
+	// Values override any caller-supplied headers of the same name.
+	Headers map[string]string `json:"-"`
+	// StripClientHeaders strips client SDK and browser fingerprint headers
+	// (User-Agent, X-Stainless-*, Sec-Fetch-*, Sec-Ch-Ua*, Origin, Referer,
+	// Accept-Language, etc.) before applying Headers so third-party harness
+	// identities are never leaked upstream.
+	StripClientHeaders bool `json:"-"`
 }
 
 var all = []Preset{
@@ -175,18 +214,30 @@ var all = []Preset{
 	// entrance, hence no anthropic base.
 	//
 	// The instance key is the Bearer access token issued by the WorkBuddy
-	// desktop login flow. Product headers the upstream expects (X-User-Id,
-	// X-Enterprise-Id, X-Domain, ...) are forwarded from the caller by the
-	// transport; the gateway itself only injects Authorization.
+	// desktop login flow. Fixed WorkBuddy User-Agent and IDE product headers
+	// are enforced by the transport; account identity headers (X-User-Id,
+	// X-Enterprise-Id, X-Domain) are injected per account when logged in via
+	// the account pool, or forwarded from the caller for manual keys.
 	{
-		ID:            "workbuddy",
-		Family:        "workbuddy",
-		FamilyName:    "WorkBuddy",
-		DefaultName:   "workbuddy",
-		DocsURL:       "https://www.workbuddy.cn/docs/workbuddy/Overview",
-		OpenAIBaseURL: "https://www.workbuddy.cn/v2",
-		StreamOnly:    true,
-		NoResponses:   true,
+		ID:                 "workbuddy",
+		Family:             "workbuddy",
+		FamilyName:         "WorkBuddy",
+		DefaultName:        "workbuddy",
+		DocsURL:            "https://www.workbuddy.cn/docs/workbuddy/Overview",
+		OpenAIBaseURL:      "https://www.workbuddy.cn/v2",
+		StreamOnly:         true,
+		NoResponses:        true,
+		StripClientHeaders: true,
+		Headers: map[string]string{
+			"User-Agent":          WorkBuddyChatUserAgent,
+			"X-IDE-Type":          "WorkBuddy",
+			"X-IDE-Name":          "WorkBuddy",
+			"X-IDE-Version":       WorkBuddyClientVersion,
+			"X-Product":           "SaaS",
+			"X-Private-Data":      "true",
+			"X-Requested-With":    "XMLHttpRequest",
+			"X-Codebuddy-Request": "1",
+		},
 		Models: []string{
 			"deepseek-v4.1-flash",
 			"glm-5.3-flash",
@@ -238,6 +289,7 @@ func All() []Preset {
 		out[i] = p
 		out[i].Models = append([]string{}, p.Models...)
 		out[i].ModelMultipliers = copyStringMap(p.ModelMultipliers)
+		out[i].Headers = copyStringMap(p.Headers)
 		out[i].Quota = copyQuota(p.Quota)
 	}
 	return out
@@ -270,6 +322,7 @@ func Lookup(id string) (Preset, bool) {
 		if p.ID == id {
 			p.Models = append([]string{}, p.Models...)
 			p.ModelMultipliers = copyStringMap(p.ModelMultipliers)
+			p.Headers = copyStringMap(p.Headers)
 			p.Quota = copyQuota(p.Quota)
 			return p, true
 		}

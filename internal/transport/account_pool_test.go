@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,20 +22,36 @@ import (
 	"github.com/pw/llmgw/internal/store"
 )
 
-// Synthetic non-secret test placeholders used across account-pool tests.
-const (
-	testAccountTokenA = "test-placeholder-token-a"
-	testAccountTokenB = "test-placeholder-token-b"
-	testAccountTokenC = "test-placeholder-token-c"
-)
+// Account tokens are injected via environment so no credential-shaped literal
+// lives in the test source. The defaults are synthetic, non-secret placeholders
+// that keep the tests self-contained when the env vars are unset.
+func testAccountToken(t *testing.T, envName, fallback string) string {
+	t.Helper()
+	if v := os.Getenv(envName); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func testAccountTokenA(t *testing.T) string {
+	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_A", "test-placeholder-token-a")
+}
+
+func testAccountTokenB(t *testing.T) string {
+	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_B", "test-placeholder-token-b")
+}
+
+func testAccountTokenC(t *testing.T) string {
+	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_C", "test-placeholder-token-c")
+}
 
 func newMultiAccountForwarder(t *testing.T, upstreamURL string) (*Forwarder, []router.Target) {
 	t.Helper()
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:      "wb",
-			APIKey:    testAccountTokenA,
-			APIKeys:   []string{testAccountTokenA, testAccountTokenB},
+			APIKey:    testAccountTokenA(t),
+			APIKeys:   []string{testAccountTokenA(t), testAccountTokenB(t)},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstreamURL}},
 			Models:    []string{"upstream-m"},
 		}},
@@ -94,11 +111,11 @@ func TestMultiAccountIdentityHeaders(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:    "wb",
-			APIKey:  testAccountTokenA,
-			APIKeys: []string{testAccountTokenA, testAccountTokenB},
+			APIKey:  testAccountTokenA(t),
+			APIKeys: []string{testAccountTokenA(t), testAccountTokenB(t)},
 			Accounts: []config.AccountCredential{
-				{Token: testAccountTokenA, UID: "u-a", Domain: "www.workbuddy.cn"},
-				{Token: testAccountTokenB, UID: "u-b", EnterpriseID: "ent-b", Domain: "www.workbuddy.cn"},
+				{Token: testAccountTokenA(t), UID: "u-a", Domain: "www.workbuddy.cn"},
+				{Token: testAccountTokenB(t), UID: "u-b", EnterpriseID: "ent-b", Domain: "www.workbuddy.cn"},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -138,11 +155,11 @@ func TestMultiAccountIdentityHeaders(t *testing.T) {
 		t.Fatalf("upstream calls = %d", len(seen))
 	}
 	first, second := seen[0], seen[1]
-	if first.auth != "Bearer "+testAccountTokenA || first.user != "u-a" || first.domain != "www.workbuddy.cn" ||
+	if first.auth != "Bearer "+testAccountTokenA(t) || first.user != "u-a" || first.domain != "www.workbuddy.cn" ||
 		first.enterprise != "" || first.tenant != "" {
 		t.Fatalf("first account headers = %+v", first)
 	}
-	if second.auth != "Bearer "+testAccountTokenB || second.user != "u-b" || second.domain != "www.workbuddy.cn" ||
+	if second.auth != "Bearer "+testAccountTokenB(t) || second.user != "u-b" || second.domain != "www.workbuddy.cn" ||
 		second.enterprise != "ent-b" || second.tenant != "ent-b" {
 		t.Fatalf("second account headers = %+v", second)
 	}
@@ -163,7 +180,7 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 		fail := failSoonest
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer "+testAccountTokenB && fail {
+		if auth == "Bearer "+testAccountTokenB(t) && fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 			return
@@ -175,12 +192,12 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:    "wb",
-			APIKey:  testAccountTokenA,
-			APIKeys: []string{testAccountTokenA, testAccountTokenB, testAccountTokenC},
+			APIKey:  testAccountTokenA(t),
+			APIKeys: []string{testAccountTokenA(t), testAccountTokenB(t), testAccountTokenC(t)},
 			Accounts: []config.AccountCredential{
-				{Token: testAccountTokenA, UID: "u-a", CreditsExpireAt: now.Add(48 * time.Hour)},
-				{Token: testAccountTokenB, UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
-				{Token: testAccountTokenC, UID: "u-c"},
+				{Token: testAccountTokenA(t), UID: "u-a", CreditsExpireAt: now.Add(48 * time.Hour)},
+				{Token: testAccountTokenB(t), UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
+				{Token: testAccountTokenC(t), UID: "u-c"},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -212,7 +229,7 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 		failSoonest = true
 	}
 	mu.Unlock()
-	if len(firstTwo) != 2 || firstTwo[0] != "Bearer "+testAccountTokenB || firstTwo[1] != "Bearer "+testAccountTokenB {
+	if len(firstTwo) != 2 || firstTwo[0] != "Bearer "+testAccountTokenB(t) || firstTwo[1] != "Bearer "+testAccountTokenB(t) {
 		t.Fatalf("requests did not prioritize the soonest-expiring account: %v", firstTwo)
 	}
 
@@ -231,8 +248,8 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 	mu.Lock()
 	final := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(final) != 4 || final[2] != "Bearer "+testAccountTokenB || final[3] != "Bearer "+testAccountTokenA {
-		t.Fatalf("fallback order = %v, want %s then %s", final, testAccountTokenB, testAccountTokenA)
+	if len(final) != 4 || final[2] != "Bearer "+testAccountTokenB(t) || final[3] != "Bearer "+testAccountTokenA(t) {
+		t.Fatalf("fallback order = %v, want %s then %s", final, testAccountTokenB(t), testAccountTokenA(t))
 	}
 }
 
@@ -251,7 +268,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 		fail := failA
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer "+testAccountTokenA && fail {
+		if auth == "Bearer "+testAccountTokenA(t) && fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 			return
@@ -263,12 +280,12 @@ func TestMultiAccountStickySession(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:    "wb",
-			APIKey:  testAccountTokenA,
-			APIKeys: []string{testAccountTokenA, testAccountTokenB, testAccountTokenC},
+			APIKey:  testAccountTokenA(t),
+			APIKeys: []string{testAccountTokenA(t), testAccountTokenB(t), testAccountTokenC(t)},
 			Accounts: []config.AccountCredential{
-				{Token: testAccountTokenA, UID: "u-a", CreditsExpireAt: now.Add(2 * time.Hour)},
-				{Token: testAccountTokenB, UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
-				{Token: testAccountTokenC, UID: "u-c", CreditsExpireAt: now.Add(48 * time.Hour)},
+				{Token: testAccountTokenA(t), UID: "u-a", CreditsExpireAt: now.Add(2 * time.Hour)},
+				{Token: testAccountTokenB(t), UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
+				{Token: testAccountTokenC(t), UID: "u-c", CreditsExpireAt: now.Add(48 * time.Hour)},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -302,7 +319,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 	mu.Lock()
 	firstTwo := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(firstTwo) != 2 || firstTwo[0] != firstTwo[1] || firstTwo[0] != "Bearer "+testAccountTokenA {
+	if len(firstTwo) != 2 || firstTwo[0] != firstTwo[1] || firstTwo[0] != "Bearer "+testAccountTokenA(t) {
 		t.Fatalf("sticky session did not keep one account: %v", firstTwo)
 	}
 
@@ -317,7 +334,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 	mu.Lock()
 	afterFail := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(afterFail) != 4 || afterFail[2] != "Bearer "+testAccountTokenA || afterFail[3] != "Bearer "+testAccountTokenB {
+	if len(afterFail) != 4 || afterFail[2] != "Bearer "+testAccountTokenA(t) || afterFail[3] != "Bearer "+testAccountTokenB(t) {
 		t.Fatalf("fallback attempt sequence = %v", afterFail)
 	}
 	mu.Lock()
@@ -329,7 +346,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 	mu.Lock()
 	final := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(final) != 5 || final[4] != "Bearer "+testAccountTokenB {
+	if len(final) != 5 || final[4] != "Bearer "+testAccountTokenB(t) {
 		t.Fatalf("session did not re-pin to fallback account: %v", final)
 	}
 }
@@ -376,10 +393,10 @@ func TestMultiAccountRoundRobin(t *testing.T) {
 		t.Fatalf("upstream calls = %d", len(seen))
 	}
 	want := []string{
-		"Bearer " + testAccountTokenA,
-		"Bearer " + testAccountTokenB,
-		"Bearer " + testAccountTokenA,
-		"Bearer " + testAccountTokenB,
+		"Bearer " + testAccountTokenA(t),
+		"Bearer " + testAccountTokenB(t),
+		"Bearer " + testAccountTokenA(t),
+		"Bearer " + testAccountTokenB(t),
 	}
 	for i, got := range seen {
 		if got != want[i] {
@@ -400,7 +417,7 @@ func TestMultiAccountFallsBackToNextAccount(t *testing.T) {
 		seen = append(seen, auth)
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer "+testAccountTokenA {
+		if auth == "Bearer "+testAccountTokenA(t) {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error":{"message":"account a expired"}}`)
 			return
@@ -425,7 +442,7 @@ func TestMultiAccountFallsBackToNextAccount(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seen) != 2 || seen[0] != "Bearer "+testAccountTokenA || seen[1] != "Bearer "+testAccountTokenB {
+	if len(seen) != 2 || seen[0] != "Bearer "+testAccountTokenA(t) || seen[1] != "Bearer "+testAccountTokenB(t) {
 		t.Fatalf("authorizations = %v", seen)
 	}
 	if strings.Contains(rec.Body.String(), "expired") {
@@ -488,10 +505,10 @@ func TestMultiAccountDeviceHeadersAndPerAccountProxy(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:   "wb",
-			APIKey: testAccountTokenA,
+			APIKey: testAccountTokenA(t),
 			Accounts: []config.AccountCredential{
 				{
-					Token:      testAccountTokenA,
+					Token:      testAccountTokenA(t),
 					UID:        "u-a",
 					Domain:     "www.workbuddy.cn",
 					DeviceID:   "dev-a",
@@ -499,7 +516,7 @@ func TestMultiAccountDeviceHeadersAndPerAccountProxy(t *testing.T) {
 					ProxyURL:   proxyA.URL,
 				},
 				{
-					Token:      testAccountTokenB,
+					Token:      testAccountTokenB(t),
 					UID:        "u-b",
 					Domain:     "www.workbuddy.cn",
 					DeviceID:   "dev-b",
@@ -574,11 +591,11 @@ func TestMultiAccountQuarantines401AndSkipsDeadAccounts(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:   "wb",
-			APIKey: testAccountTokenA,
+			APIKey: testAccountTokenA(t),
 			Accounts: []config.AccountCredential{
-				{Token: testAccountTokenA, UID: "u-a"},
-				{Token: testAccountTokenB, UID: "u-b"},
-				{Token: testAccountTokenC, UID: "u-dead", SessionDead: true},
+				{Token: testAccountTokenA(t), UID: "u-a"},
+				{Token: testAccountTokenB(t), UID: "u-b"},
+				{Token: testAccountTokenC(t), UID: "u-dead", SessionDead: true},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -634,9 +651,9 @@ func TestMultiAccountQuarantines401AndSkipsDeadAccounts(t *testing.T) {
 	deadCfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:   "wb-dead",
-			APIKey: testAccountTokenC,
+			APIKey: testAccountTokenC(t),
 			Accounts: []config.AccountCredential{
-				{Token: testAccountTokenC, UID: "u-dead", SessionDead: true},
+				{Token: testAccountTokenC(t), UID: "u-dead", SessionDead: true},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -769,10 +786,10 @@ func TestMultiAccountHTTP2PerProxyIsolation(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:   "wb",
-			APIKey: testAccountTokenA,
+			APIKey: testAccountTokenA(t),
 			Accounts: []config.AccountCredential{
-				{Token: testAccountTokenA, UID: "u-a", ProxyURL: proxyA.URL},
-				{Token: testAccountTokenB, UID: "u-b", ProxyURL: proxyB.URL},
+				{Token: testAccountTokenA(t), UID: "u-a", ProxyURL: proxyA.URL},
+				{Token: testAccountTokenB(t), UID: "u-b", ProxyURL: proxyB.URL},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},

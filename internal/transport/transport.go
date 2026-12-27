@@ -26,6 +26,7 @@ import (
 	"github.com/pw/llmgw/internal/ingress"
 	"github.com/pw/llmgw/internal/netproxy"
 	"github.com/pw/llmgw/internal/observ"
+	"github.com/pw/llmgw/internal/protocol"
 	"github.com/pw/llmgw/internal/router"
 	"github.com/pw/llmgw/internal/store"
 	"github.com/tidwall/sjson"
@@ -57,6 +58,10 @@ type Forwarder struct {
 	// accountSticky pins a conversation/session to one account so prompt
 	// caches stay warm while still respecting expiry priority.
 	accountSticky accountStickyCache
+	// noResponses caches OpenAI-compatible instances that returned 404/405/501
+	// for /responses so subsequent Responses API calls translate directly to
+	// /chat/completions without repeating the probe.
+	noResponses noResponsesCache
 
 	// blockPrivate refuses to dial loopback and private addresses, so a
 	// mistyped or attacker-supplied upstream URL cannot reach the internal
@@ -212,10 +217,13 @@ type attemptOutcome struct {
 	handled bool
 	// retryable is true when the next candidate may be tried.
 	retryable bool
-	status    int
-	code      string
-	body      []byte
-	header    http.Header
+	// translated indicates the failed upstream spoke a different wire
+	// protocol, so its raw error body must be re-wrapped in the ingress schema.
+	translated bool
+	status     int
+	code       string
+	body       []byte
+	header     http.Header
 }
 
 // shouldFailover reports whether an upstream status means the request may be
@@ -322,6 +330,13 @@ func (f *Forwarder) Forward(w http.ResponseWriter, r *http.Request, in Request) 
 	}
 
 	if last.body != nil {
+		if last.translated {
+			msg := protocol.ExtractUpstreamErrorMessage(last.body)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Request-Id", in.RequestID)
+			ingress.WriteError(w, in.Protocol, last.status, errorType(last.status), msg)
+			return
+		}
 		writeRawParts(w, last.header, last.status, last.body, in.RequestID)
 		return
 	}
@@ -340,6 +355,16 @@ func (f *Forwarder) Forward(w http.ResponseWriter, r *http.Request, in Request) 
 // final: either a success, or a failure that must not be retried.
 func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, target router.Target,
 	start time.Time, hasFallback bool) attemptOutcome {
+
+	if in.Endpoint == EndpointAnthropicCountTokens && target.Protocol != config.ProtocolAnthropic {
+		return f.attemptLocalCountTokens(w, in, target, start)
+	}
+	needsTranslate := in.Protocol != target.Protocol ||
+		(in.Endpoint == EndpointOpenAIResponses && (target.NoResponses || f.noResponses.has(target.Instance, time.Now())))
+	needsStreamAgg := in.Protocol == target.Protocol && !in.Meta.Stream && target.StreamOnly && in.Endpoint == EndpointDefault
+	if needsTranslate || needsStreamAgg {
+		return f.attemptTranslated(w, r, in, target, start, hasFallback)
+	}
 
 	timeout := target.Timeout
 	if timeout <= 0 {
@@ -516,6 +541,17 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 		return attemptOutcome{retryable: true, status: status, code: code}
 	}
 	defer resp.Body.Close()
+
+	// If an OpenAI-compatible upstream does not implement /responses, cache
+	// that fact and fall back immediately to translating Responses -> Chat
+	// Completions on the same candidate.
+	if in.Endpoint == EndpointOpenAIResponses && target.Protocol == config.ProtocolOpenAI && isResponsesFallbackStatus(resp.StatusCode) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+		f.noResponses.mark(target.Instance, time.Now())
+		f.log.Info("upstream does not support /responses; falling back to chat translation",
+			"request_id", in.RequestID, "instance", target.Instance, "status", resp.StatusCode)
+		return f.attemptTranslated(w, r, in, target, start, hasFallback)
+	}
 
 	// A retryable status while a fallback is still available: keep the
 	// upstream answer aside and let the caller try the next candidate.

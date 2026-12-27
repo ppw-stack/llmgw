@@ -128,15 +128,24 @@ func TestCandidatesUseTheirOwnUpstreamModel(t *testing.T) {
 	}
 }
 
-func TestCrossProtocolHint(t *testing.T) {
+func TestCrossProtocolTranslationAndNativeOnlyHint(t *testing.T) {
 	r := New()
 	if err := r.Reload(testConfig()); err != nil {
 		t.Fatal(err)
 	}
-	// deepseek only has an OpenAI base URL, so the Anthropic entry gets a hint.
-	_, err := r.Resolve(config.ProtocolAnthropic, "deepseek-chat")
+	// deepseek only has an OpenAI base URL, so normal Anthropic resolution
+	// routes it as a translated candidate.
+	targets, err := r.Resolve(config.ProtocolAnthropic, "deepseek-chat")
+	if err != nil {
+		t.Fatalf("expected translated target, got error: %v", err)
+	}
+	if len(targets) != 1 || targets[0].Instance != "deepseek" || !targets[0].Translated || targets[0].Protocol != config.ProtocolOpenAI {
+		t.Fatalf("unexpected translated target: %+v", targets)
+	}
+	// Protocol-exclusive endpoints request NativeOnly and still get the hint.
+	_, err = r.ResolveWithOptions(config.ProtocolAnthropic, "deepseek-chat", ResolveOptions{NativeOnly: true})
 	if err == nil {
-		t.Fatal("expected error")
+		t.Fatal("expected error for NativeOnly")
 	}
 	if !strings.Contains(err.Error(), "available via") {
 		t.Fatalf("expected cross-protocol hint, got: %v", err)
@@ -174,12 +183,14 @@ func TestSameModelOnSeveralInstances(t *testing.T) {
 	if targets[0].Priority != 0 || targets[1].Priority != 1 {
 		t.Fatalf("priority not carried: %+v", targets)
 	}
-	// The backup only speaks OpenAI, so it does not show up on Anthropic.
+	// On Anthropic, the primary uses its native Anthropic endpoint and the
+	// OpenAI-only backup stays in priority order as a translated fallback.
 	anthropic, err := r.Resolve(config.ProtocolAnthropic, "glm-4.6")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(anthropic) != 1 || anthropic[0].Instance != "glm" {
+	if len(anthropic) != 2 || anthropic[0].Instance != "glm" || anthropic[0].Translated ||
+		anthropic[1].Instance != "glm-backup" || !anthropic[1].Translated || anthropic[1].Protocol != config.ProtocolOpenAI {
 		t.Fatalf("anthropic targets = %+v", anthropic)
 	}
 }
@@ -243,8 +254,9 @@ func TestModelListByProtocol(t *testing.T) {
 	if len(openai) != 3 {
 		t.Fatalf("openai models = %v", openai)
 	}
+	// Cross-protocol translation exposes OpenAI-only models on Anthropic too.
 	anthropic := r.ModelList(config.ProtocolAnthropic)
-	if len(anthropic) != 2 {
+	if len(anthropic) != 3 {
 		t.Fatalf("anthropic models = %v", anthropic)
 	}
 }

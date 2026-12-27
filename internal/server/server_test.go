@@ -342,18 +342,45 @@ func TestAnthropicStream(t *testing.T) {
 	}
 }
 
-func TestCrossProtocolRejected(t *testing.T) {
+func TestCrossProtocolTranslatesAnthropicToOpenAI(t *testing.T) {
 	cap := &capture{}
 	gw, _, key := setupConfig(t, cap, func(w http.ResponseWriter, r *http.Request) {
-		t.Error("upstream must not be called")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":null}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}, []string{"up-1"}, func(cfg *config.Config) {
-		// Only the OpenAI entry exists, so the same models are unreachable
-		// through the Anthropic entry and the error must point at /openai/v1.
+		// Only the OpenAI entry exists; Anthropic requests must be translated
+		// to OpenAI Chat Completions automatically.
 		cfg.Instances[0].Endpoints = cfg.Instances[0].Endpoints[:1]
 	})
 
 	resp := post(t, gw.URL+"/anthropic/v1/messages", key,
-		`{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}`)
+		`{"model":"claude-test","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+	body := readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, `"type":"message"`) || !strings.Contains(body, `"text":"hello"`) {
+		t.Fatalf("unexpected translated anthropic body: %s", body)
+	}
+	reqs := cap.all()
+	if len(reqs) != 1 || reqs[0].Path != "/chat/completions" || reqs[0].Authorization != "Bearer up-1" {
+		t.Fatalf("unexpected upstream call: %+v", reqs)
+	}
+}
+
+func TestProtocolExclusiveEndpointRejected(t *testing.T) {
+	cap := &capture{}
+	gw, _, key := setupConfig(t, cap, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("upstream must not be called")
+	}, []string{"up-1"}, func(cfg *config.Config) {
+		// Only the Anthropic entry exists; OpenAI-only /embeddings must stay rejected.
+		cfg.Instances[0].Endpoints = cfg.Instances[0].Endpoints[1:]
+	})
+
+	resp := post(t, gw.URL+"/openai/v1/embeddings", key,
+		`{"model":"gpt-test","input":"hello"}`)
 	body := readAll(t, resp)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status %d: %s", resp.StatusCode, body)

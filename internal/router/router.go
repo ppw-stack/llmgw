@@ -55,6 +55,16 @@ type Target struct {
 	FailoverStatuses []int
 	// ProxyURL is the optional outbound proxy configured on this instance.
 	ProxyURL *url.URL
+	// Translated is true when this target speaks a different protocol from the
+	// ingress protocol key and requires request/response protocol translation.
+	Translated bool
+	// StreamOnly is true when the upstream rejects stream=false chat requests
+	// and non-streaming client calls must be aggregated from an upstream SSE
+	// stream.
+	StreamOnly bool
+	// NoResponses is true when an OpenAI-compatible upstream only exposes
+	// /chat/completions and does not implement /responses.
+	NoResponses bool
 }
 
 // ModelInfo is one model visible on a protocol endpoint together with the
@@ -82,6 +92,10 @@ type quotaProviderBox struct {
 // strategies such as sticky session affinity.
 type ResolveOptions struct {
 	SessionKey string
+	// NativeOnly restricts resolution to candidates whose native upstream
+	// protocol matches the ingress protocol (used for protocol-exclusive
+	// endpoints such as /images/generations and /embeddings).
+	NativeOnly bool
 }
 
 // Snapshot is an immutable routing table swapped atomically on reload.
@@ -171,6 +185,7 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 		location = time.UTC
 	}
 
+	ingressProtocols := []string{config.ProtocolOpenAI, config.ProtocolAnthropic}
 	for _, m := range eff.Models {
 		strategies[m.Name] = m.Strategy
 		for _, cand := range m.Instances {
@@ -182,12 +197,16 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 			if timeout <= 0 {
 				timeout = defaultTimeout
 			}
-			for _, ep := range inst.Endpoints {
+			for _, ingressProto := range ingressProtocols {
+				ep, translated, found := selectEndpointForProtocol(inst.Endpoints, ingressProto)
+				if !found {
+					continue
+				}
 				version := ""
 				if ep.Protocol == config.ProtocolAnthropic {
 					version = config.DefaultAnthropicVersion
 				}
-				k := Key{Protocol: ep.Protocol, Model: m.Name}
+				k := Key{Protocol: ingressProto, Model: m.Name}
 				idx[k] = append(idx[k], Target{
 					Instance:         inst.Name,
 					Model:            m.Name,
@@ -208,18 +227,21 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 					SessionHeader:    inst.SessionHeader,
 					FailoverStatuses: append([]int(nil), inst.FailoverStatuses...),
 					ProxyURL:         proxyURLs[inst.Name],
+					Translated:       translated,
+					StreamOnly:       inst.StreamOnly,
+					NoResponses:      inst.NoResponses,
 				})
-				if models[ep.Protocol] == nil {
-					models[ep.Protocol] = map[string]struct{}{}
+				if models[ingressProto] == nil {
+					models[ingressProto] = map[string]struct{}{}
 				}
-				models[ep.Protocol][m.Name] = struct{}{}
-				if infos[ep.Protocol] == nil {
-					infos[ep.Protocol] = map[string]ModelInfo{}
+				models[ingressProto][m.Name] = struct{}{}
+				if infos[ingressProto] == nil {
+					infos[ingressProto] = map[string]ModelInfo{}
 				}
-				if _, ok := infos[ep.Protocol][m.Name]; !ok {
-					infos[ep.Protocol][m.Name] = ModelInfo{
+				if _, ok := infos[ingressProto][m.Name]; !ok {
+					infos[ingressProto][m.Name] = ModelInfo{
 						Name:     m.Name,
-						Metadata: m.Metadata.For(ep.Protocol),
+						Metadata: m.Metadata.For(ingressProto),
 					}
 				}
 			}
@@ -317,8 +339,25 @@ func (r *Router) ResolveAtWithOptions(protocol, model string, now time.Time, opt
 	}
 	// Snapshot is a shared immutable routing table read lock-free by every
 	// request, so hand out a copy to keep callers from mutating it.
-	candidates := make([]Target, len(t))
-	copy(candidates, t)
+	var candidates []Target
+	if opts.NativeOnly {
+		candidates = make([]Target, 0, len(t))
+		for _, cand := range t {
+			if !cand.Translated {
+				candidates = append(candidates, cand)
+			}
+		}
+		if len(candidates) == 0 {
+			return nil, &ModelNotFoundError{
+				Model:    model,
+				Protocol: protocol,
+				Hint:     protocolHint(snap, protocol, model),
+			}
+		}
+	} else {
+		candidates = make([]Target, len(t))
+		copy(candidates, t)
+	}
 	strategy := snap.Strategies[model]
 	ordered := orderCandidatesWithStrategy(candidates, snap.Location, now, strategy, r.quotaProvider(), opts, &r.rrCounter)
 	if len(ordered) == 0 {
@@ -344,6 +383,20 @@ func (r *Router) PreviewModel(model string, now time.Time) []Preview {
 	return snap.previewModelWithQuota(model, now, r.quotaProvider())
 }
 
+func selectEndpointForProtocol(endpoints []config.EffectiveEndpoint, ingressProto string) (config.EffectiveEndpoint, bool, bool) {
+	for _, ep := range endpoints {
+		if ep.Protocol == ingressProto {
+			return ep, false, true
+		}
+	}
+	for _, ep := range endpoints {
+		if ep.Protocol == config.ProtocolOpenAI || ep.Protocol == config.ProtocolAnthropic {
+			return ep, true, true
+		}
+	}
+	return config.EffectiveEndpoint{}, false, false
+}
+
 func protocolHint(snap *Snapshot, protocol, model string) string {
 	if snap == nil {
 		return ""
@@ -352,8 +405,10 @@ func protocolHint(snap *Snapshot, protocol, model string) string {
 	if protocol == config.ProtocolOpenAI {
 		other = config.ProtocolAnthropic
 	}
-	if _, ok := snap.Index[Key{Protocol: other, Model: model}]; ok {
-		return fmt.Sprintf("model %q is available via the %s endpoint", model, endpointFor(other))
+	for _, cand := range snap.Index[Key{Protocol: other, Model: model}] {
+		if !cand.Translated {
+			return fmt.Sprintf("model %q is available via the %s endpoint", model, endpointFor(other))
+		}
 	}
 	return ""
 }

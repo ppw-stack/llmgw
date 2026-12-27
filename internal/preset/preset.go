@@ -59,6 +59,15 @@ type Preset struct {
 	// upstream. Its Models stay empty and the console fetches the list from
 	// the instance endpoint.
 	DynamicModels bool `json:"dynamic_models,omitempty"`
+	// StreamOnly marks a vendor whose chat endpoint rejects non-streaming
+	// requests (for example WorkBuddy returns 400/11101). The gateway executes
+	// non-streaming client calls with stream=true upstream and aggregates the
+	// SSE response before replying.
+	StreamOnly bool `json:"stream_only,omitempty"`
+	// NoResponses marks a vendor whose OpenAI-compatible base only implements
+	// /chat/completions and does not expose /responses. Requests arriving on
+	// /openai/v1/responses are translated directly to /chat/completions.
+	NoResponses bool `json:"no_responses,omitempty"`
 }
 
 var all = []Preset{
@@ -176,6 +185,8 @@ var all = []Preset{
 		DefaultName:   "workbuddy",
 		DocsURL:       "https://www.workbuddy.cn/docs/workbuddy/Overview",
 		OpenAIBaseURL: "https://www.workbuddy.cn/v2",
+		StreamOnly:    true,
+		NoResponses:   true,
 		Models: []string{
 			"deepseek-v4.1-flash",
 			"glm-5.3-flash",

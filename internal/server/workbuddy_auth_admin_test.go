@@ -36,6 +36,8 @@ type fakeWorkBuddyGateway struct {
 	travelDepartCalls  atomic.Int32
 	travelClaimCalls   atomic.Int32
 	travelLocations    []int64
+	travelStatusCalls  atomic.Int32
+	revokedRefresh     map[string]bool
 	expiresIn          int64
 }
 
@@ -48,10 +50,11 @@ type fakeWorkBuddyAccount struct {
 func newFakeWorkBuddyGateway(t *testing.T, expiresIn int64) *fakeWorkBuddyGateway {
 	t.Helper()
 	fake := &fakeWorkBuddyGateway{
-		accounts:     map[string]fakeWorkBuddyAccount{},
-		travelStates: map[string]string{},
-		travelLimits: map[string]bool{},
-		expiresIn:    expiresIn,
+		accounts:       map[string]fakeWorkBuddyAccount{},
+		travelStates:   map[string]string{},
+		travelLimits:   map[string]bool{},
+		revokedRefresh: map[string]bool{},
+		expiresIn:      expiresIn,
 	}
 	fake.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -113,6 +116,15 @@ func newFakeWorkBuddyGateway(t *testing.T, expiresIn int64) *fakeWorkBuddyGatewa
 			})
 		case "/v2/plugin/auth/token/refresh":
 			refresh := r.Header.Get("X-Refresh-Token")
+			fake.mu.Lock()
+			isRevoked := fake.revokedRefresh[refresh]
+			fake.mu.Unlock()
+			if isRevoked {
+				fake.refreshCalls.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"code":12153,"msg":"12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"}`)
+				return
+			}
 			n := strings.TrimPrefix(strings.TrimPrefix(refresh, "rt-"), "")
 			if n == "" || n == refresh {
 				_, _ = io.WriteString(w, `{"code":401,"msg":"bad refresh token"}`)
@@ -194,6 +206,7 @@ func newFakeWorkBuddyGateway(t *testing.T, expiresIn int64) *fakeWorkBuddyGatewa
 				},
 			})
 		case "/activity/growth/buddy/travel/status":
+			fake.travelStatusCalls.Add(1)
 			fake.mu.Lock()
 			uid := r.Header.Get("X-User-Id")
 			state := fake.travelStates[uid]
@@ -895,5 +908,155 @@ func TestWorkBuddyAutoTravel(t *testing.T) {
 		if status == nil || status.State != "idle" || !status.DailyLimitReached {
 			t.Fatalf("travel status after claim = %+v", status)
 		}
+	}
+}
+
+func TestWorkBuddyPerAccountProxyUpdateAndLogin(t *testing.T) {
+	t.Parallel()
+	fake := newFakeWorkBuddyGateway(t, 2*24*3600)
+	gw, st, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	srv.workbuddy.httpClient = fake.server.Client()
+
+	rec, err := st.CreateInstance(workBuddyInstanceSpec(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.reloadTopology(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	accounts := []workbuddy.StoredAuth{
+		workbuddy.NewStoredAuth(&workbuddy.Token{
+			AccessToken: "at-1", RefreshToken: "rt-1", ExpiresIn: 2 * 24 * 3600, RefreshExpiresIn: 30 * 24 * 3600,
+		}, &workbuddy.Account{UID: "u-1", Nickname: "One"}, now),
+	}
+	if err := srv.saveWorkBuddyAccounts(*rec, accounts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set per-account proxy with credentials; API view must mask password.
+	proxyURL := (&url.URL{
+		Scheme: "http",
+		User:   url.UserPassword("alice", proxyTestPassword()),
+		Host:   "127.0.0.1:7901",
+	}).String()
+	resp := adminRequest(t, http.MethodPut,
+		gw.URL+"/admin/api/instances/"+itoa(rec.ID)+"/workbuddy/accounts/u-1/proxy",
+		fmt.Sprintf(`{"proxy_url":%q}`, proxyURL))
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("set account proxy status = %d body=%s", resp.StatusCode, body)
+	}
+	var view workBuddyAuthView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Accounts) != 1 || view.Accounts[0].ProxyURL != "http://alice:****@127.0.0.1:7901" || !view.Accounts[0].ProxyHasAuth {
+		t.Fatalf("account proxy view = %+v", view.Accounts)
+	}
+
+	// Invalid scheme is rejected with 400.
+	badResp := adminRequest(t, http.MethodPut,
+		gw.URL+"/admin/api/instances/"+itoa(rec.ID)+"/workbuddy/accounts/u-1/proxy",
+		`{"proxy_url":"ftp://127.0.0.1:21"}`)
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad proxy status = %d, want 400", badResp.StatusCode)
+	}
+
+	// Clear account proxy.
+	clearResp := adminRequest(t, http.MethodPut,
+		gw.URL+"/admin/api/instances/"+itoa(rec.ID)+"/workbuddy/accounts/u-1/proxy",
+		`{"proxy_url":""}`)
+	defer clearResp.Body.Close()
+	if clearResp.StatusCode != http.StatusOK {
+		t.Fatalf("clear proxy status = %d", clearResp.StatusCode)
+	}
+	var cleared workBuddyAuthView
+	if err := json.NewDecoder(clearResp.Body).Decode(&cleared); err != nil {
+		t.Fatal(err)
+	}
+	if cleared.Accounts[0].ProxyURL != "" || cleared.Accounts[0].ProxyHasAuth {
+		t.Fatalf("cleared proxy view = %+v", cleared.Accounts[0])
+	}
+
+	// Starting login with invalid proxy returns 400.
+	badLogin := adminRequest(t, http.MethodPost,
+		gw.URL+"/admin/api/instances/"+itoa(rec.ID)+"/workbuddy/login",
+		`{"proxy_url":"ftp://127.0.0.1:21"}`)
+	badLogin.Body.Close()
+	if badLogin.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad login proxy status = %d, want 400", badLogin.StatusCode)
+	}
+}
+
+func TestWorkBuddyUnauthorizedMarksSessionDeadAndSkipsBackground(t *testing.T) {
+	t.Parallel()
+	fake := newFakeWorkBuddyGateway(t, 2*24*3600)
+	fake.mu.Lock()
+	fake.revokedRefresh["rt-1"] = true
+	fake.mu.Unlock()
+
+	gw, st, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	srv.workbuddy.httpClient = fake.server.Client()
+
+	spec := workBuddyInstanceSpec(fake)
+	spec.WorkBuddyAutoCheckin = true
+	spec.WorkBuddyAutoTravel = true
+	rec, err := st.CreateInstance(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.reloadTopology(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	accounts := []workbuddy.StoredAuth{
+		workbuddy.NewStoredAuth(&workbuddy.Token{
+			AccessToken: "at-1", RefreshToken: "rt-1", ExpiresIn: 2 * 24 * 3600, RefreshExpiresIn: 30 * 24 * 3600,
+		}, &workbuddy.Account{UID: "u-1"}, now),
+		workbuddy.NewStoredAuth(&workbuddy.Token{
+			AccessToken: "at-2", RefreshToken: "rt-2", ExpiresIn: 2 * 24 * 3600, RefreshExpiresIn: 30 * 24 * 3600,
+		}, &workbuddy.Account{UID: "u-2"}, now),
+	}
+	if err := srv.saveWorkBuddyAccounts(*rec, accounts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 401 on u-1: refresh returns 12153 revoked -> u-1 marked SessionDead.
+	srv.verifyWorkBuddyAccountUnauthorized(context.Background(), rec.ID, "u-1", "HTTP 401")
+
+	view := getWorkBuddyView(t, gw.URL+"/admin/api/instances/"+itoa(rec.ID))
+	if len(view.Accounts) != 2 {
+		t.Fatalf("accounts = %+v", view.Accounts)
+	}
+	if !view.Accounts[0].SessionDead || view.Accounts[0].SessionDeadReason == "" {
+		t.Fatalf("u-1 should be marked session_dead: %+v", view.Accounts[0])
+	}
+	if view.Accounts[1].SessionDead {
+		t.Fatalf("u-2 should remain active: %+v", view.Accounts[1])
+	}
+
+	// Background tasks must skip u-1 and only call upstream for u-2.
+	srv.checkinWorkBuddyInstance(context.Background(), rec.ID)
+	srv.autoTravelWorkBuddyInstance(context.Background(), rec.ID)
+	srv.refreshWorkBuddyCheckinStatusInstance(context.Background(), rec.ID)
+	srv.refreshWorkBuddyCreditsInstance(context.Background(), rec.ID)
+
+	if fake.checkinCalls.Load() != 1 {
+		t.Fatalf("checkin calls = %d, want 1 (only u-2)", fake.checkinCalls.Load())
+	}
+	if fake.checkinStatusCalls.Load() != 1 {
+		t.Fatalf("checkin status calls = %d, want 1 (only u-2)", fake.checkinStatusCalls.Load())
+	}
+	if fake.creditsCalls.Load() != 1 {
+		t.Fatalf("credits calls = %d, want 1 (only u-2)", fake.creditsCalls.Load())
+	}
+	if fake.travelStatusCalls.Load() != 2 {
+		// 1 initial status + 1 post-depart refresh for u-2 only.
+		t.Fatalf("travel status calls = %d, want 2 (only u-2)", fake.travelStatusCalls.Load())
 	}
 }

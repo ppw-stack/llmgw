@@ -150,6 +150,10 @@ type StoredAuth struct {
 	DeviceNonce       string         `json:"device_nonce,omitempty"`
 	DeviceID          string         `json:"device_id,omitempty"`
 	DeviceName        string         `json:"device_name,omitempty"`
+	ProxyURL          string         `json:"proxy_url,omitempty"`
+	SessionDead       bool           `json:"session_dead,omitempty"`
+	SessionDeadAt     string         `json:"session_dead_at,omitempty"`
+	SessionDeadReason string         `json:"session_dead_reason,omitempty"`
 	LastCheckinDate   string         `json:"last_checkin_date,omitempty"`
 	LastCheckinAt     string         `json:"last_checkin_at,omitempty"`
 	LastCheckinStatus string         `json:"last_checkin_status,omitempty"`
@@ -158,6 +162,15 @@ type StoredAuth struct {
 	Credits           *CreditsInfo   `json:"credits,omitempty"`
 	Account           Account        `json:"account"`
 	UpdatedAt         time.Time      `json:"updated_at"`
+}
+
+// Fingerprint returns the stored per-account device identity.
+func (a StoredAuth) Fingerprint() Fingerprint {
+	return Fingerprint{
+		DeviceNonce: a.DeviceNonce,
+		DeviceID:    a.DeviceID,
+		DeviceName:  a.DeviceName,
+	}
 }
 
 // CreditsInfo is the account credit (积分) snapshot reported by WorkBuddy.
@@ -422,18 +435,73 @@ type apiResponse struct {
 	Data    json.RawMessage
 }
 
+// APIError represents an HTTP >= 400 or non-zero business code returned by the
+// WorkBuddy product gateway.
+type APIError struct {
+	Status  int
+	Code    int
+	HasCode bool
+	Msg     string
+}
+
+func (e *APIError) Error() string {
+	if e.Status >= 400 {
+		if e.Msg != "" {
+			return fmt.Errorf("workbuddy API HTTP %d: %s", e.Status, e.Msg).Error()
+		}
+		return fmt.Errorf("workbuddy API HTTP %d", e.Status).Error()
+	}
+	if e.Msg != "" {
+		return fmt.Errorf("workbuddy API code %d: %s", e.Code, e.Msg).Error()
+	}
+	return fmt.Errorf("workbuddy API code %d", e.Code).Error()
+}
+
+// RefreshRevokedCode is the WorkBuddy business code returned when the refresh
+// token has been revoked server-side (for example invalid_grant).
+const RefreshRevokedCode = 12153
+
+// IsUnauthorized reports whether err indicates the WorkBuddy session or
+// refresh token was rejected as unauthorized / revoked by the upstream.
+func IsUnauthorized(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.Status == http.StatusUnauthorized || (apiErr.HasCode && apiErr.Code == RefreshRevokedCode) {
+		return true
+	}
+	msg := strings.ToLower(apiErr.Msg)
+	return strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "refresh token revoked")
+}
+
+type fingerprintContextKey struct{}
+
+// WithFingerprint attaches one account's device fingerprint to ctx so
+// control-plane API calls carry its X-Device-Id / X-Channel-Device-Id /
+// X-Device-Name headers consistently.
+func WithFingerprint(ctx context.Context, fp Fingerprint) context.Context {
+	if fp.DeviceID == "" && fp.DeviceName == "" && fp.DeviceNonce == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, fingerprintContextKey{}, fp)
+}
+
+// FingerprintFromContext returns the device fingerprint attached to ctx, if any.
+func FingerprintFromContext(ctx context.Context) Fingerprint {
+	if ctx == nil {
+		return Fingerprint{}
+	}
+	fp, _ := ctx.Value(fingerprintContextKey{}).(Fingerprint)
+	return fp
+}
+
 func (r *apiResponse) check() error {
 	if r.Status >= 400 {
-		if r.Msg != "" {
-			return fmt.Errorf("workbuddy API HTTP %d: %s", r.Status, r.Msg)
-		}
-		return fmt.Errorf("workbuddy API HTTP %d", r.Status)
+		return &APIError{Status: r.Status, Code: r.Code, HasCode: r.HasCode, Msg: r.Msg}
 	}
 	if r.HasCode && r.Code != 0 {
-		if r.Msg != "" {
-			return fmt.Errorf("workbuddy API code %d: %s", r.Code, r.Msg)
-		}
-		return fmt.Errorf("workbuddy API code %d", r.Code)
+		return &APIError{Status: r.Status, Code: r.Code, HasCode: r.HasCode, Msg: r.Msg}
 	}
 	return nil
 }
@@ -464,6 +532,9 @@ func (c *Client) requestURL(ctx context.Context, method, target string, body any
 	}
 	req.Header.Set("X-Domain", domainOf(c.Endpoints.Origin))
 	req.Header.Set("X-Custom-Channel-Id", "unknown")
+	for k, v := range fingerprintHeaders(FingerprintFromContext(ctx)) {
+		req.Header.Set(k, v)
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -1238,14 +1309,14 @@ func fingerprintHeaders(fp Fingerprint) map[string]string {
 		out["X-Channel-Device-Id"] = id
 	}
 	if name := strings.TrimSpace(fp.DeviceName); name != "" {
-		out["X-Device-Name"] = encodeDeviceNameHeader(name)
+		out["X-Device-Name"] = EncodeDeviceNameHeader(name)
 	}
 	return out
 }
 
-// encodeDeviceNameHeader mirrors the desktop app: at most 64 code points,
+// EncodeDeviceNameHeader mirrors the desktop app: at most 64 code points,
 // URI-encoded like encodeURIComponent (spaces become %20, not +).
-func encodeDeviceNameHeader(name string) string {
+func EncodeDeviceNameHeader(name string) string {
 	runes := []rune(name)
 	if len(runes) > 64 {
 		runes = runes[:64]

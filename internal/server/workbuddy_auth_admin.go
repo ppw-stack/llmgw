@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -42,6 +44,7 @@ type workBuddyLoginAttempt struct {
 	StartedAt   time.Time
 	ExpiresAt   time.Time
 	Fingerprint workbuddy.Fingerprint
+	ProxyURL    string
 	done        bool
 	err         string
 	cancel      context.CancelFunc
@@ -57,6 +60,7 @@ type workBuddyManager struct {
 	mu         sync.Mutex
 	attempts   map[string]*workBuddyLoginAttempt
 	locks      map[int64]*sync.Mutex
+	verifying  map[string]bool
 	httpClient *http.Client
 	now        func() time.Time
 	ctx        context.Context
@@ -67,8 +71,9 @@ type workBuddyManager struct {
 func newWorkBuddyManager() *workBuddyManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &workBuddyManager{
-		attempts: make(map[string]*workBuddyLoginAttempt),
-		locks:    make(map[int64]*sync.Mutex),
+		attempts:  make(map[string]*workBuddyLoginAttempt),
+		locks:     make(map[int64]*sync.Mutex),
+		verifying: make(map[string]bool),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -182,6 +187,11 @@ type workBuddyAccountAuthView struct {
 	ExpiresAt         string                   `json:"expires_at,omitempty"`
 	RefreshExpiresAt  string                   `json:"refresh_expires_at,omitempty"`
 	DeviceID          string                   `json:"device_id,omitempty"`
+	ProxyURL          string                   `json:"proxy_url,omitempty"`
+	ProxyHasAuth      bool                     `json:"proxy_has_auth,omitempty"`
+	SessionDead       bool                     `json:"session_dead,omitempty"`
+	SessionDeadAt     string                   `json:"session_dead_at,omitempty"`
+	SessionDeadReason string                   `json:"session_dead_reason,omitempty"`
 	LastCheckinDate   string                   `json:"last_checkin_date,omitempty"`
 	LastCheckinAt     string                   `json:"last_checkin_at,omitempty"`
 	LastCheckinStatus string                   `json:"last_checkin_status,omitempty"`
@@ -192,11 +202,13 @@ type workBuddyAccountAuthView struct {
 }
 
 type workBuddyLoginView struct {
-	LoginID   string `json:"login_id"`
-	AuthURL   string `json:"auth_url,omitempty"`
-	Status    string `json:"status"`
-	Error     string `json:"error,omitempty"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	LoginID      string `json:"login_id"`
+	AuthURL      string `json:"auth_url,omitempty"`
+	Status       string `json:"status"`
+	Error        string `json:"error,omitempty"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
+	ProxyURL     string `json:"proxy_url,omitempty"`
+	ProxyHasAuth bool   `json:"proxy_has_auth,omitempty"`
 }
 
 func (s *Server) workBuddyInstanceRecord(instanceID int64) (*store.InstanceRecord, error) {
@@ -231,6 +243,25 @@ func (s *Server) workBuddyProxyURL(rec store.InstanceRecord) *url.URL {
 
 func (s *Server) workBuddyContext(ctx context.Context, rec store.InstanceRecord) context.Context {
 	return netproxy.WithURL(ctx, s.workBuddyProxyURL(rec))
+}
+
+// workBuddyAccountProxyURL returns the per-account proxy URL when configured,
+// otherwise falling back to the instance-level proxy URL.
+func (s *Server) workBuddyAccountProxyURL(rec store.InstanceRecord, rawAccountProxy string) *url.URL {
+	trimmed := strings.TrimSpace(rawAccountProxy)
+	if trimmed != "" {
+		parsed, err := url.Parse(trimmed)
+		if err == nil {
+			return parsed
+		}
+		s.log.Warn("parse account proxy url for WorkBuddy", "instance", rec.Name, "err", err)
+	}
+	return s.workBuddyProxyURL(rec)
+}
+
+func (s *Server) workBuddyAccountContext(ctx context.Context, rec store.InstanceRecord, account workbuddy.StoredAuth) context.Context {
+	ctx = netproxy.WithURL(ctx, s.workBuddyAccountProxyURL(rec, account.ProxyURL))
+	return workbuddy.WithFingerprint(ctx, account.Fingerprint())
 }
 
 func (s *Server) workBuddyClient(rec store.InstanceRecord) (*workbuddy.Client, error) {
@@ -323,7 +354,7 @@ func (s *Server) adminWorkBuddyPresetModels(w http.ResponseWriter, r *http.Reque
 	now := s.workbuddy.now()
 	var chosen *workbuddy.StoredAuth
 	for i := range accounts {
-		if accounts[i].AccessToken == "" {
+		if accounts[i].AccessToken == "" || accounts[i].SessionDead {
 			continue
 		}
 		if !accounts[i].RefreshExpiresAt.IsZero() && !now.Before(accounts[i].RefreshExpiresAt) {
@@ -333,7 +364,12 @@ func (s *Server) adminWorkBuddyPresetModels(w http.ResponseWriter, r *http.Reque
 		break
 	}
 	if chosen == nil && len(accounts) > 0 {
-		chosen = &accounts[0]
+		for i := range accounts {
+			if accounts[i].AccessToken != "" && !accounts[i].SessionDead {
+				chosen = &accounts[i]
+				break
+			}
+		}
 	}
 	if chosen == nil || chosen.AccessToken == "" {
 		view.Warning = joinWarnings(view.Warning, "WorkBuddy 尚未登录，请先在接入点卡片上登录账号")
@@ -345,13 +381,13 @@ func (s *Server) adminWorkBuddyPresetModels(w http.ResponseWriter, r *http.Reque
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.workBuddyContext(r.Context(), *existing), presetModelsTimeout)
+	ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(r.Context(), *existing, *chosen), presetModelsTimeout)
 	defer cancel()
 	models, err := client.ListModels(ctx, chosen.AccessToken, chosen.Account.UID, chosen.Domain)
 	if err != nil {
 		s.log.Warn("query WorkBuddy model list", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID,
-			"err", netproxy.SanitizeError(err, s.workBuddyProxyURL(*existing)))
+			"err", netproxy.SanitizeError(err, s.workBuddyAccountProxyURL(*existing, chosen.ProxyURL)))
 		view.Warning = joinWarnings(view.Warning, presetModelsFallbackWarning(pr, true))
 		writeJSON(w, http.StatusOK, view)
 		return
@@ -398,6 +434,7 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 	} else {
 		for _, auth := range accounts {
 			expired := !auth.RefreshExpiresAt.IsZero() && !now.Before(auth.RefreshExpiresAt)
+			redactedProxy, proxyHasAuth := config.RedactProxyURL(auth.ProxyURL)
 			view.Accounts = append(view.Accounts, workBuddyAccountAuthView{
 				UID:               auth.Account.UID,
 				Nickname:          auth.Account.Nickname,
@@ -406,6 +443,11 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 				ExpiresAt:         formatOptionalTime(auth.ExpiresAt),
 				RefreshExpiresAt:  formatOptionalTime(auth.RefreshExpiresAt),
 				DeviceID:          auth.DeviceID,
+				ProxyURL:          redactedProxy,
+				ProxyHasAuth:      proxyHasAuth,
+				SessionDead:       auth.SessionDead,
+				SessionDeadAt:     auth.SessionDeadAt,
+				SessionDeadReason: auth.SessionDeadReason,
 				LastCheckinDate:   auth.LastCheckinDate,
 				LastCheckinAt:     auth.LastCheckinAt,
 				LastCheckinStatus: auth.LastCheckinStatus,
@@ -430,12 +472,15 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 			authURL = ""
 			errMsg = attempt.err
 		}
+		redactedProxy, proxyHasAuth := config.RedactProxyURL(attempt.ProxyURL)
 		view.Logins = append(view.Logins, workBuddyLoginView{
-			LoginID:   attempt.ID,
-			AuthURL:   authURL,
-			Status:    status,
-			Error:     errMsg,
-			ExpiresAt: formatOptionalTime(attempt.ExpiresAt),
+			LoginID:      attempt.ID,
+			AuthURL:      authURL,
+			Status:       status,
+			Error:        errMsg,
+			ExpiresAt:    formatOptionalTime(attempt.ExpiresAt),
+			ProxyURL:     redactedProxy,
+			ProxyHasAuth: proxyHasAuth,
 		})
 	}
 	s.workbuddy.mu.Unlock()
@@ -444,15 +489,19 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 	hasPending := false
 	hasValid := false
 	hasExpired := false
+	hasDead := false
 	for _, login := range view.Logins {
 		if login.Status == "pending" {
 			hasPending = true
 		}
 	}
 	for _, account := range view.Accounts {
-		if account.Expired {
+		switch {
+		case account.SessionDead:
+			hasDead = true
+		case account.Expired:
 			hasExpired = true
-		} else {
+		default:
 			hasValid = true
 		}
 	}
@@ -464,6 +513,9 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 		view.Status = "pending"
 	case hasValid:
 		view.Status = "authenticated"
+	case hasDead:
+		view.Status = "expired"
+		view.Error = "登录会话已失效，请重新登录"
 	case hasExpired:
 		view.Status = "expired"
 		view.Error = "登录已过期，请重新登录"
@@ -517,11 +569,25 @@ func (s *Server) adminWorkBuddy(w http.ResponseWriter, r *http.Request, id *admi
 		}
 		s.adminWorkBuddyLogout(w, r, id, instanceID)
 	case strings.HasPrefix(action, "accounts/"):
+		rest := strings.TrimPrefix(action, "accounts/")
+		if strings.HasSuffix(rest, "/proxy") {
+			if r.Method != http.MethodPut && r.Method != http.MethodPatch {
+				writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			uid := strings.TrimSpace(strings.TrimSuffix(rest, "/proxy"))
+			if uid == "" {
+				writeAdminError(w, http.StatusBadRequest, "account id is required")
+				return
+			}
+			s.adminWorkBuddySetAccountProxy(w, r, id, instanceID, uid)
+			return
+		}
 		if r.Method != http.MethodDelete {
 			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		uid := strings.TrimSpace(strings.TrimPrefix(action, "accounts/"))
+		uid := strings.TrimSpace(rest)
 		if uid == "" {
 			writeAdminError(w, http.StatusBadRequest, "account id is required")
 			return
@@ -538,6 +604,10 @@ func (s *Server) adminWorkBuddy(w http.ResponseWriter, r *http.Request, id *admi
 	}
 }
 
+type workBuddyProxyInput struct {
+	ProxyURL string `json:"proxy_url"`
+}
+
 func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64) {
 	rec, err := s.workBuddyInstanceRecord(instanceID)
 	if err != nil {
@@ -549,25 +619,39 @@ func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id 
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var in workBuddyProxyInput
+	if r.Body != nil {
+		if derr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); derr != nil && !errors.Is(derr, io.EOF) {
+			writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	normalizedProxy, err := config.NormalizeProxyURL(rec.Name, "proxy_url", in.ProxyURL)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.workbuddy.forgetFinished(instanceID)
 
-	proxyURL := s.workBuddyProxyURL(*rec)
+	effectiveProxy := s.workBuddyAccountProxyURL(*rec, normalizedProxy)
 	fingerprint, err := workbuddy.NewFingerprint()
 	if err != nil {
 		s.log.Error("generate WorkBuddy fingerprint", "instance", rec.Name, "err", err)
 		writeAdminError(w, http.StatusInternalServerError, "failed to generate WorkBuddy device fingerprint")
 		return
 	}
-	startCtx, cancelStart := context.WithTimeout(s.workBuddyContext(r.Context(), *rec), 15*time.Second)
+	startBase := workbuddy.WithFingerprint(netproxy.WithURL(r.Context(), effectiveProxy), fingerprint)
+	startCtx, cancelStart := context.WithTimeout(startBase, 15*time.Second)
 	state, err := client.StartAuthWithFingerprint(startCtx, fingerprint)
 	cancelStart()
 	if err != nil {
 		s.log.Warn("start WorkBuddy login failed", "instance", rec.Name, "err", err)
-		writeAdminError(w, http.StatusBadGateway, "failed to start WorkBuddy login: "+netproxy.SanitizeError(err, proxyURL))
+		writeAdminError(w, http.StatusBadGateway, "failed to start WorkBuddy login: "+netproxy.SanitizeError(err, effectiveProxy))
 		return
 	}
 
-	pollCtx, cancelPoll := context.WithTimeout(s.workBuddyContext(context.Background(), *rec), workbuddy.LoginTimeout)
+	pollBase := workbuddy.WithFingerprint(netproxy.WithURL(context.Background(), effectiveProxy), fingerprint)
+	pollCtx, cancelPoll := context.WithTimeout(pollBase, workbuddy.LoginTimeout)
 	attempt := &workBuddyLoginAttempt{
 		ID:          newLoginAttemptID(),
 		InstanceID:  instanceID,
@@ -576,6 +660,7 @@ func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id 
 		StartedAt:   s.workbuddy.now(),
 		ExpiresAt:   s.workbuddy.now().Add(workbuddy.LoginTimeout),
 		Fingerprint: fingerprint,
+		ProxyURL:    normalizedProxy,
 		cancel:      cancelPoll,
 	}
 	s.workbuddy.mu.Lock()
@@ -585,10 +670,13 @@ func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id 
 	go s.pollWorkBuddyLogin(pollCtx, cancelPoll, *rec, attempt, client)
 
 	s.audit(r, id.Username, "instance.workbuddy_login_start", rec.Name, "success")
+	redactedProxy, proxyHasAuth := config.RedactProxyURL(normalizedProxy)
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"login_id":   attempt.ID,
-		"auth_url":   attempt.AuthURL,
-		"expires_in": int(workbuddy.LoginTimeout / time.Second),
+		"login_id":       attempt.ID,
+		"auth_url":       attempt.AuthURL,
+		"expires_in":     int(workbuddy.LoginTimeout / time.Second),
+		"proxy_url":      redactedProxy,
+		"proxy_has_auth": proxyHasAuth,
 	})
 }
 
@@ -635,8 +723,12 @@ func (s *Server) pollWorkBuddyLogin(
 			auth.DeviceNonce = attempt.Fingerprint.DeviceNonce
 			auth.DeviceID = attempt.Fingerprint.DeviceID
 			auth.DeviceName = attempt.Fingerprint.DeviceName
+			auth.ProxyURL = attempt.ProxyURL
 			for _, existing := range accounts {
 				if existing.Account.UID != "" && existing.Account.UID == auth.Account.UID {
+					if auth.ProxyURL == "" {
+						auth.ProxyURL = existing.ProxyURL
+					}
 					auth.LastCheckinDate = existing.LastCheckinDate
 					auth.LastCheckinAt = existing.LastCheckinAt
 					auth.LastCheckinStatus = existing.LastCheckinStatus
@@ -661,7 +753,7 @@ func (s *Server) pollWorkBuddyLogin(
 			if errors.Is(err, context.Canceled) {
 				attempt.err = "登录已取消"
 			} else {
-				attempt.err = s.workBuddyErrorMessage(err, rec)
+				attempt.err = s.workBuddyErrorMessage(err, rec, attempt.ProxyURL)
 			}
 		}
 	}
@@ -693,8 +785,8 @@ func accountUID(account *workbuddy.Account) string {
 	return account.UID
 }
 
-func (s *Server) workBuddyErrorMessage(err error, rec store.InstanceRecord) string {
-	proxyURL := s.workBuddyProxyURL(rec)
+func (s *Server) workBuddyErrorMessage(err error, rec store.InstanceRecord, accountProxy string) string {
+	proxyURL := s.workBuddyAccountProxyURL(rec, accountProxy)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "登录超时，请重新发起登录"
 	}
@@ -733,17 +825,17 @@ func (s *Server) adminWorkBuddyLogout(w http.ResponseWriter, r *http.Request, id
 	}
 	if len(accounts) > 0 {
 		if client, cerr := s.workBuddyClient(*rec); cerr == nil {
-			ctx, cancel := context.WithTimeout(s.workBuddyContext(r.Context(), *rec), 15*time.Second)
 			for _, account := range accounts {
 				if account.RefreshToken == "" {
 					continue
 				}
+				ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(r.Context(), *rec, account), 15*time.Second)
 				if lerr := client.Logout(ctx, account.RefreshToken); lerr != nil {
 					s.log.Warn("WorkBuddy server logout failed, continuing local cleanup",
 						"instance", rec.Name, "uid", account.Account.UID, "err", lerr)
 				}
+				cancel()
 			}
-			cancel()
 		}
 	}
 	if err := s.saveWorkBuddyAccounts(*rec, nil); err != nil {
@@ -785,7 +877,7 @@ func (s *Server) adminWorkBuddyLogoutAccount(w http.ResponseWriter, r *http.Requ
 	}
 	if target.RefreshToken != "" {
 		if client, cerr := s.workBuddyClient(*rec); cerr == nil {
-			ctx, cancel := context.WithTimeout(s.workBuddyContext(r.Context(), *rec), 10*time.Second)
+			ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(r.Context(), *rec, *target), 10*time.Second)
 			if lerr := client.Logout(ctx, target.RefreshToken); lerr != nil {
 				s.log.Warn("WorkBuddy server logout failed, continuing local cleanup",
 					"instance", rec.Name, "uid", target.Account.UID, "err", lerr)
@@ -804,6 +896,64 @@ func (s *Server) adminWorkBuddyLogoutAccount(w http.ResponseWriter, r *http.Requ
 		rec = updated
 	} else {
 		rec.EncryptedWorkBuddyAuth = ""
+	}
+	writeJSON(w, http.StatusOK, s.workBuddyAuthView(*rec))
+}
+
+// adminWorkBuddySetAccountProxy updates or clears one WorkBuddy account's
+// dedicated outbound proxy URL.
+func (s *Server) adminWorkBuddySetAccountProxy(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64, accountID string) {
+	rec, err := s.workBuddyInstanceRecord(instanceID)
+	if err != nil {
+		s.writeWorkBuddyError(w, err)
+		return
+	}
+	var in workBuddyProxyInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	normalizedProxy, err := config.NormalizeProxyURL(rec.Name, "proxy_url", in.ProxyURL)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	lock := s.workbuddy.instanceLock(instanceID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	rec, err = s.workBuddyInstanceRecord(instanceID)
+	if err != nil {
+		s.writeWorkBuddyError(w, err)
+		return
+	}
+	accounts, err := s.decryptWorkBuddyAccounts(*rec)
+	if err != nil {
+		s.log.Error("decrypt WorkBuddy auth before proxy update", "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "cannot read WorkBuddy login state")
+		return
+	}
+	found := false
+	for i := range accounts {
+		if accounts[i].Account.UID == accountID || workbuddy.AccountKey(accounts[i]) == accountID {
+			accounts[i].ProxyURL = normalizedProxy
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeAdminError(w, http.StatusNotFound, "WorkBuddy account not found")
+		return
+	}
+	if err := s.saveWorkBuddyAccounts(*rec, accounts); err != nil {
+		s.log.Error("save WorkBuddy accounts after proxy update", "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "failed to update WorkBuddy account proxy")
+		return
+	}
+	s.audit(r, id.Username, "instance.workbuddy_account_proxy", rec.Name, "success")
+	if updated, gerr := s.store.GetInstanceRecord(instanceID); gerr == nil {
+		rec = updated
 	}
 	writeJSON(w, http.StatusOK, s.workBuddyAuthView(*rec))
 }
@@ -870,7 +1020,7 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 	refreshed := 0
 	for i := range accounts {
 		account := &accounts[i]
-		if !force && !account.NeedsRefresh(now, workbuddy.RefreshLead) {
+		if !force && (account.SessionDead || !account.NeedsRefresh(now, workbuddy.RefreshLead)) {
 			continue
 		}
 		if account.RefreshExpired(now) {
@@ -879,14 +1029,20 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 			}
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.workBuddyContext(parent, *rec), 30*time.Second)
+		accountProxy := s.workBuddyAccountProxyURL(*rec, account.ProxyURL)
+		ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 30*time.Second)
 		token, rerr := client.Refresh(ctx, account.RefreshToken)
 		if rerr != nil {
 			cancel()
-			s.log.Warn("refresh WorkBuddy account failed",
-				"instance", rec.Name, "uid", account.Account.UID, "err", rerr)
+			sanitized := netproxy.SanitizeError(rerr, accountProxy)
+			if workbuddy.IsUnauthorized(rerr) {
+				account.SessionDead = true
+				account.SessionDeadAt = now.UTC().Format(time.RFC3339)
+				account.SessionDeadReason = compactWorkBuddyError(sanitized)
+				changed = true
+			}
 			if firstErr == nil {
-				firstErr = rerr
+				firstErr = fmt.Errorf("refresh WorkBuddy account %s: %w", account.Account.UID, rerr)
 			}
 			continue
 		}
@@ -894,7 +1050,8 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 		cancel()
 		if aerr != nil {
 			s.log.Warn("fetch WorkBuddy account after refresh failed; keeping stored account",
-				"instance", rec.Name, "uid", account.Account.UID, "err", aerr)
+				"instance", rec.Name, "uid", account.Account.UID,
+				"err", netproxy.SanitizeError(aerr, accountProxy))
 		}
 		next := workbuddy.NewStoredAuth(token, nextAccount, s.workbuddy.now())
 		if nextAccount == nil {
@@ -913,6 +1070,7 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 		next.DeviceNonce = account.DeviceNonce
 		next.DeviceID = account.DeviceID
 		next.DeviceName = account.DeviceName
+		next.ProxyURL = account.ProxyURL
 		next.LastCheckinDate = account.LastCheckinDate
 		next.LastCheckinAt = account.LastCheckinAt
 		next.LastCheckinStatus = account.LastCheckinStatus
@@ -927,12 +1085,191 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 		if err := s.saveWorkBuddyAccounts(*rec, accounts); err != nil {
 			return nil, err
 		}
-		s.log.Info("refreshed WorkBuddy sessions", "instance", rec.Name, "accounts", refreshed)
+		if refreshed > 0 {
+			s.log.Info("refreshed WorkBuddy sessions", "instance", rec.Name, "accounts", refreshed)
+		}
 	}
 	if firstErr != nil {
 		return accounts, firstErr
 	}
 	return accounts, nil
+}
+
+// handleWorkBuddyAccountUnauthorized is invoked asynchronously by the data
+// plane when a multi-account request receives HTTP 401 from upstream.
+func (s *Server) handleWorkBuddyAccountUnauthorized(ctx context.Context, instanceName, uid string) {
+	if instanceName == "" || uid == "" || ctx.Err() != nil {
+		return
+	}
+	records, err := s.store.ListInstanceRecords()
+	if err != nil {
+		s.log.Warn("WorkBuddy 401 handler: list instances failed", "instance", instanceName, "err", err)
+		return
+	}
+	for _, rec := range records {
+		if rec.Name == instanceName && rec.Preset == "workbuddy" {
+			s.spawnWorkBuddyUnauthorizedCheck(rec.ID, uid, "HTTP 401")
+			return
+		}
+	}
+}
+
+func (s *Server) spawnWorkBuddyUnauthorizedCheck(instanceID int64, uid, triggerReason string) {
+	if instanceID <= 0 || strings.TrimSpace(uid) == "" {
+		return
+	}
+	key := fmt.Sprintf("%d:%s", instanceID, uid)
+	s.workbuddy.mu.Lock()
+	if s.workbuddy.verifying[key] {
+		s.workbuddy.mu.Unlock()
+		return
+	}
+	s.workbuddy.verifying[key] = true
+	s.workbuddy.mu.Unlock()
+
+	s.workbuddy.spawn(func(ctx context.Context) {
+		defer func() {
+			s.workbuddy.mu.Lock()
+			delete(s.workbuddy.verifying, key)
+			s.workbuddy.mu.Unlock()
+		}()
+		s.verifyWorkBuddyAccountUnauthorized(ctx, instanceID, uid, triggerReason)
+	})
+}
+
+// verifyWorkBuddyAccountUnauthorized tries one token refresh for an account
+// that just received HTTP 401. If refresh succeeds, the new token replaces the
+// dead one and reloads routing; if refresh fails with 401 / 12153 (or the
+// refresh token is expired), the account is marked SessionDead so routing and
+// background jobs stop hammering it until re-login.
+func (s *Server) verifyWorkBuddyAccountUnauthorized(parent context.Context, instanceID int64, uid, triggerReason string) {
+	lock := s.workbuddy.instanceLock(instanceID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	rec, err := s.workBuddyInstanceRecord(instanceID)
+	if err != nil || rec.EncryptedWorkBuddyAuth == "" {
+		return
+	}
+	accounts, err := s.decryptWorkBuddyAccounts(*rec)
+	if err != nil {
+		s.log.Warn("WorkBuddy 401 verify: decrypt auth failed", "instance", rec.Name, "err", err)
+		return
+	}
+	idx := -1
+	for i := range accounts {
+		if accounts[i].Account.UID == uid || workbuddy.AccountKey(accounts[i]) == uid {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || accounts[idx].SessionDead {
+		return
+	}
+	account := &accounts[idx]
+	now := s.workbuddy.now()
+
+	if account.RefreshExpired(now) {
+		account.SessionDead = true
+		account.SessionDeadAt = now.UTC().Format(time.RFC3339)
+		account.SessionDeadReason = compactWorkBuddyError(triggerReason)
+		if err := s.saveWorkBuddyAccounts(*rec, accounts); err != nil {
+			s.log.Warn("WorkBuddy 401 verify: save dead session failed",
+				"instance", rec.Name, "uid", account.Account.UID, "err", err)
+			return
+		}
+		s.log.Warn("WorkBuddy account session marked dead (refresh token unavailable/expired)",
+			"instance", rec.Name, "uid", account.Account.UID, "reason", account.SessionDeadReason)
+		return
+	}
+
+	client, err := s.workBuddyClient(*rec)
+	if err != nil {
+		s.log.Warn("WorkBuddy 401 verify: build client failed", "instance", rec.Name, "err", err)
+		return
+	}
+	accountProxy := s.workBuddyAccountProxyURL(*rec, account.ProxyURL)
+	ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
+	token, rerr := client.Refresh(ctx, account.RefreshToken)
+	if rerr != nil {
+		cancel()
+		sanitized := netproxy.SanitizeError(rerr, accountProxy)
+		if workbuddy.IsUnauthorized(rerr) {
+			account.SessionDead = true
+			account.SessionDeadAt = now.UTC().Format(time.RFC3339)
+			account.SessionDeadReason = compactWorkBuddyError(sanitized)
+			if serr := s.saveWorkBuddyAccounts(*rec, accounts); serr != nil {
+				s.log.Warn("WorkBuddy 401 verify: save dead session failed",
+					"instance", rec.Name, "uid", account.Account.UID, "err", serr)
+				return
+			}
+			s.log.Warn("WorkBuddy account session revoked; marked dead until re-login",
+				"instance", rec.Name, "uid", account.Account.UID, "reason", account.SessionDeadReason)
+			return
+		}
+		s.log.Warn("WorkBuddy 401 verify: refresh failed with transient error",
+			"instance", rec.Name, "uid", account.Account.UID, "err", sanitized)
+		return
+	}
+	nextAccount, aerr := client.Account(ctx, token.AccessToken)
+	cancel()
+	if aerr != nil {
+		s.log.Warn("WorkBuddy 401 verify: fetch account after refresh failed; keeping stored account",
+			"instance", rec.Name, "uid", account.Account.UID,
+			"err", netproxy.SanitizeError(aerr, accountProxy))
+	}
+	next := workbuddy.NewStoredAuth(token, nextAccount, s.workbuddy.now())
+	if nextAccount == nil {
+		next.Account = account.Account
+	}
+	if next.Account.UID == "" {
+		next.Account.UID = account.Account.UID
+	}
+	if next.Domain == "" {
+		next.Domain = account.Domain
+	}
+	if token.RefreshToken == "" {
+		next.RefreshToken = account.RefreshToken
+		next.RefreshExpiresAt = account.RefreshExpiresAt
+	}
+	next.DeviceNonce = account.DeviceNonce
+	next.DeviceID = account.DeviceID
+	next.DeviceName = account.DeviceName
+	next.ProxyURL = account.ProxyURL
+	next.LastCheckinDate = account.LastCheckinDate
+	next.LastCheckinAt = account.LastCheckinAt
+	next.LastCheckinStatus = account.LastCheckinStatus
+	next.CheckinStatus = account.CheckinStatus
+	next.TravelStatus = account.TravelStatus
+	next.Credits = account.Credits
+	*account = next
+	if serr := s.saveWorkBuddyAccounts(*rec, accounts); serr != nil {
+		s.log.Warn("WorkBuddy 401 verify: save refreshed session failed",
+			"instance", rec.Name, "uid", account.Account.UID, "err", serr)
+		return
+	}
+	s.log.Info("recovered WorkBuddy account session via refresh after HTTP 401",
+		"instance", rec.Name, "uid", account.Account.UID)
+}
+
+func compactWorkBuddyError(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "HTTP 401"
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "<html") {
+		if strings.Contains(lower, "401") {
+			return "HTTP 401 Authorization Required"
+		}
+		return "upstream HTML error response"
+	}
+	trimmed = strings.Join(strings.Fields(trimmed), " ")
+	runes := []rune(trimmed)
+	if len(runes) > 180 {
+		return string(runes[:180]) + "…"
+	}
+	return trimmed
 }
 
 // StartWorkBuddyRefresh periodically refreshes WorkBuddy tokens that are close
@@ -1035,19 +1372,24 @@ func (s *Server) checkinWorkBuddyInstance(parent context.Context, instanceID int
 	changed := false
 	for i := range accounts {
 		account := &accounts[i]
-		if account.AccessToken == "" || account.LastCheckinDate == today {
+		if account.AccessToken == "" || account.SessionDead || account.LastCheckinDate == today {
 			continue
 		}
 		if parent.Err() != nil {
 			break
 		}
-		ctx, cancel := context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+		accountProxy := s.workBuddyAccountProxyURL(*rec, account.ProxyURL)
+		ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 		result, cerr := client.Checkin(ctx, account.AccessToken, account.Account.UID,
 			account.Account.EnterpriseID, account.Domain)
 		cancel()
 		if cerr != nil {
+			sanitized := netproxy.SanitizeError(cerr, accountProxy)
 			s.log.Warn("WorkBuddy daily check-in failed",
-				"instance", rec.Name, "uid", account.Account.UID, "err", cerr)
+				"instance", rec.Name, "uid", account.Account.UID, "err", sanitized)
+			if workbuddy.IsUnauthorized(cerr) {
+				s.spawnWorkBuddyUnauthorizedCheck(rec.ID, account.Account.UID, sanitized)
+			}
 			continue
 		}
 		account.LastCheckinDate = today
@@ -1121,44 +1463,51 @@ func (s *Server) autoTravelWorkBuddyInstance(parent context.Context, instanceID 
 	changed := false
 	for i := range accounts {
 		account := &accounts[i]
-		if account.AccessToken == "" || parent.Err() != nil {
+		if account.AccessToken == "" || account.SessionDead || parent.Err() != nil {
 			if parent.Err() != nil {
 				break
 			}
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+		accountProxy := s.workBuddyAccountProxyURL(*rec, account.ProxyURL)
+		ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 		status, serr := client.TravelStatus(ctx, account.AccessToken, account.Account.UID,
 			account.Account.EnterpriseID, account.Domain)
 		cancel()
 		if serr != nil {
+			sanitized := netproxy.SanitizeError(serr, accountProxy)
 			s.log.Warn("WorkBuddy travel status failed",
-				"instance", rec.Name, "uid", account.Account.UID, "err", serr)
+				"instance", rec.Name, "uid", account.Account.UID, "err", sanitized)
+			if workbuddy.IsUnauthorized(serr) {
+				s.spawnWorkBuddyUnauthorizedCheck(rec.ID, account.Account.UID, sanitized)
+			}
 			continue
 		}
 		account.TravelStatus = status
 		changed = true
 
 		if status.State == "arrived" {
-			ctx, cancel = context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+			ctx, cancel = context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 			claimErr := client.ClaimTravelReward(ctx, account.AccessToken, account.Account.UID,
 				account.Account.EnterpriseID, account.Domain)
 			cancel()
 			if claimErr != nil {
 				s.log.Warn("WorkBuddy travel claim failed",
-					"instance", rec.Name, "uid", account.Account.UID, "err", claimErr)
+					"instance", rec.Name, "uid", account.Account.UID,
+					"err", netproxy.SanitizeError(claimErr, accountProxy))
 				continue
 			}
 			s.log.Info("WorkBuddy travel reward claimed", "instance", rec.Name,
 				"uid", account.Account.UID, "reward_credit", status.RewardCredit,
 				"reward_type", status.RewardType, "reward_energy", status.RewardEnergy)
-			ctx, cancel = context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+			ctx, cancel = context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 			fresh, ferr := client.TravelStatus(ctx, account.AccessToken, account.Account.UID,
 				account.Account.EnterpriseID, account.Domain)
 			cancel()
 			if ferr != nil {
 				s.log.Warn("WorkBuddy travel status after claim failed",
-					"instance", rec.Name, "uid", account.Account.UID, "err", ferr)
+					"instance", rec.Name, "uid", account.Account.UID,
+					"err", netproxy.SanitizeError(ferr, accountProxy))
 				continue
 			}
 			status = fresh
@@ -1169,13 +1518,14 @@ func (s *Server) autoTravelWorkBuddyInstance(parent context.Context, instanceID 
 			continue
 		}
 		if location == nil {
-			ctx, cancel = context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+			ctx, cancel = context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 			cfg, cfgErr := client.TravelConfig(ctx, account.AccessToken, account.Account.UID,
 				account.Account.EnterpriseID, account.Domain)
 			cancel()
 			if cfgErr != nil {
 				s.log.Warn("WorkBuddy travel config failed",
-					"instance", rec.Name, "uid", account.Account.UID, "err", cfgErr)
+					"instance", rec.Name, "uid", account.Account.UID,
+					"err", netproxy.SanitizeError(cfgErr, accountProxy))
 				continue
 			}
 			location = pickWorkBuddyTravelLocation(cfg, s.workbuddy.now())
@@ -1184,19 +1534,19 @@ func (s *Server) autoTravelWorkBuddyInstance(parent context.Context, instanceID 
 				continue
 			}
 		}
-		ctx, cancel = context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+		ctx, cancel = context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 		departErr := client.DepartTravel(ctx, account.AccessToken, account.Account.UID,
 			account.Account.EnterpriseID, account.Domain, location.ID)
 		cancel()
 		if departErr != nil {
 			s.log.Warn("WorkBuddy travel depart failed",
 				"instance", rec.Name, "uid", account.Account.UID,
-				"location_id", location.ID, "err", departErr)
+				"location_id", location.ID, "err", netproxy.SanitizeError(departErr, accountProxy))
 			continue
 		}
 		s.log.Info("WorkBuddy buddy departed for travel", "instance", rec.Name,
 			"uid", account.Account.UID, "location_id", location.ID, "location", location.Code)
-		ctx, cancel = context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+		ctx, cancel = context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 		if fresh, ferr := client.TravelStatus(ctx, account.AccessToken, account.Account.UID,
 			account.Account.EnterpriseID, account.Domain); ferr == nil {
 			account.TravelStatus = fresh
@@ -1294,19 +1644,24 @@ func (s *Server) refreshWorkBuddyCheckinStatusInstance(parent context.Context, i
 	changed := false
 	for i := range accounts {
 		account := &accounts[i]
-		if account.AccessToken == "" || parent.Err() != nil {
+		if account.AccessToken == "" || account.SessionDead || parent.Err() != nil {
 			if parent.Err() != nil {
 				break
 			}
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+		accountProxy := s.workBuddyAccountProxyURL(*rec, account.ProxyURL)
+		ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 		status, cerr := client.CheckinStatus(ctx, account.AccessToken, account.Account.UID,
 			account.Account.EnterpriseID, account.Domain)
 		cancel()
 		if cerr != nil {
+			sanitized := netproxy.SanitizeError(cerr, accountProxy)
 			s.log.Warn("refresh WorkBuddy check-in status failed",
-				"instance", rec.Name, "uid", account.Account.UID, "err", cerr)
+				"instance", rec.Name, "uid", account.Account.UID, "err", sanitized)
+			if workbuddy.IsUnauthorized(cerr) {
+				s.spawnWorkBuddyUnauthorizedCheck(rec.ID, account.Account.UID, sanitized)
+			}
 			continue
 		}
 		account.CheckinStatus = status
@@ -1365,29 +1720,35 @@ func (s *Server) refreshWorkBuddyCreditsInstance(parent context.Context, instanc
 	changed := false
 	for i := range accounts {
 		account := &accounts[i]
-		if account.AccessToken == "" || parent.Err() != nil {
+		if account.AccessToken == "" || account.SessionDead || parent.Err() != nil {
 			if parent.Err() != nil {
 				break
 			}
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+		accountProxy := s.workBuddyAccountProxyURL(*rec, account.ProxyURL)
+		ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 		credits, cerr := client.Credits(ctx, account.AccessToken, account.Account.UID,
 			account.Account.EnterpriseID, account.Domain)
 		cancel()
 		if cerr != nil {
+			sanitized := netproxy.SanitizeError(cerr, accountProxy)
 			s.log.Warn("refresh WorkBuddy credits failed",
-				"instance", rec.Name, "uid", account.Account.UID, "err", cerr)
+				"instance", rec.Name, "uid", account.Account.UID, "err", sanitized)
+			if workbuddy.IsUnauthorized(cerr) {
+				s.spawnWorkBuddyUnauthorizedCheck(rec.ID, account.Account.UID, sanitized)
+			}
 			continue
 		}
 		if account.Account.EnterpriseID == "" {
-			pkgCtx, pkgCancel := context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)
+			pkgCtx, pkgCancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 20*time.Second)
 			packages, perr := client.CreditPackages(pkgCtx, account.AccessToken,
 				account.Account.UID, account.Domain)
 			pkgCancel()
 			if perr != nil {
 				s.log.Warn("refresh WorkBuddy credit packages failed",
-					"instance", rec.Name, "uid", account.Account.UID, "err", perr)
+					"instance", rec.Name, "uid", account.Account.UID,
+					"err", netproxy.SanitizeError(perr, accountProxy))
 			} else {
 				credits.ExpiringPackages = packages
 				if len(packages) > 0 && packages[0].ExpiresAt != "" {

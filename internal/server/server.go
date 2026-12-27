@@ -147,6 +147,9 @@ func New(o Options) (*Server, error) {
 	if s.router != nil {
 		s.router.SetQuotaProvider(s.quota)
 	}
+	if s.forwarder != nil {
+		s.forwarder.SetAccountUnauthorizedHook(s.handleWorkBuddyAccountUnauthorized)
+	}
 	return s, nil
 }
 

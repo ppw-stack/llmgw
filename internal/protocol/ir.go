@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
+	"time"
 )
 
 // WireProtocol identifies a concrete HTTP/SSE wire format.
@@ -39,6 +41,10 @@ var (
 	// message_stop/stop_reason). Callers must not return a 200 OK with a
 	// truncated body.
 	ErrTruncatedStream = errors.New("upstream stream ended before completion")
+
+	// ErrResponseTooLarge indicates an aggregated upstream SSE stream exceeded
+	// the maximum allowed response size.
+	ErrResponseTooLarge = errors.New("upstream stream response exceeded size limit")
 
 	// ErrUnsupportedFeature indicates the client request relies on a stateful
 	// or protocol-specific feature that cannot be faithfully translated.
@@ -252,11 +258,16 @@ type IREvent struct {
 	ErrMessage     string
 }
 
+var fallbackIDSeq atomic.Uint64
+
 // randomID generates a short hex-suffixed identifier when an upstream omits
 // response or tool-call IDs.
 func randomID(prefix string) string {
 	var b [12]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		seq := fallbackIDSeq.Add(1)
+		return fmt.Sprintf("%s%x%x", prefix, time.Now().UnixNano(), seq)
+	}
 	return prefix + hex.EncodeToString(b[:])
 }
 

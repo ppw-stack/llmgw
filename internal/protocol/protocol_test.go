@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -136,6 +137,7 @@ func TestOpenAIStreamToAnthropicStream(t *testing.T) {
 	rec := httptest.NewRecorder()
 	firstByteSeen := false
 	usage, written, ended, err := StreamTranslate(
+		context.Background(),
 		rec,
 		io.NopCloser(strings.NewReader(upstreamSSE)),
 		WireOpenAIChat,
@@ -200,6 +202,7 @@ func TestAnthropicStreamToOpenAIChatStream(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	usage, _, ended, err := StreamTranslate(
+		context.Background(),
 		rec,
 		io.NopCloser(strings.NewReader(upstreamSSE)),
 		WireAnthropic,
@@ -268,6 +271,7 @@ func TestResponsesRequestAndStreamTranslation(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	_, _, ended, err := StreamTranslate(
+		context.Background(),
 		rec,
 		io.NopCloser(strings.NewReader(upstreamSSE)),
 		WireOpenAIChat,
@@ -300,7 +304,7 @@ func TestAggregatorDetectsTruncatedStream(t *testing.T) {
 	t.Parallel()
 	// Stream drops mid-reply with neither finish_reason nor [DONE].
 	truncated := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\n"
-	_, err := AggregateStream(io.NopCloser(strings.NewReader(truncated)), WireOpenAIChat, "m", 5*time.Second)
+	_, err := AggregateStream(context.Background(), io.NopCloser(strings.NewReader(truncated)), WireOpenAIChat, "m", 5*time.Second)
 	if !errors.Is(err, ErrTruncatedStream) {
 		t.Fatalf("expected ErrTruncatedStream, got %v", err)
 	}
@@ -309,7 +313,7 @@ func TestAggregatorDetectsTruncatedStream(t *testing.T) {
 	complete := truncated +
 		"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n" +
 		"data: [DONE]\n\n"
-	resp, err := AggregateStream(io.NopCloser(strings.NewReader(complete)), WireOpenAIChat, "m", 5*time.Second)
+	resp, err := AggregateStream(context.Background(), io.NopCloser(strings.NewReader(complete)), WireOpenAIChat, "m", 5*time.Second)
 	if err != nil {
 		t.Fatalf("AggregateStream: %v", err)
 	}
@@ -334,6 +338,160 @@ func TestEstimateAnthropicInputTokens(t *testing.T) {
 	// Image must be counted as ~1000 tokens, not 10000/4=2500.
 	if n < 900 || n > 1300 {
 		t.Fatalf("unexpected token estimate %d", n)
+	}
+}
+
+func TestThinkingBudgetClampedToExplicitMaxTokens(t *testing.T) {
+	t.Parallel()
+	// Client max_tokens=4096 with reasoning_effort="medium" (budget=8192):
+	// max_tokens must stay 4096 and budget_tokens must shrink to 3072.
+	out, err := TranslateRequest(
+		WireOpenAIChat,
+		WireAnthropic,
+		[]byte(`{"model":"m","max_tokens":4096,"reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`),
+		"claude-up",
+		true,
+	)
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+	if got := gjson.GetBytes(out, "max_tokens").Int(); got != 4096 {
+		t.Fatalf("max_tokens inflated: got %d, want 4096; body=%s", got, out)
+	}
+	if got := gjson.GetBytes(out, "thinking.budget_tokens").Int(); got != 3072 {
+		t.Fatalf("thinking.budget_tokens: got %d, want 3072; body=%s", got, out)
+	}
+
+	// Client max_tokens=100 cannot fit minimum 1024-token budget: keep max_tokens=100 and omit thinking.
+	outSmall, err := TranslateRequest(
+		WireOpenAIChat,
+		WireAnthropic,
+		[]byte(`{"model":"m","max_tokens":100,"reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`),
+		"claude-up",
+		true,
+	)
+	if err != nil {
+		t.Fatalf("TranslateRequest(small): %v", err)
+	}
+	if got := gjson.GetBytes(outSmall, "max_tokens").Int(); got != 100 {
+		t.Fatalf("max_tokens inflated: got %d, want 100; body=%s", got, outSmall)
+	}
+	if gjson.GetBytes(outSmall, "thinking").Exists() {
+		t.Fatalf("expected thinking omitted when max_tokens<=1024: %s", outSmall)
+	}
+}
+
+func TestOpenAIReasoningWithoutSignaturePreservedInAnthropic(t *testing.T) {
+	t.Parallel()
+	out, err := TranslateRequest(
+		WireOpenAIChat,
+		WireAnthropic,
+		[]byte(`{"model":"m","messages":[{"role":"assistant","reasoning_content":"step 1","content":""},{"role":"user","content":"next"}]}`),
+		"claude-up",
+		true,
+	)
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+	if gjson.GetBytes(out, "messages.0.role").String() != "assistant" ||
+		gjson.GetBytes(out, "messages.0.content.0.type").String() != "thinking" ||
+		gjson.GetBytes(out, "messages.0.content.0.thinking").String() != "step 1" {
+		t.Fatalf("thinking-only assistant message dropped: %s", out)
+	}
+	if gjson.GetBytes(out, "messages.0.content.0.signature").Exists() {
+		t.Fatalf("unexpected signature field: %s", out)
+	}
+}
+
+func TestEncodeChatRequestMapsThinkingToReasoningEffort(t *testing.T) {
+	t.Parallel()
+	out, err := TranslateRequest(
+		WireAnthropic,
+		WireOpenAIChat,
+		[]byte(`{"model":"m","max_tokens":16384,"thinking":{"type":"enabled","budget_tokens":8192},"messages":[{"role":"user","content":"hi"}]}`),
+		"gpt-up",
+		true,
+	)
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+	if got := gjson.GetBytes(out, "reasoning_effort").String(); got != "medium" {
+		t.Fatalf("reasoning_effort: got %q, want %q; body=%s", got, "medium", out)
+	}
+}
+
+func TestChatStreamEncoderDeduplicatesToolCallMetadata(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	enc := NewChatStreamEncoder(rec, nil, "m", nil)
+	for _, ev := range []IREvent{
+		{Type: EventToolCallStart, ToolIndex: 0, ToolID: "call_1", ToolName: "lookup"},
+		{Type: EventToolCallStart, ToolIndex: 0, ToolID: "call_1", ToolName: "lookup"},
+		{Type: EventToolCallDelta, ToolIndex: 0, ArgumentsDelta: `{"a":1}`},
+		{Type: EventMessageEnd, StopReason: StopToolUse},
+	} {
+		if err := enc.Encode(ev); err != nil {
+			t.Fatalf("Encode(%s): %v", ev.Type, err)
+		}
+	}
+	frames := parseSSEFrames(t, rec.Body.String())
+	idCount := 0
+	nameCount := 0
+	for _, f := range frames {
+		if string(f.Data) == "[DONE]" {
+			continue
+		}
+		if gjson.GetBytes(f.Data, "choices.0.delta.tool_calls.0.id").Exists() {
+			idCount++
+		}
+		if gjson.GetBytes(f.Data, "choices.0.delta.tool_calls.0.function.name").Exists() {
+			nameCount++
+		}
+	}
+	if idCount != 1 || nameCount != 1 {
+		t.Fatalf("expected 1 id and 1 name frame, got id=%d name=%d:\n%s", idCount, nameCount, rec.Body.String())
+	}
+}
+
+func TestDecodeResponsesRequestErrorsOnInvalidFields(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"invalid tool_choice object", `{"model":"m","input":"hi","tool_choice":{"name":123}}`},
+		{"invalid input item", `{"model":"m","input":["not-an-object"]}`},
+		{"invalid item content", `{"model":"m","input":[{"type":"message","role":"user","content":123}]}`},
+	}
+	for _, tc := range cases {
+		if _, err := DecodeResponsesRequest([]byte(tc.body)); err == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+	}
+}
+
+func TestAggregateStreamSizeLimitAndCancel(t *testing.T) {
+	old := maxAggregatedStreamBytes
+	maxAggregatedStreamBytes = 128
+	defer func() { maxAggregatedStreamBytes = old }()
+
+	big := strings.Repeat("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"abcdefghij\"}}]}\n\n", 4)
+	_, err := AggregateStream(context.Background(), io.NopCloser(strings.NewReader(big)), WireOpenAIChat, "m", 5*time.Second)
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = AggregateStream(ctx, io.NopCloser(strings.NewReader(big)), WireOpenAIChat, "m", 5*time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	_, _, _, err = StreamTranslate(ctx, rec, io.NopCloser(strings.NewReader(big)), WireOpenAIChat, WireAnthropic, "m", 5*time.Second, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("StreamTranslate: expected context.Canceled, got %v", err)
 	}
 }
 

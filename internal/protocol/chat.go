@@ -385,6 +385,15 @@ func EncodeChatRequest(req *IRRequest, upstreamModel string, forceStream bool) (
 	if req.User != "" {
 		payload["user"] = req.User
 	}
+	if req.Thinking != nil && req.Thinking.Mode == "enabled" {
+		effort := strings.ToLower(strings.TrimSpace(req.Thinking.Effort))
+		if effort == "" {
+			effort = budgetTokensToEffort(req.Thinking.BudgetTokens)
+		}
+		if effort != "" {
+			payload["reasoning_effort"] = effort
+		}
+	}
 
 	stream := req.Stream || forceStream
 	payload["stream"] = stream
@@ -393,6 +402,19 @@ func EncodeChatRequest(req *IRRequest, upstreamModel string, forceStream bool) (
 	}
 
 	return json.Marshal(payload)
+}
+
+func budgetTokensToEffort(budget int) string {
+	switch {
+	case budget <= 0:
+		return ""
+	case budget <= 4096:
+		return "low"
+	case budget <= 12288:
+		return "medium"
+	default:
+		return "high"
+	}
 }
 
 func encodeOpenAIUserContent(parts []IRContentPart) any {
@@ -729,6 +751,7 @@ type ChatStreamEncoder struct {
 	created     int64
 	sentRole    bool
 	finished    bool
+	toolStarted map[int]bool
 	usage       IRUsage
 	written     int64
 	onFirstByte func()
@@ -743,6 +766,7 @@ func NewChatStreamEncoder(w io.Writer, flush func(), clientModel string, onFirst
 		id:          randomID("chatcmpl-"),
 		model:       clientModel,
 		created:     time.Now().Unix(),
+		toolStarted: make(map[int]bool),
 		onFirstByte: onFirstByte,
 	}
 }
@@ -788,6 +812,17 @@ func (e *ChatStreamEncoder) Encode(ev IREvent) error {
 		if err := e.ensureRole(); err != nil {
 			return err
 		}
+		if e.toolStarted[ev.ToolIndex] {
+			if ev.ArgumentsDelta == "" {
+				return nil
+			}
+			tc := map[string]any{
+				"index":    ev.ToolIndex,
+				"function": map[string]any{"arguments": ev.ArgumentsDelta},
+			}
+			return e.writeChunk(map[string]any{"tool_calls": []map[string]any{tc}}, nil, nil)
+		}
+		e.toolStarted[ev.ToolIndex] = true
 		fn := map[string]any{"arguments": ""}
 		if ev.ToolName != "" {
 			fn["name"] = ev.ToolName

@@ -327,11 +327,21 @@ func EncodeAnthropicRequest(req *IRRequest, upstreamModel string, forceStream bo
 		}
 		if budget > 0 {
 			if maxTokens <= budget {
-				payload["max_tokens"] = budget + 1024
+				if req.MaxTokens != nil && *req.MaxTokens > 0 {
+					// Preserve client-specified max_tokens by lowering the thinking budget.
+					budget = maxTokens - 1024
+					if budget < 1024 {
+						budget = 0
+					}
+				} else {
+					payload["max_tokens"] = budget + 1024
+				}
 			}
-			payload["thinking"] = map[string]any{
-				"type":          "enabled",
-				"budget_tokens": budget,
+			if budget > 0 {
+				payload["thinking"] = map[string]any{
+					"type":          "enabled",
+					"budget_tokens": budget,
+				}
 			}
 		}
 	}
@@ -363,12 +373,15 @@ func encodeAnthropicContentBlocks(parts []IRContentPart) []map[string]any {
 				out = append(out, map[string]any{"type": "text", "text": p.Text})
 			}
 		case PartThinking:
-			if p.Thinking != "" && p.Signature != "" {
-				out = append(out, map[string]any{
-					"type":      "thinking",
-					"thinking":  p.Thinking,
-					"signature": p.Signature,
-				})
+			if p.Thinking != "" {
+				block := map[string]any{
+					"type":     "thinking",
+					"thinking": p.Thinking,
+				}
+				if p.Signature != "" {
+					block["signature"] = p.Signature
+				}
+				out = append(out, block)
 			}
 		case PartRedactedThinking:
 			if p.Data != "" {

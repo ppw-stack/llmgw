@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,11 @@ import (
 	"github.com/pw/llmgw/internal/config"
 	"github.com/tidwall/gjson"
 )
+
+// maxAggregatedStreamBytes caps total SSE data bytes buffered during
+// AggregateStream so a runaway upstream cannot exhaust gateway memory.
+// Var so tests can lower it.
+var maxAggregatedStreamBytes int64 = 64 << 20
 
 // StreamDecoder decodes upstream SSE frames into normalized IREvents.
 type StreamDecoder interface {
@@ -144,6 +150,7 @@ func NewStreamEncoder(client WireProtocol, w io.Writer, flush func(), clientMode
 // total written bytes, whether the upstream terminated cleanly, and any read
 // or write error.
 func StreamTranslate(
+	ctx context.Context,
 	w http.ResponseWriter,
 	body io.ReadCloser,
 	upstream, client WireProtocol,
@@ -151,6 +158,9 @@ func StreamTranslate(
 	idle time.Duration,
 	onFirstByte func(),
 ) (IRUsage, int64, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dec, err := NewStreamDecoder(upstream)
 	if err != nil {
 		return IRUsage{}, 0, false, err
@@ -163,6 +173,9 @@ func StreamTranslate(
 	if err != nil {
 		return IRUsage{}, 0, false, err
 	}
+
+	stopCancel := context.AfterFunc(ctx, func() { _ = body.Close() })
+	defer stopCancel()
 
 	sse := NewSSEReader(body, idle)
 	defer sse.Close()
@@ -184,8 +197,14 @@ func StreamTranslate(
 	}
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return enc.Usage(), enc.Written(), ended, err
+		}
 		frame, err := sse.Next()
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return enc.Usage(), enc.Written(), ended, ctxErr
+			}
 			if errors.Is(err, io.EOF) {
 				dec.Finish(emit)
 				return enc.Usage(), enc.Written(), ended, writeErr
@@ -202,23 +221,42 @@ func StreamTranslate(
 // AggregateStream reads an upstream SSE stream and folds it into a single
 // completed IRResponse. If the stream ends without a clean completion marker,
 // ErrTruncatedStream is returned so the caller can failover or return 502.
-func AggregateStream(body io.ReadCloser, upstream WireProtocol, clientModel string, idle time.Duration) (*IRResponse, error) {
+// If the total SSE payload exceeds maxAggregatedStreamBytes, ErrResponseTooLarge
+// is returned.
+func AggregateStream(ctx context.Context, body io.ReadCloser, upstream WireProtocol, clientModel string, idle time.Duration) (*IRResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dec, err := NewStreamDecoder(upstream)
 	if err != nil {
 		return nil, err
 	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = body.Close() })
+	defer stopCancel()
+
 	agg := NewAggregator(clientModel)
 	sse := NewSSEReader(body, idle)
 	defer sse.Close()
 
+	var totalBytes int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		frame, err := sse.Next()
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if errors.Is(err, io.EOF) {
 				dec.Finish(agg.Consume)
 				return agg.Build()
 			}
 			return nil, err
+		}
+		totalBytes += int64(len(frame.Data))
+		if totalBytes > maxAggregatedStreamBytes {
+			return nil, ErrResponseTooLarge
 		}
 		dec.Decode(frame, agg.Consume)
 	}

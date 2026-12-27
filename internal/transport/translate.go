@@ -386,11 +386,23 @@ func (f *Forwarder) attemptTranslated(
 
 		var ttft time.Duration
 		irUsage, written, ended, streamErr := protocol.StreamTranslate(
-			w, resp.Body, targetWire, ingressWire, in.Meta.Model, timeout,
+			ctx, w, resp.Body, targetWire, ingressWire, in.Meta.Model, timeout,
 			func() { ttft = time.Since(start) },
 		)
 		if streamErr != nil {
-			f.log.Debug("translated stream interrupted", "request_id", in.RequestID, "err", streamErr.Error())
+			ctxErr := ""
+			if err := ctx.Err(); err != nil {
+				ctxErr = err.Error()
+			}
+			_, hasDeadline := ctx.Deadline()
+			f.log.Debug("translated stream interrupted",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"request_id", in.RequestID,
+				"instance", target.Instance,
+				"ctx_err", ctxErr,
+				"has_deadline", hasDeadline,
+				"err", streamErr.Error())
 		}
 		acc := usageFromIR(in.Protocol, irUsage)
 		if !acc.seen {
@@ -409,8 +421,26 @@ func (f *Forwarder) attemptTranslated(
 
 	// Non-streaming client: aggregate upstream SSE stream and verify clean
 	// completion before writing HTTP 200 to the client.
-	irResp, aggErr := protocol.AggregateStream(resp.Body, targetWire, in.Meta.Model, timeout)
+	irResp, aggErr := protocol.AggregateStream(ctx, resp.Body, targetWire, in.Meta.Model, timeout)
 	if aggErr != nil {
+		if errors.Is(aggErr, protocol.ErrResponseTooLarge) {
+			f.log.Warn("upstream aggregated stream exceeded size limit",
+				"method", r.Method, "path", r.URL.Path,
+				"request_id", in.RequestID, "instance", target.Instance)
+			f.record(in, target, http.StatusBadGateway, start, 0, usageAcc{estimated: true}, "upstream_response_too_large")
+			f.recordFailureAndAlert(target, "upstream_response_too_large", http.StatusBadGateway)
+			if hasFallback {
+				return attemptOutcome{
+					retryable:  true,
+					status:     http.StatusBadGateway,
+					code:       "upstream_response_too_large",
+					translated: true,
+				}
+			}
+			ingress.WriteError(w, in.Protocol, http.StatusBadGateway, "api_error",
+				"upstream stream response exceeded size limit")
+			return attemptOutcome{handled: true}
+		}
 		if errors.Is(aggErr, protocol.ErrTruncatedStream) {
 			f.log.Warn("upstream stream truncated before completion",
 				"request_id", in.RequestID, "instance", target.Instance)

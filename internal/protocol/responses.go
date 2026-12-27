@@ -112,14 +112,15 @@ func DecodeResponsesRequest(body []byte) (*IRRequest, error) {
 					Name string `json:"name"`
 				} `json:"function"`
 			}
-			if err := json.Unmarshal(raw.ToolChoice, &obj); err == nil {
-				name := obj.Name
-				if name == "" && obj.Function != nil {
-					name = obj.Function.Name
-				}
-				if name != "" {
-					req.ToolChoice = &IRToolChoice{Mode: "tool", Name: name}
-				}
+			if err := json.Unmarshal(raw.ToolChoice, &obj); err != nil {
+				return nil, fmt.Errorf("decode OpenAI responses tool_choice: %w", err)
+			}
+			name := obj.Name
+			if name == "" && obj.Function != nil {
+				name = obj.Function.Name
+			}
+			if name != "" {
+				req.ToolChoice = &IRToolChoice{Mode: "tool", Name: name}
 			}
 		}
 	}
@@ -168,7 +169,7 @@ func decodeResponsesInput(raw json.RawMessage, req *IRRequest) error {
 			} `json:"summary"`
 		}
 		if err := json.Unmarshal(rawItem, &item); err != nil {
-			continue
+			return fmt.Errorf("decode OpenAI responses input item: %w", err)
 		}
 		switch item.Type {
 		case "function_call":
@@ -185,7 +186,10 @@ func decodeResponsesInput(raw json.RawMessage, req *IRRequest) error {
 			appendToLastRoleOrNew(req, "assistant", part)
 
 		case "function_call_output":
-			parts := decodeResponsesItemContent(item.Output)
+			parts, err := decodeResponsesItemContent(item.Output)
+			if err != nil {
+				return err
+			}
 			req.Messages = append(req.Messages, IRMessage{
 				Role: "tool",
 				Parts: []IRContentPart{{
@@ -214,7 +218,10 @@ func decodeResponsesInput(raw json.RawMessage, req *IRRequest) error {
 
 		default:
 			// Treat "message" or role-only objects as conversation messages.
-			parts := decodeResponsesItemContent(item.Content)
+			parts, err := decodeResponsesItemContent(item.Content)
+			if err != nil {
+				return err
+			}
 			if len(parts) == 0 {
 				continue
 			}
@@ -239,17 +246,17 @@ func appendToLastRoleOrNew(req *IRRequest, role string, part IRContentPart) {
 	req.Messages = append(req.Messages, IRMessage{Role: role, Parts: []IRContentPart{part}})
 }
 
-func decodeResponsesItemContent(raw json.RawMessage) []IRContentPart {
+func decodeResponsesItemContent(raw json.RawMessage) ([]IRContentPart, error) {
 	trimmed := trimSpaceBytes(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
+		return nil, nil
 	}
 	var text string
 	if err := json.Unmarshal(trimmed, &text); err == nil {
 		if text == "" {
-			return nil
+			return nil, nil
 		}
-		return []IRContentPart{{Type: PartText, Text: text}}
+		return []IRContentPart{{Type: PartText, Text: text}}, nil
 	}
 	var blocks []struct {
 		Type     string `json:"type"`
@@ -257,7 +264,7 @@ func decodeResponsesItemContent(raw json.RawMessage) []IRContentPart {
 		ImageURL string `json:"image_url"`
 	}
 	if err := json.Unmarshal(trimmed, &blocks); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode OpenAI responses item content: %w", err)
 	}
 	out := make([]IRContentPart, 0, len(blocks))
 	for _, b := range blocks {
@@ -272,7 +279,7 @@ func decodeResponsesItemContent(raw json.RawMessage) []IRContentPart {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // EncodeResponsesResponse encodes an aggregated IRResponse into a standard

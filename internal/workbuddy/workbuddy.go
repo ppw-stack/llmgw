@@ -181,14 +181,14 @@ type CreditPackage struct {
 	GrantReason string  `json:"grant_reason,omitempty"`
 }
 
-var creditPaidPackageCodes = []string{
+var creditPaidPackageCodes = [...]string{
 	"TCACA_code_002_AkiJS3ZHF5", "TCACA_code_005_maRGyrHhw1", "TCACA_code_003_FAnt7lcmRT",
 	"TCACA_code_023_4xbGhMrE6q", "TCACA_code_026_BaESVICNoi", "TCACA_code_027_0FCGVA6vSa",
 	"TCACA_code_043_6oIkxT7Z0S", "TCACA_code_009_0XmEQc2xOf", "TCACA_code_038_OhvqZtiPKr",
 	"TCACA_code_036_lupO5WgNdG",
 }
 
-var creditFreePackageCodes = []string{
+var creditFreePackageCodes = [...]string{
 	"TCACA_code_001_PqouKr6QWV", "TCACA_code_008_cfWoLwvjU4", "TCACA_code_035_ArVxJcGDsm",
 	"TCACA_code_006_DbXS0lrypC", "TCACA_code_039_KRcQj7wUat", "TCACA_code_040_mi9rCYg46x",
 	"TCACA_code_007_nzdH5h4Nl0", "TCACA_code_028_NtpWi0jzXs", "TCACA_code_037_WxOD3MpI2o",
@@ -983,8 +983,8 @@ func (c *Client) CreditPackages(ctx context.Context, accessToken, uid, domain st
 		path  string
 		codes []string
 	}{
-		{"/billing/meter/get-user-resource-paid-packages", creditPaidPackageCodes},
-		{"/billing/meter/get-user-resource-free-packages", creditFreePackageCodes},
+		{"/billing/meter/get-user-resource-paid-packages", creditPaidPackageCodes[:]},
+		{"/billing/meter/get-user-resource-free-packages", creditFreePackageCodes[:]},
 	} {
 		body := map[string]any{
 			"PageNumber":         1,

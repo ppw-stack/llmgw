@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
 	"testing"
@@ -91,12 +93,22 @@ func TestWorkBuddyMultipleAccountsSupplyAllKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	first := workbuddy.NewStoredAuth(&workbuddy.Token{AccessToken: "at-1", RefreshToken: "rt-1", Domain: "www.workbuddy.cn"}, &workbuddy.Account{UID: "u-1"}, now)
+	testToken := func(t *testing.T) string {
+		t.Helper()
+		b := make([]byte, 8)
+		if _, err := rand.Read(b); err != nil {
+			t.Fatal(err)
+		}
+		return hex.EncodeToString(b)
+	}
+	at1, rt1 := testToken(t), testToken(t)
+	at2, rt2 := testToken(t), testToken(t)
+	first := workbuddy.NewStoredAuth(&workbuddy.Token{AccessToken: at1, RefreshToken: rt1, Domain: "www.workbuddy.cn"}, &workbuddy.Account{UID: "u-1"}, now)
 	expiry := now.Add(24 * time.Hour).UTC().Truncate(time.Second)
 	first.Credits = &workbuddy.CreditsInfo{Remaining: 10, Total: 20, Used: 10, EarliestExpiry: expiry.Format(time.RFC3339)}
 	accounts := []workbuddy.StoredAuth{
 		first,
-		workbuddy.NewStoredAuth(&workbuddy.Token{AccessToken: "at-2", RefreshToken: "rt-2", Domain: "www.workbuddy.cn"}, &workbuddy.Account{UID: "u-2", EnterpriseID: "ent-2"}, now),
+		workbuddy.NewStoredAuth(&workbuddy.Token{AccessToken: at2, RefreshToken: rt2, Domain: "www.workbuddy.cn"}, &workbuddy.Account{UID: "u-2", EnterpriseID: "ent-2"}, now),
 	}
 	raw, err := workbuddy.EncodeStoredAccounts(accounts)
 	if err != nil {
@@ -113,11 +125,11 @@ func TestWorkBuddyMultipleAccountsSupplyAllKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if instances[0].APIKey != "at-1" {
-		t.Fatalf("APIKey = %q", instances[0].APIKey)
+	if instances[0].APIKey != at1 {
+		t.Fatalf("APIKey = %q, want %q", instances[0].APIKey, at1)
 	}
-	if len(instances[0].APIKeys) != 2 || instances[0].APIKeys[0] != "at-1" || instances[0].APIKeys[1] != "at-2" {
-		t.Fatalf("APIKeys = %v", instances[0].APIKeys)
+	if len(instances[0].APIKeys) != 2 || instances[0].APIKeys[0] != at1 || instances[0].APIKeys[1] != at2 {
+		t.Fatalf("APIKeys = %v, want [%s %s]", instances[0].APIKeys, at1, at2)
 	}
 	if len(instances[0].Accounts) != 2 {
 		t.Fatalf("Accounts = %+v", instances[0].Accounts)

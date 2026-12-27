@@ -58,10 +58,10 @@ type Endpoints struct {
 func EndpointsFor(baseURL string) (Endpoints, error) {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return Endpoints{}, fmt.Errorf("invalid WorkBuddy base url %q", baseURL)
+		return Endpoints{}, fmt.Errorf("invalid workbuddy base url %q", baseURL)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return Endpoints{}, fmt.Errorf("unsupported WorkBuddy base url scheme %q", u.Scheme)
+		return Endpoints{}, fmt.Errorf("unsupported workbuddy base url scheme %q", u.Scheme)
 	}
 	origin := u.Scheme + "://" + u.Host
 	return Endpoints{Origin: origin, AuthBase: origin + "/v2/plugin"}, nil
@@ -270,7 +270,7 @@ func DecodeStoredAuth(raw string) (StoredAuth, error) {
 		return StoredAuth{}, fmt.Errorf("decode WorkBuddy auth: %w", err)
 	}
 	if auth.AccessToken == "" {
-		return StoredAuth{}, errors.New("stored WorkBuddy auth has no access token")
+		return StoredAuth{}, errors.New("stored workbuddy auth has no access token")
 	}
 	return auth, nil
 }
@@ -421,15 +421,15 @@ type apiResponse struct {
 func (r *apiResponse) check() error {
 	if r.Status >= 400 {
 		if r.Msg != "" {
-			return fmt.Errorf("WorkBuddy API HTTP %d: %s", r.Status, r.Msg)
+			return fmt.Errorf("workbuddy API HTTP %d: %s", r.Status, r.Msg)
 		}
-		return fmt.Errorf("WorkBuddy API HTTP %d", r.Status)
+		return fmt.Errorf("workbuddy API HTTP %d", r.Status)
 	}
 	if r.HasCode && r.Code != 0 {
 		if r.Msg != "" {
-			return fmt.Errorf("WorkBuddy API code %d: %s", r.Code, r.Msg)
+			return fmt.Errorf("workbuddy API code %d: %s", r.Code, r.Msg)
 		}
-		return fmt.Errorf("WorkBuddy API code %d", r.Code)
+		return fmt.Errorf("workbuddy API code %d", r.Code)
 	}
 	return nil
 }
@@ -574,7 +574,7 @@ func (r *CheckinResult) Settled() bool {
 func (c *Client) Checkin(ctx context.Context, accessToken, uid, enterpriseID, domain string) (*CheckinResult, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errors.New("WorkBuddy check-in requires an access token")
+		return nil, errors.New("workbuddy check-in requires an access token")
 	}
 	headers := map[string]string{
 		"Authorization": "Bearer " + accessToken,
@@ -641,7 +641,7 @@ func checkinAlreadyClaimedMessage(msg string) bool {
 func (c *Client) CheckinStatus(ctx context.Context, accessToken, uid, enterpriseID, domain string) (*CheckinStatus, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errors.New("WorkBuddy check-in status requires an access token")
+		return nil, errors.New("workbuddy check-in status requires an access token")
 	}
 	headers := map[string]string{
 		"Authorization":   "Bearer " + accessToken,
@@ -666,7 +666,7 @@ func (c *Client) CheckinStatus(ctx context.Context, accessToken, uid, enterprise
 		return nil, err
 	}
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
-		return nil, errors.New("WorkBuddy check-in status response is empty")
+		return nil, errors.New("workbuddy check-in status response is empty")
 	}
 	var status CheckinStatus
 	if err := json.Unmarshal(resp.Data, &status); err != nil {
@@ -748,7 +748,7 @@ func workBuddyAccountHeaders(accessToken, uid, enterpriseID, domain string) map[
 func (c *Client) GrowthBuddy(ctx context.Context, accessToken, uid, enterpriseID, domain string) (json.RawMessage, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errors.New("WorkBuddy growth buddy requires an access token")
+		return nil, errors.New("workbuddy growth buddy requires an access token")
 	}
 	headers := workBuddyAccountHeaders(accessToken, uid, enterpriseID, domain)
 	resp, err := c.requestURL(ctx, http.MethodGet,
@@ -760,7 +760,7 @@ func (c *Client) GrowthBuddy(ctx context.Context, accessToken, uid, enterpriseID
 		return nil, err
 	}
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
-		return nil, errors.New("WorkBuddy growth buddy response is empty")
+		return nil, errors.New("workbuddy growth buddy response is empty")
 	}
 	return resp.Data, nil
 }
@@ -769,7 +769,7 @@ func (c *Client) GrowthBuddy(ctx context.Context, accessToken, uid, enterpriseID
 func (c *Client) TravelConfig(ctx context.Context, accessToken, uid, enterpriseID, domain string) (*TravelConfig, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errors.New("WorkBuddy travel config requires an access token")
+		return nil, errors.New("workbuddy travel config requires an access token")
 	}
 	resp, err := c.requestURL(ctx, http.MethodGet,
 		c.Endpoints.Origin+"/activity/growth/buddy/travel/config", nil,
@@ -781,7 +781,7 @@ func (c *Client) TravelConfig(ctx context.Context, accessToken, uid, enterpriseI
 		return nil, err
 	}
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
-		return nil, errors.New("WorkBuddy travel config response is empty")
+		return nil, errors.New("workbuddy travel config response is empty")
 	}
 	var cfg TravelConfig
 	if err := json.Unmarshal(resp.Data, &cfg); err != nil {
@@ -794,7 +794,7 @@ func (c *Client) TravelConfig(ctx context.Context, accessToken, uid, enterpriseI
 func (c *Client) TravelStatus(ctx context.Context, accessToken, uid, enterpriseID, domain string) (*TravelStatus, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errors.New("WorkBuddy travel status requires an access token")
+		return nil, errors.New("workbuddy travel status requires an access token")
 	}
 	resp, err := c.requestURL(ctx, http.MethodGet,
 		c.Endpoints.Origin+"/activity/growth/buddy/travel/status", nil,
@@ -806,7 +806,7 @@ func (c *Client) TravelStatus(ctx context.Context, accessToken, uid, enterpriseI
 		return nil, err
 	}
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
-		return nil, errors.New("WorkBuddy travel status response is empty")
+		return nil, errors.New("workbuddy travel status response is empty")
 	}
 	var status TravelStatus
 	if err := json.Unmarshal(resp.Data, &status); err != nil {
@@ -822,10 +822,10 @@ func (c *Client) TravelStatus(ctx context.Context, accessToken, uid, enterpriseI
 func (c *Client) DepartTravel(ctx context.Context, accessToken, uid, enterpriseID, domain string, locationID int64) error {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return errors.New("WorkBuddy travel depart requires an access token")
+		return errors.New("workbuddy travel depart requires an access token")
 	}
 	if locationID <= 0 {
-		return errors.New("WorkBuddy travel depart requires a location id")
+		return errors.New("workbuddy travel depart requires a location id")
 	}
 	resp, err := c.requestURL(ctx, http.MethodPost,
 		c.Endpoints.Origin+"/activity/growth/buddy/travel/depart",
@@ -841,7 +841,7 @@ func (c *Client) DepartTravel(ctx context.Context, accessToken, uid, enterpriseI
 func (c *Client) ClaimTravelReward(ctx context.Context, accessToken, uid, enterpriseID, domain string) error {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return errors.New("WorkBuddy travel reward requires an access token")
+		return errors.New("workbuddy travel reward requires an access token")
 	}
 	resp, err := c.requestURL(ctx, http.MethodPost,
 		c.Endpoints.Origin+"/activity/growth/buddy/travel/claim", map[string]any{},
@@ -858,7 +858,7 @@ func (c *Client) ClaimTravelReward(ctx context.Context, accessToken, uid, enterp
 func (c *Client) Credits(ctx context.Context, accessToken, uid, enterpriseID, domain string) (*CreditsInfo, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errors.New("WorkBuddy credits requires an access token")
+		return nil, errors.New("workbuddy credits requires an access token")
 	}
 	headers := map[string]string{
 		"Authorization":   "Bearer " + accessToken,
@@ -886,7 +886,7 @@ func (c *Client) Credits(ctx context.Context, accessToken, uid, enterpriseID, do
 		return nil, err
 	}
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
-		return nil, errors.New("WorkBuddy credits response is empty")
+		return nil, errors.New("workbuddy credits response is empty")
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(resp.Data, &raw); err != nil {
@@ -960,7 +960,7 @@ type creditPackageRow struct {
 func (c *Client) CreditPackages(ctx context.Context, accessToken, uid, domain string) ([]CreditPackage, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errors.New("WorkBuddy credit packages require an access token")
+		return nil, errors.New("workbuddy credit packages require an access token")
 	}
 	headers := map[string]string{
 		"Authorization":   "Bearer " + accessToken,
@@ -1140,7 +1140,7 @@ func (c *Client) ListModels(ctx context.Context, accessToken, uid, domain string
 		return nil, err
 	}
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
-		return nil, errors.New("WorkBuddy model list response is empty")
+		return nil, errors.New("workbuddy model list response is empty")
 	}
 	var payload struct {
 		Models []AvailableModel `json:"models"`
@@ -1202,7 +1202,7 @@ func (c *Client) StartAuthWithFingerprint(ctx context.Context, fp Fingerprint) (
 		}
 	}
 	if state.State == "" || state.AuthURL == "" {
-		return nil, errors.New("WorkBuddy auth state response is empty")
+		return nil, errors.New("workbuddy auth state response is empty")
 	}
 	authURL, err := alignAuthURL(state.AuthURL, c.Endpoints.Origin)
 	if err != nil {
@@ -1270,7 +1270,7 @@ func (c *Client) PollToken(ctx context.Context, state string) (tok *Token, pendi
 			return &out, false, nil
 		}
 	}
-	return nil, false, errors.New("WorkBuddy token response is empty")
+	return nil, false, errors.New("workbuddy token response is empty")
 }
 
 // WaitToken polls the token endpoint until a token arrives, the context ends,
@@ -1321,7 +1321,7 @@ func (c *Client) PollAccount(ctx context.Context, accessToken string) (acct *Acc
 			return &out, false, nil
 		}
 	}
-	return nil, false, errors.New("WorkBuddy account response is empty")
+	return nil, false, errors.New("workbuddy account response is empty")
 }
 
 // WaitAccount polls the account endpoint until the account resolves.
@@ -1368,13 +1368,13 @@ func (c *Client) Refresh(ctx context.Context, refreshToken string) (*Token, erro
 	}
 	var tok Token
 	if len(resp.Data) == 0 || string(resp.Data) == "null" {
-		return nil, errors.New("WorkBuddy refresh response is empty")
+		return nil, errors.New("workbuddy refresh response is empty")
 	}
 	if err := json.Unmarshal(resp.Data, &tok); err != nil {
 		return nil, fmt.Errorf("decode WorkBuddy refresh response: %w", err)
 	}
 	if tok.AccessToken == "" {
-		return nil, errors.New("WorkBuddy refresh response has no access token")
+		return nil, errors.New("workbuddy refresh response has no access token")
 	}
 	return &tok, nil
 }
@@ -1415,7 +1415,7 @@ func alignAuthURL(raw, origin string) (string, error) {
 		return "", fmt.Errorf("unsupported WorkBuddy auth url scheme %q", u.Scheme)
 	}
 	if u.Host == "" {
-		return "", errors.New("WorkBuddy auth url has no host")
+		return "", errors.New("workbuddy auth url has no host")
 	}
 	return u.String(), nil
 }

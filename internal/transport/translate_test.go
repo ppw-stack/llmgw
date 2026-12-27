@@ -595,6 +595,7 @@ func TestWorkBuddyPresetLocksHeadersAndStripsClientFingerprints(t *testing.T) {
 	}
 	for i, h := range captured {
 		for k, want := range map[string]string{
+			"Accept":              "text/event-stream",
 			"User-Agent":          preset.WorkBuddyChatUserAgent,
 			"X-IDE-Type":          "WorkBuddy",
 			"X-IDE-Name":          "WorkBuddy",
@@ -603,12 +604,32 @@ func TestWorkBuddyPresetLocksHeadersAndStripsClientFingerprints(t *testing.T) {
 			"X-Private-Data":      "true",
 			"X-Requested-With":    "XMLHttpRequest",
 			"X-Codebuddy-Request": "1",
+			"X-Agent-Intent":      "craft",
+			"X-Agent-Purpose":     "conversation",
+			"X-Agent-Type":        "main",
+			"X-Custom-Channel-Id": "unknown",
 			"X-User-Id":           "manual-uid",
 			"Authorization":       "Bearer " + upstreamTestKey(),
 		} {
 			if got := h.Get(k); got != want {
 				t.Errorf("call %d header %q = %q, want %q", i, k, got, want)
 			}
+		}
+		for _, traceHdr := range []string{
+			"X-Conversation-ID",
+			"X-Conversation-Request-ID",
+			"X-Conversation-Message-ID",
+			"X-Request-ID",
+			"X-Root-Request-ID",
+		} {
+			got := h.Get(traceHdr)
+			if len(got) != 36 || strings.Count(got, "-") != 4 {
+				t.Errorf("call %d header %q = %q, want UUID", i, traceHdr, got)
+			}
+		}
+		if h.Get("X-Root-Request-ID") != h.Get("X-Request-ID") {
+			t.Errorf("call %d X-Root-Request-ID=%q != X-Request-ID=%q",
+				i, h.Get("X-Root-Request-ID"), h.Get("X-Request-ID"))
 		}
 		for _, stripped := range []string{
 			"X-Stainless-Lang",

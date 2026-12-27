@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -67,6 +68,14 @@ type Forwarder struct {
 	// onAccountUnauthorized is an optional hook called asynchronously when a
 	// multi-account credential receives HTTP 401 from upstream.
 	onAccountUnauthorized atomic.Pointer[func(ctx context.Context, instance, uid string)]
+	// scopedClients holds per-(proxy, account) HTTP clients with dedicated
+	// Transports so Go's HTTP/2 ClientConnPool (which keys only by host:port)
+	// never multiplexes different proxies or different upstream accounts onto
+	// the same TCP/TLS/HTTP2 connection. All access to the map is guarded by
+	// scopedClientsMu; both fields are instance-scoped and share the Forwarder's
+	// lifecycle (entries are never closed, they are evicted by LRU).
+	scopedClientsMu sync.Mutex
+	scopedClients   map[string]*scopedClientEntry
 	// noResponses caches OpenAI-compatible instances that returned 404/405/501
 	// for /responses so subsequent Responses API calls translate directly to
 	// /chat/completions without repeating the probe.
@@ -490,7 +499,8 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 		}
 		f.log.Warn("upstream request failed",
 			"request_id", in.RequestID, "instance", target.Instance,
-			"endpoint", target.Endpoint, "err", netproxy.SanitizeError(lastErr, credUsed.EffectiveProxy(target.ProxyURL)), "class", code)
+			"endpoint", target.Endpoint, "deadline", upstreamDeadline(ctx),
+			"err", netproxy.SanitizeError(lastErr, credUsed.EffectiveProxy(target.ProxyURL)), "class", code)
 		observ.UpstreamErrors.WithLabelValues(target.Instance, code).Inc()
 		f.record(in, target, status, start, 0, usageAcc{estimated: true}, code)
 		f.recordFailureAndAlert(target, code, status)
@@ -722,6 +732,15 @@ func upstreamURL(t router.Target, endpoint string) string {
 	default:
 		return t.BaseURL + "/chat/completions"
 	}
+}
+
+// upstreamDeadline returns the request's deadline for audit logs, or an empty
+// string when the caller did not bound the request with context.WithTimeout.
+func upstreamDeadline(ctx context.Context) string {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline.UTC().Format(time.RFC3339Nano)
+	}
+	return ""
 }
 
 // targetAccounts returns every credential the forwarder may use for one
@@ -998,6 +1017,94 @@ func (f *Forwarder) notifyAccountUnauthorized(instance string, cred config.Accou
 	}()
 }
 
+const maxScopedClients = 128
+
+type scopedClientEntry struct {
+	client   *http.Client
+	lastUsed time.Time
+}
+
+// clientFor returns an *http.Client whose Transport is isolated to the given
+// (instance, proxyURL, account) pair. Go's standard http2.Transport pools
+// connections solely by target host:port, ignoring dynamic Proxy functions;
+// isolating the Transport per (proxy, account) guarantees distinct proxies
+// actually dial their configured proxy and distinct accounts never share one
+// TLS/HTTP2 connection. The instance is part of the key because the UID alone
+// is only unique within one instance: accounts on different instances that
+// happen to share a UID must not share a Transport.
+func (f *Forwarder) clientFor(instance string, proxyURL *url.URL, cred config.AccountCredential) *http.Client {
+	proxyKey := ""
+	if proxyURL != nil {
+		proxyKey = proxyURL.String()
+	}
+	// Isolate by account for every credential, including token-only accounts
+	// whose target.Accounts are built from an API key. Relying on the UID
+	// alone would silently share one transport (and one HTTP/2 connection)
+	// across distinct token-only accounts.
+	acctKey := accountIdentity(cred)
+	if proxyKey == "" && acctKey == "" {
+		return f.client
+	}
+	// Key on stable account identity only: the token rotates during refresh
+	// while the UID stays constant, so putting a token fingerprint in the key
+	// would mint a new Transport per refresh, drop reusable HTTP/2 connections
+	// and churn the LRU cache.
+	key := instance + "|" + proxyKey + "|" + acctKey
+	now := time.Now()
+
+	f.scopedClientsMu.Lock()
+	defer f.scopedClientsMu.Unlock()
+	if f.scopedClients == nil {
+		f.scopedClients = make(map[string]*scopedClientEntry)
+	}
+	if entry, ok := f.scopedClients[key]; ok {
+		entry.lastUsed = now
+		return entry.client
+	}
+	if len(f.scopedClients) >= maxScopedClients {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, entry := range f.scopedClients {
+			if oldestKey == "" || entry.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			f.scopedClients[oldestKey].client.CloseIdleConnections()
+			delete(f.scopedClients, oldestKey)
+		}
+	}
+	client := f.newScopedClient(proxyURL)
+	f.scopedClients[key] = &scopedClientEntry{client: client, lastUsed: now}
+	return client
+}
+
+func (f *Forwarder) newScopedClient(proxyURL *url.URL) *http.Client {
+	proxyFn := http.ProxyFromEnvironment
+	if proxyURL != nil {
+		fixed := *proxyURL
+		proxyFn = http.ProxyURL(&fixed)
+	}
+	tr := &http.Transport{
+		Proxy:                 proxyFn,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ForceAttemptHTTP2:     true,
+		ResponseHeaderTimeout: f.timeout,
+		DialContext:           f.dialContext,
+	}
+	if baseTr, ok := f.client.Transport.(*http.Transport); ok && baseTr.TLSClientConfig != nil {
+		tr.TLSClientConfig = baseTr.TLSClientConfig.Clone()
+	}
+	return &http.Client{
+		Transport:     tr,
+		CheckRedirect: f.client.CheckRedirect,
+	}
+}
+
 func (f *Forwarder) sendAccountRequest(
 	ctx context.Context,
 	r *http.Request,
@@ -1008,16 +1115,17 @@ func (f *Forwarder) sendAccountRequest(
 	cred config.AccountCredential,
 	crossProtocol bool,
 ) (*http.Response, error) {
+	proxyURL := cred.EffectiveProxy(target.ProxyURL)
 	reqCtx := ctx
-	if proxyURL := cred.EffectiveProxy(target.ProxyURL); proxyURL != nil {
+	if proxyURL != nil {
 		reqCtx = netproxy.WithURL(reqCtx, proxyURL)
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create upstream account request: %w", err)
 	}
 	f.applyUpstreamHeaders(req, r, in, target, cred, crossProtocol)
-	return f.client.Do(req)
+	return f.clientFor(target.Instance, proxyURL, cred).Do(req)
 }
 
 func (f *Forwarder) selectAccounts(
@@ -1291,6 +1399,22 @@ func (f *Forwarder) applyUpstreamHeaders(
 			req.Header.Del("X-Device-Name")
 		}
 	}
+	if target.ConversationHeaders {
+		// These headers carry the conversation trace that the upstream relies on
+		// for correlation. A client-supplied value must not override the
+		// deterministic generation: always set them so a spoofed or stale value
+		// cannot break the trace.
+		seed := accountStickyKey(r, in, target)
+		if seed == "" {
+			seed = "req:" + in.RequestID
+		}
+		req.Header.Set("X-Conversation-ID", deterministicUUIDv4("conv:"+seed))
+		req.Header.Set("X-Conversation-Request-ID", newUUIDv4())
+		req.Header.Set("X-Conversation-Message-ID", newUUIDv4())
+		reqID := newUUIDv4()
+		req.Header.Set("X-Request-ID", reqID)
+		req.Header.Set("X-Root-Request-ID", reqID)
+	}
 	if target.SessionHeader != "" {
 		value, err := sessionHeaderValue(r, in, target)
 		if err != nil {
@@ -1304,6 +1428,28 @@ func (f *Forwarder) applyUpstreamHeaders(
 		}
 		req.Header.Set(target.SessionHeader, value)
 	}
+}
+
+func deterministicUUIDv4(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return formatUUIDv4(sum[:16])
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		sum := sha256.Sum256([]byte(strconv.FormatInt(time.Now().UnixNano(), 10)))
+		return formatUUIDv4(sum[:16])
+	}
+	return formatUUIDv4(b[:])
+}
+
+func formatUUIDv4(raw []byte) string {
+	var b [16]byte
+	copy(b[:], raw)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func copyRequestHeaders(dst, src http.Header) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -61,6 +62,7 @@ type workBuddyManager struct {
 	attempts   map[string]*workBuddyLoginAttempt
 	locks      map[int64]*sync.Mutex
 	verifying  map[string]bool
+	transport  *workBuddyScopedTransport
 	httpClient *http.Client
 	now        func() time.Time
 	ctx        context.Context
@@ -68,22 +70,115 @@ type workBuddyManager struct {
 	wg         sync.WaitGroup
 }
 
+const maxWorkBuddyScopedTransports = 64
+
+type workBuddyTransportEntry struct {
+	tr       *http.Transport
+	lastUsed time.Time
+}
+
+// workBuddyScopedTransport dispatches WorkBuddy control-plane requests to a
+// dedicated *http.Transport per (proxyURL, account) pair. Go's standard HTTP/2
+// ClientConnPool keys connections only by host:port and ignores dynamic Proxy
+// functions; isolating the Transport prevents different proxies and different
+// accounts from sharing one TLS/HTTP2 connection.
+type workBuddyScopedTransport struct {
+	mu      sync.Mutex
+	entries map[string]*workBuddyTransportEntry
+}
+
+func newWorkBuddyScopedTransport() *workBuddyScopedTransport {
+	return &workBuddyScopedTransport{
+		entries: make(map[string]*workBuddyTransportEntry),
+	}
+}
+
+func (t *workBuddyScopedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxyURL, _ := netproxy.FromContext(req.Context())
+	scope := strings.TrimSpace(req.Header.Get("X-User-Id"))
+	if scope == "" {
+		scope = strings.TrimSpace(req.Header.Get("X-Device-Id"))
+	}
+	if scope == "" {
+		scope = strings.TrimSpace(workbuddy.FingerprintFromContext(req.Context()).DeviceID)
+	}
+	return t.transportFor(proxyURL, scope).RoundTrip(req)
+}
+
+func (t *workBuddyScopedTransport) transportFor(proxyURL *url.URL, scope string) *http.Transport {
+	proxyKey := ""
+	if proxyURL != nil {
+		proxyKey = proxyURL.String()
+	}
+	key := proxyKey + "|" + scope
+	now := time.Now()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if entry, ok := t.entries[key]; ok {
+		entry.lastUsed = now
+		return entry.tr
+	}
+	if len(t.entries) >= maxWorkBuddyScopedTransports {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, entry := range t.entries {
+			if oldestKey == "" || entry.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			t.entries[oldestKey].tr.CloseIdleConnections()
+			delete(t.entries, oldestKey)
+		}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	proxyFn := http.ProxyFromEnvironment
+	useSafeProxyDial := false
+	if proxyURL != nil {
+		fixed := *proxyURL
+		proxyFn = http.ProxyURL(&fixed)
+		useSafeProxyDial = true
+	}
+	tr := &http.Transport{
+		Proxy:                 proxyFn,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ForceAttemptHTTP2:     true,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if useSafeProxyDial {
+				return netproxy.DialProxySafe(ctx, dialer, network, addr)
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	t.entries[key] = &workBuddyTransportEntry{tr: tr, lastUsed: now}
+	return tr
+}
+
+func (t *workBuddyScopedTransport) closeIdleConnections() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, entry := range t.entries {
+		entry.tr.CloseIdleConnections()
+	}
+}
+
 func newWorkBuddyManager() *workBuddyManager {
 	ctx, cancel := context.WithCancel(context.Background())
+	tr := newWorkBuddyScopedTransport()
 	return &workBuddyManager{
 		attempts:  make(map[string]*workBuddyLoginAttempt),
 		locks:     make(map[int64]*sync.Mutex),
 		verifying: make(map[string]bool),
+		transport: tr,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				Proxy:                 netproxy.ProxyFunc,
-				MaxIdleConns:          16,
-				IdleConnTimeout:       90 * time.Second,
-				ExpectContinueTimeout: time.Second,
-				ForceAttemptHTTP2:     true,
-				ResponseHeaderTimeout: 30 * time.Second,
-			},
+			Timeout:   30 * time.Second,
+			Transport: tr,
 		},
 		now:    time.Now,
 		ctx:    ctx,
@@ -114,11 +209,15 @@ func (m *workBuddyManager) spawn(fn func(context.Context)) {
 func (m *workBuddyManager) shutdown() {
 	m.mu.Lock()
 	cancel := m.cancel
+	tr := m.transport
 	if cancel != nil {
 		cancel()
 	}
 	m.mu.Unlock()
 	m.wg.Wait()
+	if tr != nil {
+		tr.closeIdleConnections()
+	}
 }
 
 func (m *workBuddyManager) instanceLock(id int64) *sync.Mutex {

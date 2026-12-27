@@ -371,9 +371,6 @@ func (s *Server) adminWorkBuddyPresetModels(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	if chosen == nil && len(accounts) > 0 {
-		chosen = &accounts[0]
-	}
 	if chosen == nil || chosen.AccessToken == "" {
 		view.Warning = joinWarnings(view.Warning, "WorkBuddy 尚未登录，请先在接入点卡片上登录账号")
 		writeJSON(w, http.StatusOK, view)
@@ -1037,17 +1034,15 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 		token, rerr := client.Refresh(ctx, account.RefreshToken)
 		if rerr != nil {
 			cancel()
-			s.log.Warn("refresh WorkBuddy account failed",
-				"instance", rec.Name, "uid", account.Account.UID,
-				"err", netproxy.SanitizeError(rerr, accountProxy))
+			sanitized := netproxy.SanitizeError(rerr, accountProxy)
 			if workbuddy.IsUnauthorized(rerr) {
 				account.SessionDead = true
 				account.SessionDeadAt = now.UTC().Format(time.RFC3339)
-				account.SessionDeadReason = compactWorkBuddyError(netproxy.SanitizeError(rerr, accountProxy))
+				account.SessionDeadReason = compactWorkBuddyError(sanitized)
 				changed = true
 			}
 			if firstErr == nil {
-				firstErr = rerr
+				firstErr = fmt.Errorf("refresh WorkBuddy account %s: %w", account.Account.UID, rerr)
 			}
 			continue
 		}
@@ -1102,8 +1097,8 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 
 // handleWorkBuddyAccountUnauthorized is invoked asynchronously by the data
 // plane when a multi-account request receives HTTP 401 from upstream.
-func (s *Server) handleWorkBuddyAccountUnauthorized(instanceName, uid string) {
-	if instanceName == "" || uid == "" {
+func (s *Server) handleWorkBuddyAccountUnauthorized(ctx context.Context, instanceName, uid string) {
+	if instanceName == "" || uid == "" || ctx.Err() != nil {
 		return
 	}
 	records, err := s.store.ListInstanceRecords()

@@ -936,9 +936,14 @@ func TestWorkBuddyPerAccountProxyUpdateAndLogin(t *testing.T) {
 	}
 
 	// Set per-account proxy with credentials; API view must mask password.
+	proxyURL := (&url.URL{
+		Scheme: "http",
+		User:   url.UserPassword("alice", proxyTestPassword()),
+		Host:   "127.0.0.1:7901",
+	}).String()
 	resp := adminRequest(t, http.MethodPut,
 		gw.URL+"/admin/api/instances/"+itoa(rec.ID)+"/workbuddy/accounts/u-1/proxy",
-		`{"proxy_url":"http://alice:secret-pass@127.0.0.1:7901"}`)
+		fmt.Sprintf(`{"proxy_url":%q}`, proxyURL))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)

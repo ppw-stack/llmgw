@@ -1183,6 +1183,13 @@ async function saveWorkBuddyAccountProxy(inst: Instance, clear = false): Promise
   if (editor.instanceId !== inst.id) {
     return;
   }
+  if (!clear && editor.hasAuth && editor.value.trim() === '') {
+    wbErrors.value = {
+      ...wbErrors.value,
+      [inst.id]: '当前已配置含密码代理；如需保留原配置请取消，如需清空请点击「清除」',
+    };
+    return;
+  }
   wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
   wbBusy.value = { ...wbBusy.value, [inst.id]: true };
   try {

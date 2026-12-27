@@ -587,7 +587,7 @@ func TestMultiAccountQuarantines401AndSkipsDeadAccounts(t *testing.T) {
 		}},
 	}
 	fw, targets := newForwarderForConfig(t, cfg)
-	fw.SetAccountUnauthorizedHook(func(instance, uid string) {
+	fw.SetAccountUnauthorizedHook(func(_ context.Context, instance, uid string) {
 		hookTriggered <- instance + ":" + uid
 	})
 	body := []byte(`{"model":"m","messages":[]}`)

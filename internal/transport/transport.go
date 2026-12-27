@@ -66,7 +66,7 @@ type Forwarder struct {
 	accountQuarantine accountQuarantineCache
 	// onAccountUnauthorized is an optional hook called asynchronously when a
 	// multi-account credential receives HTTP 401 from upstream.
-	onAccountUnauthorized atomic.Pointer[func(instance, uid string)]
+	onAccountUnauthorized atomic.Pointer[func(ctx context.Context, instance, uid string)]
 	// noResponses caches OpenAI-compatible instances that returned 404/405/501
 	// for /responses so subsequent Responses API calls translate directly to
 	// /chat/completions without repeating the probe.
@@ -84,7 +84,7 @@ func (f *Forwarder) SetAlertNotifier(n *alert.Notifier) { f.notifier = n }
 
 // SetAccountUnauthorizedHook registers a callback invoked asynchronously when
 // an account in a multi-account pool returns HTTP 401 from upstream.
-func (f *Forwarder) SetAccountUnauthorizedHook(fn func(instance, uid string)) {
+func (f *Forwarder) SetAccountUnauthorizedHook(fn func(ctx context.Context, instance, uid string)) {
 	if fn == nil {
 		f.onAccountUnauthorized.Store(nil)
 		return
@@ -991,7 +991,11 @@ func (f *Forwarder) notifyAccountUnauthorized(instance string, cred config.Accou
 		return
 	}
 	fn := *hook
-	go fn(instance, cred.UID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	go func() {
+		defer cancel()
+		fn(ctx, instance, cred.UID)
+	}()
 }
 
 func (f *Forwarder) sendAccountRequest(

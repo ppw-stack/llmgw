@@ -19,13 +19,20 @@ import (
 	"github.com/pw/llmgw/internal/store"
 )
 
+// Synthetic non-secret test placeholders used across account-pool tests.
+const (
+	testAccountTokenA = "test-placeholder-token-a"
+	testAccountTokenB = "test-placeholder-token-b"
+	testAccountTokenC = "test-placeholder-token-c"
+)
+
 func newMultiAccountForwarder(t *testing.T, upstreamURL string) (*Forwarder, []router.Target) {
 	t.Helper()
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:      "wb",
-			APIKey:    "key-a",
-			APIKeys:   []string{"key-a", "key-b"},
+			APIKey:    testAccountTokenA,
+			APIKeys:   []string{testAccountTokenA, testAccountTokenB},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstreamURL}},
 			Models:    []string{"upstream-m"},
 		}},
@@ -85,11 +92,11 @@ func TestMultiAccountIdentityHeaders(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:    "wb",
-			APIKey:  "key-a",
-			APIKeys: []string{"key-a", "key-b"},
+			APIKey:  testAccountTokenA,
+			APIKeys: []string{testAccountTokenA, testAccountTokenB},
 			Accounts: []config.AccountCredential{
-				{Token: "key-a", UID: "u-a", Domain: "www.workbuddy.cn"},
-				{Token: "key-b", UID: "u-b", EnterpriseID: "ent-b", Domain: "www.workbuddy.cn"},
+				{Token: testAccountTokenA, UID: "u-a", Domain: "www.workbuddy.cn"},
+				{Token: testAccountTokenB, UID: "u-b", EnterpriseID: "ent-b", Domain: "www.workbuddy.cn"},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -129,11 +136,11 @@ func TestMultiAccountIdentityHeaders(t *testing.T) {
 		t.Fatalf("upstream calls = %d", len(seen))
 	}
 	first, second := seen[0], seen[1]
-	if first.auth != "Bearer key-a" || first.user != "u-a" || first.domain != "www.workbuddy.cn" ||
+	if first.auth != "Bearer "+testAccountTokenA || first.user != "u-a" || first.domain != "www.workbuddy.cn" ||
 		first.enterprise != "" || first.tenant != "" {
 		t.Fatalf("first account headers = %+v", first)
 	}
-	if second.auth != "Bearer key-b" || second.user != "u-b" || second.domain != "www.workbuddy.cn" ||
+	if second.auth != "Bearer "+testAccountTokenB || second.user != "u-b" || second.domain != "www.workbuddy.cn" ||
 		second.enterprise != "ent-b" || second.tenant != "ent-b" {
 		t.Fatalf("second account headers = %+v", second)
 	}
@@ -154,7 +161,7 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 		fail := failSoonest
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer key-b" && fail {
+		if auth == "Bearer "+testAccountTokenB && fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 			return
@@ -166,12 +173,12 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:    "wb",
-			APIKey:  "key-a",
-			APIKeys: []string{"key-a", "key-b", "key-c"},
+			APIKey:  testAccountTokenA,
+			APIKeys: []string{testAccountTokenA, testAccountTokenB, testAccountTokenC},
 			Accounts: []config.AccountCredential{
-				{Token: "key-a", UID: "u-a", CreditsExpireAt: now.Add(48 * time.Hour)},
-				{Token: "key-b", UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
-				{Token: "key-c", UID: "u-c"},
+				{Token: testAccountTokenA, UID: "u-a", CreditsExpireAt: now.Add(48 * time.Hour)},
+				{Token: testAccountTokenB, UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
+				{Token: testAccountTokenC, UID: "u-c"},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -203,7 +210,7 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 		failSoonest = true
 	}
 	mu.Unlock()
-	if len(firstTwo) != 2 || firstTwo[0] != "Bearer key-b" || firstTwo[1] != "Bearer key-b" {
+	if len(firstTwo) != 2 || firstTwo[0] != "Bearer "+testAccountTokenB || firstTwo[1] != "Bearer "+testAccountTokenB {
 		t.Fatalf("requests did not prioritize the soonest-expiring account: %v", firstTwo)
 	}
 
@@ -222,8 +229,8 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 	mu.Lock()
 	final := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(final) != 4 || final[2] != "Bearer key-b" || final[3] != "Bearer key-a" {
-		t.Fatalf("fallback order = %v, want key-b then key-a", final)
+	if len(final) != 4 || final[2] != "Bearer "+testAccountTokenB || final[3] != "Bearer "+testAccountTokenA {
+		t.Fatalf("fallback order = %v, want %s then %s", final, testAccountTokenB, testAccountTokenA)
 	}
 }
 
@@ -242,7 +249,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 		fail := failA
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer key-a" && fail {
+		if auth == "Bearer "+testAccountTokenA && fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 			return
@@ -254,12 +261,12 @@ func TestMultiAccountStickySession(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:    "wb",
-			APIKey:  "key-a",
-			APIKeys: []string{"key-a", "key-b", "key-c"},
+			APIKey:  testAccountTokenA,
+			APIKeys: []string{testAccountTokenA, testAccountTokenB, testAccountTokenC},
 			Accounts: []config.AccountCredential{
-				{Token: "key-a", UID: "u-a", CreditsExpireAt: now.Add(2 * time.Hour)},
-				{Token: "key-b", UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
-				{Token: "key-c", UID: "u-c", CreditsExpireAt: now.Add(48 * time.Hour)},
+				{Token: testAccountTokenA, UID: "u-a", CreditsExpireAt: now.Add(2 * time.Hour)},
+				{Token: testAccountTokenB, UID: "u-b", CreditsExpireAt: now.Add(2 * time.Hour)},
+				{Token: testAccountTokenC, UID: "u-c", CreditsExpireAt: now.Add(48 * time.Hour)},
 			},
 			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
 			Models:    []string{"upstream-m"},
@@ -293,7 +300,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 	mu.Lock()
 	firstTwo := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(firstTwo) != 2 || firstTwo[0] != firstTwo[1] || firstTwo[0] != "Bearer key-a" {
+	if len(firstTwo) != 2 || firstTwo[0] != firstTwo[1] || firstTwo[0] != "Bearer "+testAccountTokenA {
 		t.Fatalf("sticky session did not keep one account: %v", firstTwo)
 	}
 
@@ -308,7 +315,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 	mu.Lock()
 	afterFail := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(afterFail) != 4 || afterFail[2] != "Bearer key-a" || afterFail[3] != "Bearer key-b" {
+	if len(afterFail) != 4 || afterFail[2] != "Bearer "+testAccountTokenA || afterFail[3] != "Bearer "+testAccountTokenB {
 		t.Fatalf("fallback attempt sequence = %v", afterFail)
 	}
 	mu.Lock()
@@ -320,7 +327,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 	mu.Lock()
 	final := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(final) != 5 || final[4] != "Bearer key-b" {
+	if len(final) != 5 || final[4] != "Bearer "+testAccountTokenB {
 		t.Fatalf("session did not re-pin to fallback account: %v", final)
 	}
 }
@@ -366,7 +373,12 @@ func TestMultiAccountRoundRobin(t *testing.T) {
 	if len(seen) != 4 {
 		t.Fatalf("upstream calls = %d", len(seen))
 	}
-	want := []string{"Bearer key-a", "Bearer key-b", "Bearer key-a", "Bearer key-b"}
+	want := []string{
+		"Bearer " + testAccountTokenA,
+		"Bearer " + testAccountTokenB,
+		"Bearer " + testAccountTokenA,
+		"Bearer " + testAccountTokenB,
+	}
 	for i, got := range seen {
 		if got != want[i] {
 			t.Fatalf("call %d auth = %q, want %q (all=%v)", i, got, want[i], seen)
@@ -386,7 +398,7 @@ func TestMultiAccountFallsBackToNextAccount(t *testing.T) {
 		seen = append(seen, auth)
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer key-a" {
+		if auth == "Bearer "+testAccountTokenA {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error":{"message":"account a expired"}}`)
 			return
@@ -411,7 +423,7 @@ func TestMultiAccountFallsBackToNextAccount(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seen) != 2 || seen[0] != "Bearer key-a" || seen[1] != "Bearer key-b" {
+	if len(seen) != 2 || seen[0] != "Bearer "+testAccountTokenA || seen[1] != "Bearer "+testAccountTokenB {
 		t.Fatalf("authorizations = %v", seen)
 	}
 	if strings.Contains(rec.Body.String(), "expired") {

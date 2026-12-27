@@ -59,10 +59,14 @@ func (c QuotaCredential) Empty() bool {
 // AccountCredential is one per-account credential of a multi-account upstream:
 // the access token plus the account identity used to fill upstream headers.
 type AccountCredential struct {
-	Token        string
-	UID          string
+	// Token is the bearer token used for this account's upstream requests.
+	Token string
+	// UID is the upstream user identifier for this account.
+	UID string
+	// EnterpriseID is the optional enterprise identifier for this account.
 	EnterpriseID string
-	Domain       string
+	// Domain is the upstream account domain sent in identity headers.
+	Domain string
 	// CreditsExpireAt is the earliest expiry among this account's remaining
 	// credit packages. Zero means unknown/no expiring package.
 	CreditsExpireAt time.Time

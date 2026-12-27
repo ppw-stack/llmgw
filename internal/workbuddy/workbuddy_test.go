@@ -69,10 +69,10 @@ func TestLoginFlow(t *testing.T) {
 				return
 			}
 			_, _ = io.WriteString(w, `{"code":0,"data":{
-				"accessToken":"at-1","refreshToken":"rt-1","tokenType":"Bearer",
-				"expiresIn":3600,"refreshExpiresIn":7200,"domain":"www.workbuddy.cn","sessionState":"ss-1"}}`)
+				"accessToken":"test-access-token","refreshToken":"test-refresh-token","tokenType":"Bearer",
+				"expiresIn":3600,"refreshExpiresIn":7200,"domain":"www.workbuddy.cn","sessionState":"test-session-state"}}`)
 		case "/v2/plugin/account":
-			if r.Header.Get("Authorization") != "Bearer at-1" {
+			if r.Header.Get("Authorization") != "Bearer test-access-token" {
 				t.Errorf("account Authorization = %q", r.Header.Get("Authorization"))
 			}
 			if accountPolls.Add(1) == 1 {
@@ -132,7 +132,7 @@ func TestLoginFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if token.AccessToken != "at-1" || token.RefreshToken != "rt-1" {
+	if token.AccessToken != "test-access-token" || token.RefreshToken != "test-refresh-token" {
 		t.Fatalf("token = %+v", token)
 	}
 	if tokenPolls.Load() != 2 {
@@ -710,7 +710,7 @@ func TestCreditPackages(t *testing.T) {
 		case "/billing/meter/get-user-resource-paid-packages":
 			_, _ = io.WriteString(w, `{"code":0,"data":{"Accounts":[]}}`)
 		case "/billing/meter/get-user-resource-free-packages":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{"Accounts": []map[string]any{
 					{
@@ -738,7 +738,9 @@ func TestCreditPackages(t *testing.T) {
 						"CycleEndTime": "2099-01-01 10:00:00", "DeductionEndTime": near,
 					},
 				}},
-			})
+			}); err != nil {
+				t.Errorf("encode free packages: %v", err)
+			}
 		default:
 			http.NotFound(w, r)
 		}

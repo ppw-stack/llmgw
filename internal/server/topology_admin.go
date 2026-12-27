@@ -751,10 +751,16 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 	s.audit(r, id.Username, "instance.create", instance.Name, "success")
 	if autoCheckin {
-		go s.checkinWorkBuddyInstance(context.Background(), rec.ID)
+		instanceID := rec.ID
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.checkinWorkBuddyInstance(ctx, instanceID)
+		})
 	}
 	if autoTravel {
-		go s.autoTravelWorkBuddyInstance(context.Background(), rec.ID)
+		instanceID := rec.ID
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.autoTravelWorkBuddyInstance(ctx, instanceID)
+		})
 	}
 	writeJSON(w, http.StatusCreated, s.instanceView(r, *rec))
 }
@@ -937,10 +943,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	s.magpieWeb.delete(instanceID)
 	s.audit(r, id.Username, "instance.update", instance.Name, "success")
 	if autoCheckin {
-		go s.checkinWorkBuddyInstance(context.Background(), instanceID)
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.checkinWorkBuddyInstance(ctx, instanceID)
+		})
 	}
 	if autoTravel {
-		go s.autoTravelWorkBuddyInstance(context.Background(), instanceID)
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.autoTravelWorkBuddyInstance(ctx, instanceID)
+		})
 	}
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,

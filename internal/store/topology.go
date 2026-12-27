@@ -264,9 +264,13 @@ func (s *Store) UpdateInstance(id int64, spec InstanceSpec) error {
 		boolInt(spec.WorkBuddyAutoTravel),
 		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
 	if err != nil {
-		return err
+		return fmt.Errorf("update instance %d: %w", id, err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read updated instance count for %d: %w", id, err)
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -278,9 +282,13 @@ func (s *Store) SetInstanceWorkBuddyAuth(id int64, encrypted string) error {
 	res, err := s.db.Exec(`UPDATE instances SET workbuddy_auth_enc=?, updated_at=? WHERE id=?`,
 		encrypted, nowStamp(), id)
 	if err != nil {
-		return err
+		return fmt.Errorf("update WorkBuddy auth for instance %d: %w", id, err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read WorkBuddy auth update count for %d: %w", id, err)
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -503,7 +511,7 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 			}
 			accounts, err := workbuddy.DecodeStoredAccounts(plain)
 			if err != nil {
-				return nil, nil, fmt.Errorf("instance %q: %w", rec.Name, err)
+				return nil, nil, fmt.Errorf("instance %q: decode WorkBuddy auth: %w", rec.Name, err)
 			}
 			for _, auth := range accounts {
 				if auth.AccessToken != "" {

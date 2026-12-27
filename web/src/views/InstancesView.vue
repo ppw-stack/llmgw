@@ -1108,6 +1108,18 @@ async function pollWorkBuddyStatus(id: number): Promise<void> {
   }
 }
 
+function isTrustedWorkBuddyAuthUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn');
+  } catch {
+    return false;
+  }
+}
+
 async function startWorkBuddyLogin(inst: Instance): Promise<void> {
   wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
   wbStarting.value = { ...wbStarting.value, [inst.id]: true };
@@ -1636,7 +1648,7 @@ onUnmounted(() => {
           >
             <template v-if="login.status === 'pending'">
               <a
-                v-if="login.auth_url"
+                v-if="isTrustedWorkBuddyAuthUrl(login.auth_url)"
                 class="btn ghost sm"
                 :href="login.auth_url"
                 target="_blank"

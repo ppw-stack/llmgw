@@ -47,17 +47,25 @@ type workBuddyLoginAttempt struct {
 	cancel      context.CancelFunc
 }
 
-// workBuddyManager tracks pending login attempts and the per-instance locks
-// that serialize token refreshes.
+// workBuddyAutomationTimeout bounds a single background check-in or travel
+// pass kicked off after creating or updating an instance.
+const workBuddyAutomationTimeout = 2 * time.Minute
+
+// workBuddyManager tracks pending login attempts, the per-instance locks that
+// serialize token refreshes, and background automation tasks.
 type workBuddyManager struct {
 	mu         sync.Mutex
 	attempts   map[string]*workBuddyLoginAttempt
 	locks      map[int64]*sync.Mutex
 	httpClient *http.Client
 	now        func() time.Time
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 func newWorkBuddyManager() *workBuddyManager {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &workBuddyManager{
 		attempts: make(map[string]*workBuddyLoginAttempt),
 		locks:    make(map[int64]*sync.Mutex),
@@ -72,8 +80,40 @@ func newWorkBuddyManager() *workBuddyManager {
 				ResponseHeaderTimeout: 30 * time.Second,
 			},
 		},
-		now: time.Now,
+		now:    time.Now,
+		ctx:    ctx,
+		cancel: cancel,
 	}
+}
+
+// spawn runs a bounded background task tied to the manager's lifecycle so
+// server shutdown can cancel it and wait for it to finish.
+func (m *workBuddyManager) spawn(fn func(context.Context)) {
+	m.mu.Lock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	base := m.ctx
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		ctx, cancel := context.WithTimeout(base, workBuddyAutomationTimeout)
+		defer cancel()
+		fn(ctx)
+	}()
+}
+
+// shutdown cancels all spawned automation tasks and waits for them to exit.
+func (m *workBuddyManager) shutdown() {
+	m.mu.Lock()
+	cancel := m.cancel
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.wg.Wait()
 }
 
 func (m *workBuddyManager) instanceLock(id int64) *sync.Mutex {
@@ -898,6 +938,7 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 // StartWorkBuddyRefresh periodically refreshes WorkBuddy tokens that are close
 // to expiry. It blocks until ctx is done, mirroring StartQuotaRefresh.
 func (s *Server) StartWorkBuddyRefresh(ctx context.Context) {
+	defer s.workbuddy.shutdown()
 	s.refreshWorkBuddyOnce(ctx)
 	ticker := time.NewTicker(workBuddyRefreshInterval)
 	defer ticker.Stop()
@@ -1140,7 +1181,7 @@ func (s *Server) autoTravelWorkBuddyInstance(parent context.Context, instanceID 
 			location = pickWorkBuddyTravelLocation(cfg, s.workbuddy.now())
 			if location == nil {
 				s.log.Warn("WorkBuddy auto travel: no available location", "instance", rec.Name)
-				break
+				continue
 			}
 		}
 		ctx, cancel = context.WithTimeout(s.workBuddyContext(parent, *rec), 20*time.Second)

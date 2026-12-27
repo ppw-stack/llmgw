@@ -278,6 +278,8 @@ func DecodeStoredAuth(raw string) (StoredAuth, error) {
 // StoredAuthBundleVersion is the version of the multi-account stored form.
 const StoredAuthBundleVersion = 2
 
+// storedAuthBundle wraps the versioned multi-account payload stored in the
+// encrypted WorkBuddy auth column.
 type storedAuthBundle struct {
 	Version  int          `json:"version"`
 	Accounts []StoredAuth `json:"accounts"`
@@ -913,11 +915,15 @@ func (c *Client) Credits(ctx context.Context, accessToken, uid, enterpriseID, do
 	}
 	var packages []map[string]json.RawMessage
 	if rawPackages, ok := raw["Packages"]; ok {
-		_ = json.Unmarshal(rawPackages, &packages)
+		if err := json.Unmarshal(rawPackages, &packages); err != nil {
+			return nil, fmt.Errorf("decode WorkBuddy credit packages: %w", err)
+		}
 	}
 	if len(packages) == 0 {
 		if rawPackages, ok := raw["packages"]; ok {
-			_ = json.Unmarshal(rawPackages, &packages)
+			if err := json.Unmarshal(rawPackages, &packages); err != nil {
+				return nil, fmt.Errorf("decode WorkBuddy credit packages: %w", err)
+			}
 		}
 	}
 	var total, remaining, used int64

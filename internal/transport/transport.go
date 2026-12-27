@@ -71,7 +71,9 @@ type Forwarder struct {
 	// scopedClients holds per-(proxy, account) HTTP clients with dedicated
 	// Transports so Go's HTTP/2 ClientConnPool (which keys only by host:port)
 	// never multiplexes different proxies or different upstream accounts onto
-	// the same TCP/TLS/HTTP2 connection.
+	// the same TCP/TLS/HTTP2 connection. All access to the map is guarded by
+	// scopedClientsMu; both fields are instance-scoped and share the Forwarder's
+	// lifecycle (entries are never closed, they are evicted by LRU).
 	scopedClientsMu sync.Mutex
 	scopedClients   map[string]*scopedClientEntry
 	// noResponses caches OpenAI-compatible instances that returned 404/405/501
@@ -497,7 +499,8 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 		}
 		f.log.Warn("upstream request failed",
 			"request_id", in.RequestID, "instance", target.Instance,
-			"endpoint", target.Endpoint, "err", netproxy.SanitizeError(lastErr, credUsed.EffectiveProxy(target.ProxyURL)), "class", code)
+			"endpoint", target.Endpoint, "deadline", upstreamDeadline(ctx),
+			"err", netproxy.SanitizeError(lastErr, credUsed.EffectiveProxy(target.ProxyURL)), "class", code)
 		observ.UpstreamErrors.WithLabelValues(target.Instance, code).Inc()
 		f.record(in, target, status, start, 0, usageAcc{estimated: true}, code)
 		f.recordFailureAndAlert(target, code, status)
@@ -729,6 +732,15 @@ func upstreamURL(t router.Target, endpoint string) string {
 	default:
 		return t.BaseURL + "/chat/completions"
 	}
+}
+
+// upstreamDeadline returns the request's deadline for audit logs, or an empty
+// string when the caller did not bound the request with context.WithTimeout.
+func upstreamDeadline(ctx context.Context) string {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline.UTC().Format(time.RFC3339Nano)
+	}
+	return ""
 }
 
 // targetAccounts returns every credential the forwarder may use for one

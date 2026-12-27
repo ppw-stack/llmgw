@@ -265,7 +265,8 @@ func (f *Forwarder) attemptTranslated(
 		}
 		f.log.Warn("upstream translated request failed",
 			"request_id", in.RequestID, "instance", target.Instance,
-			"endpoint", target.Endpoint, "err", netproxy.SanitizeError(lastErr, credUsed.EffectiveProxy(target.ProxyURL)), "class", code)
+			"endpoint", target.Endpoint, "deadline", upstreamDeadline(ctx),
+			"err", netproxy.SanitizeError(lastErr, credUsed.EffectiveProxy(target.ProxyURL)), "class", code)
 		observ.UpstreamErrors.WithLabelValues(target.Instance, code).Inc()
 		f.record(in, target, status, start, 0, usageAcc{estimated: true}, code)
 		f.recordFailureAndAlert(target, code, status)

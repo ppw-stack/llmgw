@@ -694,7 +694,13 @@ func TestMultiAccountHTTP2PerProxyIsolation(t *testing.T) {
 	defer upstream.Close()
 
 	makeConnectProxy := func() (*httptest.Server, *atomic.Int32) {
-		var tunnels atomic.Int32
+		var (
+			tunnels atomic.Int32
+			connsMu sync.Mutex
+			conns   []net.Conn
+			closed  bool
+			wg      sync.WaitGroup
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect {
 				http.Error(w, "connect only", http.StatusMethodNotAllowed)
@@ -717,25 +723,48 @@ func TestMultiAccountHTTP2PerProxyIsolation(t *testing.T) {
 				dst.Close()
 				return
 			}
+			connsMu.Lock()
+			if closed {
+				connsMu.Unlock()
+				dst.Close()
+				clientConn.Close()
+				return
+			}
+			conns = append(conns, dst, clientConn)
+			wg.Add(2)
+			connsMu.Unlock()
 			_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 			go func() {
+				defer wg.Done()
 				defer dst.Close()
 				defer clientConn.Close()
 				_, _ = io.Copy(dst, clientConn)
 			}()
 			go func() {
+				defer wg.Done()
 				defer dst.Close()
 				defer clientConn.Close()
 				_, _ = io.Copy(clientConn, dst)
 			}()
 		}))
+		t.Cleanup(func() {
+			// Mark the proxy closed under the same lock that guards wg.Add so no
+			// CONNECT handler can start copy goroutines after wg.Wait begins, then
+			// close both ends of every hijacked tunnel so they unblock and exit.
+			connsMu.Lock()
+			closed = true
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			connsMu.Unlock()
+			srv.Close()
+			wg.Wait()
+		})
 		return srv, &tunnels
 	}
 
 	proxyA, tunnelsA := makeConnectProxy()
-	defer proxyA.Close()
 	proxyB, tunnelsB := makeConnectProxy()
-	defer proxyB.Close()
 
 	cfg := &config.Config{
 		Instances: []config.Instance{{

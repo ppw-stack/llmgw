@@ -480,7 +480,7 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	client := *s.connectivityTestClient()
 	client.CheckRedirect = nil
 	defer client.CloseIdleConnections()
-	models, err := discovery.Fetch(ctx, &client, endpoint, protocol, apiKey)
+	models, err := discovery.FetchWithHeaders(ctx, &client, endpoint, protocol, apiKey, pr.Headers)
 	if err != nil {
 		s.log.Warn("query preset model list", "method", r.Method, "path", r.URL.Path,
 			"request_id", requestID(r), "preset", pr.ID, "err", netproxy.SanitizeError(err, proxyURL))

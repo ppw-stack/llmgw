@@ -198,11 +198,41 @@ func TestWorkBuddyPreset(t *testing.T) {
 	if len(p.ModelMultipliers) < 20 {
 		t.Errorf("workbuddy multipliers = %d entries", len(p.ModelMultipliers))
 	}
+	if !p.StripClientHeaders {
+		t.Error("workbuddy preset must strip third-party client fingerprint headers")
+	}
+	for k, want := range map[string]string{
+		"User-Agent":          WorkBuddyChatUserAgent,
+		"X-IDE-Type":          "WorkBuddy",
+		"X-IDE-Name":          "WorkBuddy",
+		"X-IDE-Version":       WorkBuddyClientVersion,
+		"X-Product":           "SaaS",
+		"X-Private-Data":      "true",
+		"X-Requested-With":    "XMLHttpRequest",
+		"X-Codebuddy-Request": "1",
+	} {
+		if got := p.Headers[k]; got != want {
+			t.Errorf("workbuddy header %q = %q, want %q", k, got, want)
+		}
+	}
 	// Returned copies must not leak mutations into the catalog.
 	p.ModelMultipliers["hy4.1-flash"] = "9.99"
+	p.Headers["User-Agent"] = "mutated"
 	again, ok := Lookup("workbuddy")
 	if !ok || again.ModelMultipliers["hy4.1-flash"] != "0.00" {
 		t.Fatalf("workbuddy preset catalog was mutated: %v", again.ModelMultipliers["hy4.1-flash"])
+	}
+	if again.Headers["User-Agent"] != WorkBuddyChatUserAgent {
+		t.Fatalf("workbuddy preset headers were mutated: %q", again.Headers["User-Agent"])
+	}
+	// Other presets stay untouched until opted in explicitly.
+	for _, other := range All() {
+		if other.ID == "workbuddy" {
+			continue
+		}
+		if len(other.Headers) > 0 || other.StripClientHeaders {
+			t.Errorf("preset %q unexpectedly sets fixed headers/strip policy", other.ID)
+		}
 	}
 }
 

@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pw/llmgw/internal/preset"
 )
 
 const (
@@ -456,6 +458,9 @@ func (c *Client) requestURL(ctx context.Context, method, target string, body any
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range preset.WorkBuddyControlHeaders() {
+		req.Header.Set(k, v)
 	}
 	req.Header.Set("X-Domain", domainOf(c.Endpoints.Origin))
 	req.Header.Set("X-Custom-Channel-Id", "unknown")

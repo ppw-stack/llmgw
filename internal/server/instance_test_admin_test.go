@@ -159,6 +159,33 @@ func TestProbeEndpointKeepsHTTPStatusOnReadError(t *testing.T) {
 	}
 }
 
+func TestProbeEndpointAppliesPresetHeadersAndPreservesAuth(t *testing.T) {
+	t.Parallel()
+	var got http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	res := probeEndpoint(context.Background(), upstream.Client(),
+		config.Endpoint{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL},
+		"real-key", nil, true, map[string]string{
+			"User-Agent":    "WorkBuddy/5.13.2 WorkBuddy/5.13.2",
+			"X-IDE-Type":    "WorkBuddy",
+			"Authorization": "Bearer should-be-overridden",
+		})
+	if !res.OK {
+		t.Fatalf("probe failed: %+v", res)
+	}
+	if got.Get("User-Agent") != "WorkBuddy/5.13.2 WorkBuddy/5.13.2" ||
+		got.Get("X-IDE-Type") != "WorkBuddy" ||
+		got.Get("Authorization") != "Bearer real-key" {
+		t.Fatalf("unexpected probe headers: %v", got)
+	}
+}
+
 func TestDraftConnectivityTestRejectsPrivateWithoutOptIn(t *testing.T) {
 	t.Parallel()
 	gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"}, nil)

@@ -3,7 +3,6 @@ package transport
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -197,54 +196,7 @@ func (f *Forwarder) attemptTranslated(
 		if err != nil {
 			return nil, err
 		}
-		copyRequestHeaders(req.Header, r.Header)
-		if crossProtocol {
-			// Strip protocol-specific headers that belong only to the ingress protocol.
-			req.Header.Del("Anthropic-Beta")
-			req.Header.Del("Anthropic-Dangerous-Direct-Browser-Access")
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Del("Authorization")
-		req.Header.Del("X-Api-Key")
-		req.Header.Del("Anthropic-Version")
-		if target.Protocol == config.ProtocolAnthropic {
-			version := target.Version
-			if version == "" {
-				version = config.DefaultAnthropicVersion
-			}
-			req.Header.Set("anthropic-version", version)
-			if cred.Token != "" {
-				req.Header.Set("x-api-key", cred.Token)
-			}
-		} else if cred.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+cred.Token)
-		}
-		if cred.UID != "" {
-			req.Header.Set("X-User-Id", cred.UID)
-			req.Header.Del("X-Department-Info")
-			if cred.EnterpriseID != "" {
-				req.Header.Set("X-Enterprise-Id", cred.EnterpriseID)
-				req.Header.Set("X-Tenant-Id", cred.EnterpriseID)
-			} else {
-				req.Header.Del("X-Enterprise-Id")
-				req.Header.Del("X-Tenant-Id")
-			}
-			if cred.Domain != "" {
-				req.Header.Set("X-Domain", cred.Domain)
-			} else {
-				req.Header.Del("X-Domain")
-			}
-		}
-		if target.SessionHeader != "" {
-			value, err := sessionHeaderValue(r, in, target)
-			if err != nil {
-				f.log.Warn("derive upstream session header failed; falling back to a per-request value",
-					"method", r.Method, "path", r.URL.Path,
-					"request_id", in.RequestID, "instance", target.Instance, "err", err)
-				value = "ses_" + hex.EncodeToString(byteSeed("request:"+in.RequestID))
-			}
-			req.Header.Set(target.SessionHeader, value)
-		}
+		f.applyUpstreamHeaders(req, r, in, target, cred, crossProtocol)
 		return f.client.Do(req)
 	}
 

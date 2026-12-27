@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pw/llmgw/internal/preset"
 )
 
 func TestEndpointsFor(t *testing.T) {
@@ -387,7 +389,13 @@ func TestCheckin(t *testing.T) {
 		gotHeaders.Get("X-User-Id") != "u-1" ||
 		gotHeaders.Get("X-Enterprise-Id") != "ent-1" ||
 		gotHeaders.Get("X-Tenant-Id") != "ent-1" ||
-		gotHeaders.Get("X-Domain") != "www.workbuddy.cn" {
+		gotHeaders.Get("X-Domain") != "www.workbuddy.cn" ||
+		gotHeaders.Get("User-Agent") != preset.WorkBuddyUserAgent ||
+		gotHeaders.Get("X-IDE-Type") != "WorkBuddy" ||
+		gotHeaders.Get("X-IDE-Name") != "WorkBuddy" ||
+		gotHeaders.Get("X-IDE-Version") != preset.WorkBuddyClientVersion ||
+		gotHeaders.Get("X-Product") != "SaaS" ||
+		gotHeaders.Get("X-Private-Data") != "true" {
 		t.Fatalf("headers = %v", gotHeaders)
 	}
 	if strings.TrimSpace(gotBody) != "{}" {

@@ -5,11 +5,13 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -662,5 +664,133 @@ func TestMultiAccountQuarantines401AndSkipsDeadAccounts(t *testing.T) {
 	mu.Unlock()
 	if finalCount != 3 {
 		t.Fatalf("all-dead request should not hit upstream; seen=%v", seenUIDs)
+	}
+}
+
+// TestMultiAccountHTTP2PerProxyIsolation reproduces Go's standard http2
+// ClientConnPool bug where a single shared http.Transport keys HTTP/2
+// connections only by host:port and ignores dynamic per-request ProxyFunc.
+// With scoped per-(proxy, account) transports, two accounts talking to the
+// same HTTPS/HTTP2 upstream through two different CONNECT proxies must each
+// dial their own proxy and never share a TCP/TLS/HTTP2 connection.
+func TestMultiAccountHTTP2PerProxyIsolation(t *testing.T) {
+	t.Parallel()
+	var (
+		mu          sync.Mutex
+		seenProtos  = map[string]int{}
+		seenRemotes = map[string]string{}
+	)
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid := r.Header.Get("X-User-Id")
+		mu.Lock()
+		seenProtos[uid] = r.ProtoMajor
+		seenRemotes[uid] = r.RemoteAddr
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[]}`)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	makeConnectProxy := func() (*httptest.Server, *atomic.Int32) {
+		var tunnels atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "connect only", http.StatusMethodNotAllowed)
+				return
+			}
+			tunnels.Add(1)
+			dst, err := net.DialTimeout("tcp", r.Host, 5*time.Second)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				dst.Close()
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			clientConn, _, err := hj.Hijack()
+			if err != nil {
+				dst.Close()
+				return
+			}
+			_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+			go func() {
+				defer dst.Close()
+				defer clientConn.Close()
+				_, _ = io.Copy(dst, clientConn)
+			}()
+			go func() {
+				defer dst.Close()
+				defer clientConn.Close()
+				_, _ = io.Copy(clientConn, dst)
+			}()
+		}))
+		return srv, &tunnels
+	}
+
+	proxyA, tunnelsA := makeConnectProxy()
+	defer proxyA.Close()
+	proxyB, tunnelsB := makeConnectProxy()
+	defer proxyB.Close()
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:   "wb",
+			APIKey: testAccountTokenA,
+			Accounts: []config.AccountCredential{
+				{Token: testAccountTokenA, UID: "u-a", ProxyURL: proxyA.URL},
+				{Token: testAccountTokenB, UID: "u-b", ProxyURL: proxyB.URL},
+			},
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
+			Models:    []string{"upstream-m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "wb", Upstream: "upstream-m"}},
+		}},
+	}
+	fw, targets := newForwarderForConfig(t, cfg)
+	// Trust the httptest TLS server's self-signed cert on the base transport;
+	// scoped transports must inherit this TLSClientConfig.
+	upTr := upstream.Client().Transport.(*http.Transport)
+	fw.client.Transport.(*http.Transport).TLSClientConfig = upTr.TLSClientConfig.Clone()
+
+	body := []byte(`{"model":"m","messages":[]}`)
+	// Call 1 (conv-a) -> u-a via proxyA (opens H2 conn).
+	// Call 2 (conv-b) -> u-b via proxyB (must NOT reuse proxyA's open H2 conn!).
+	// Call 3 (conv-a) -> u-a via proxyA (reuses u-a's existing H2 conn).
+	for i, sid := range []string{"conv-a", "conv-b", "conv-a"} {
+		req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(body))
+		req.Header.Set("X-Session-Id", sid)
+		rec := httptest.NewRecorder()
+		fw.Forward(rec, req, Request{
+			Protocol:  config.ProtocolOpenAI,
+			Meta:      ingress.Meta{Model: "m", RawBody: body},
+			Targets:   targets,
+			APIKeyID:  1,
+			RequestID: "h2-req-" + sid,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d status = %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	if got := tunnelsA.Load(); got != 1 {
+		t.Fatalf("proxyA CONNECT tunnels = %d, want 1", got)
+	}
+	if got := tunnelsB.Load(); got != 1 {
+		t.Fatalf("proxyB CONNECT tunnels = %d, want 1 (account B must not share account A's HTTP/2 conn)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seenProtos["u-a"] != 2 || seenProtos["u-b"] != 2 {
+		t.Fatalf("protocols = %v, want HTTP/2 for both accounts", seenProtos)
+	}
+	if seenRemotes["u-a"] == "" || seenRemotes["u-b"] == "" || seenRemotes["u-a"] == seenRemotes["u-b"] {
+		t.Fatalf("accounts shared remote TCP connection: %v", seenRemotes)
 	}
 }

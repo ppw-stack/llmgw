@@ -1060,3 +1060,35 @@ func TestWorkBuddyUnauthorizedMarksSessionDeadAndSkipsBackground(t *testing.T) {
 		t.Fatalf("travel status calls = %d, want 2 (only u-2)", fake.travelStatusCalls.Load())
 	}
 }
+
+func TestWorkBuddyScopedTransportIsolatesPerProxyAndAccount(t *testing.T) {
+	t.Parallel()
+	tr := newWorkBuddyScopedTransport()
+	defer tr.closeIdleConnections()
+
+	p1, err := url.Parse("http://127.0.0.1:7901")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := url.Parse("http://127.0.0.1:7902")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tA1 := tr.transportFor(p1, "u-1")
+	tA2 := tr.transportFor(p1, "u-1")
+	tB := tr.transportFor(p2, "u-2")
+	tC := tr.transportFor(p1, "u-2")
+	tDirect1 := tr.transportFor(nil, "u-1")
+	tDirect2 := tr.transportFor(nil, "u-2")
+
+	if tA1 != tA2 {
+		t.Fatal("same (proxy, account) should reuse its transport")
+	}
+	if tA1 == tB || tA1 == tC || tB == tC {
+		t.Fatal("distinct proxies or accounts must not share an HTTP/2 transport")
+	}
+	if tDirect1 == tDirect2 {
+		t.Fatal("distinct direct accounts must not share an HTTP/2 transport")
+	}
+}

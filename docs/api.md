@@ -160,6 +160,7 @@ GET /admin/api/provider-presets
 |---|---|---|---|
 | `opencode-go` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `https://opencode.ai/inference/go/anthropic` |
 | `ark-coding-plan-cn` | 火山方舟（Coding Plan） | `https://ark.cn-beijing.volces.com/api/coding/v3` | `https://ark.cn-beijing.volces.com/api/coding` |
+| `workbuddy` | WorkBuddy | `https://www.workbuddy.cn/v2` | — |
 | `magpie` | Magpie（自托管） | `http://127.0.0.1:3425/v1` | `http://127.0.0.1:3425` |
 
 `magpie` 是自托管预设，与其它内置端点不同：`openai_base_url` / `anthropic_base_url`
@@ -176,6 +177,7 @@ OpenCode Go 与 MiniMax 编码套餐直接用上游 Key 查额度；火山方舟
 
 - `opencode-go`：上游强制要求每个请求带 `x-opencode-session`，缺失直接返回 `400 MissingSessionID`。网关原样透传客户端请求头，Claude Code / Codex / ZCode / Pi / Hermes 这类自带会话头的客户端可直接使用；裸 SDK 客户端需要自己带上这个头，值必须在同一对话内保持稳定。
 - `ark-coding-plan-cn`：只有 `/api/coding` 系列的地址才扣套餐额度，`/api/v3` 不扣额度而是另外计费；套餐额度也只在编程 / Agent 类工具中生效。
+- `workbuddy`：WorkBuddy 产品网关只有 OpenAI 聊天入口，路径是 `/v2/chat/completions`，所以预设的 OpenAI Base URL 以 `/v2` 结尾；没有 Anthropic 入口。**上游只接受流式请求**（`stream: true`；非流式请求会返回业务码 `11101`）。可以填桌面端登录态的 Bearer access token，也可以留空改走下方登录接口；账号池生效后网关会按所选账号注入 `X-User-Id`、`X-Domain`、`X-Enterprise-Id` / `X-Tenant-Id`。预设建议模型名为 WorkBuddy 官方模型 ID（`hy4.1-flash`、`deepseek-v4.1-flash`、`glm-5.3-flash`、`kimi-k3.1-pro`，来自 WorkBuddy 产品配置；查询 `/v2/models` 不可用时按预设建议或手填）。该预设在 `provider-presets` 响应中附带 `model_multipliers`（各官方模型 ID 对应的 credits 倍率，如 `hy4.1-flash: "0.00"`、`kimi-k3.1-pro: "0.97"`），控制台据此展示倍率参考。
 
 `models` 是该预设的建议模型名，可以在创建接入点时改。OpenCode Go 走 `/responses` 与 Google 端点的模型（GPT、Grok、Muse Spark、Gemini）不在建议列表里——本网关只提供 chat/completions 与 Anthropic Messages 两个入口。
 
@@ -441,6 +443,49 @@ POST /admin/api/instances/1/reset-breaker   → 200 (返回最新 instanceView)
 
 立即清除指定接入点的连续失败计数与熔断冷却期，并写入审计日志 `instance.reset_breaker`。
 
+#### WorkBuddy 登录与换票（支持多账号）
+
+`workbuddy` 预设接入点可以不填静态 `api_key`，改由控制台完成 WorkBuddy 浏览器登录；网关会保存并自动续期令牌。**同一个接入点可以同时登录多个 WorkBuddy 账号**：每次 `POST .../workbuddy/login` 都生成一条独立登录链接，可并发发起多个登录；登录成功后按账号 uid 写入接入点的账号池（同一 uid 再次登录会更新令牌）。运行时请求在这些账号的 access token 之间轮询，某个账号返回 401/402/403/429/5xx 时先换同接入点的下一个账号，再进入下一个候选接入点。登录池优先于静态 `api_key`。
+
+```
+POST   /admin/api/instances/1/workbuddy/login              → 202 {"login_id":"...","auth_url":"https://www.workbuddy.cn/...","expires_in":300}
+GET    /admin/api/instances/1/workbuddy/login              → 200 workbuddyAuthView
+DELETE /admin/api/instances/1/workbuddy/login              → 200 workbuddyAuthView（取消全部等待中的登录）
+DELETE /admin/api/instances/1/workbuddy/login/{login_id}   → 200 workbuddyAuthView（取消/移除一条登录）
+DELETE /admin/api/instances/1/workbuddy/accounts/{uid}     → 200 workbuddyAuthView（撤销并移除一个已登录账号）
+POST   /admin/api/instances/1/workbuddy/logout             → 200 workbuddyAuthView（退出全部账号并清空账号池）
+POST   /admin/api/instances/1/workbuddy/refresh            → 200 workbuddyAuthView（立即刷新全部账号令牌）
+```
+
+`workbuddyAuthView`：
+
+```json
+{
+  "status": "authenticated",
+  "accounts": [
+    {"uid": "u-...", "nickname": "...", "type": "personal", "enterprise_id": "..."}
+  ],
+  "logins": [
+    {"login_id": "...", "auth_url": "https://www.workbuddy.cn/login?...", "status": "pending", "expires_at": "2026-...Z"}
+  ]
+}
+```
+
+- `POST .../workbuddy/login` 调 `POST /v2/plugin/auth/state?platform=workbuddy` 拿到 `state` 与 `authUrl` 返回给控制台打开；后台立即轮询 `GET /v2/plugin/auth/token?state=...`（业务码 `11217` 表示等待）与 `GET /v2/plugin/account`（业务码 `12151` 表示等待），最长 5 分钟。登录成功后按账号 uid 合并进账号池，整池以 AES-256-GCM 加密存入 `instances.workbuddy_auth_enc`（多账号使用 version 2 列表格式，旧单账号数据自动兼容读取），并热重载路由。
+- 每次开始登录都会生成一套独立的设备指纹（32 位 hex `ww_device_nonce` + UUID 设备 ID + `DESKTOP-xxxxxxx` 设备名）：`/auth/state` 请求携带 `X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name`，登录 URL 追加 `ww_device_nonce`；登录成功后指纹随账号一起加密保存（`device_nonce` / `device_id` / `device_name`），不同账号使用不同指纹，避免被风控关联为同一设备。此前登录的旧账号没有指纹，重新登录一次即可补齐。
+- 数据面转发时按本次选中的账号注入 `X-User-Id`、`X-Domain` 以及企业账号的 `X-Enterprise-Id` / `X-Tenant-Id`，并覆盖调用方传入的同名头，避免「A 账号 token 配 B 账号身份头」。
+- `GET .../workbuddy/login` 返回 `accounts`（已登录账号）与 `logins`（等待中/失败的登录，`status` 为 `pending` / `error`）；顶层 `status` 取值 `idle` / `pending` / `authenticated` / `expired` / `error`。
+- 后台任务每 5 分钟扫描一次：逐账号判断 access token 距过期不足 24 小时（或已过期）且 refresh token 仍有效时，用 `POST /v2/plugin/auth/token/refresh`（带 `X-Refresh-Token`）换票，成功后更新该账号并热重载；`POST .../workbuddy/refresh` 可手动立即刷新全部账号。
+- 编辑 `workbuddy` 接入点时打开「每日自动签到」（对应 `workbuddy_auto_checkin: true`）后，后台循环会为账号池中每个已登录账号每天（按 Asia/Shanghai 日期）调用一次 `POST /v2/billing/meter/daily-checkin`：返回领取成功、今日已签、不可领取或活动结束等确定结果时记录到账号的 `last_checkin_date` / `last_checkin_at` / `last_checkin_status`，当天不重复调用；网络或 HTTP 错误不记日期，下个周期重试。保存开启后还会立即触发一次当天签到。`workbuddyAuthView.accounts` 会带出最近签到日期与状态。
+- `workbuddy_auto_checkin` 仅支持 `preset: workbuddy` 的接入点，创建/更新时传布尔值即可；更新时省略该字段保持原值。
+- 编辑 `workbuddy` 接入点时打开「自动派猫猫旅行」（对应 `workbuddy_auto_travel: true`）后，后台 5 分钟循环会对每个已登录账号检查 Buddy 旅行状态（`GET /activity/growth/buddy/travel/status`）：`arrived` 时先调用 `POST /activity/growth/buddy/travel/claim` 领取奖励；若随后处于 `idle` 且 `daily_limit_reached` 为 false，则从 `GET /activity/growth/buddy/travel/config` 选择可用地点并调用 `POST /activity/growth/buddy/travel/depart`（请求体 `{"location_id": id}`）派出猫猫；`traveling` 或今日已达上限时不重复出发。最近状态存入账号并在 `workbuddyAuthView.accounts[].travel_status` 返回，保存开启开关后会立即触发一次。`workbuddy_auto_travel` 仅支持 `preset: workbuddy` 的接入点，更新时省略该字段保持原值。
+- 后台循环还会刷新每个账号的积分（credits）：个人账号调用 `POST /billing/meter/get-user-resource-summary` 汇总各套餐的 `CycleTotalCapacity` / `CycleRemainCapacity` / `CycleUsedCapacity`；企业账号调用 `POST /v2/billing/meter/get-enterprise-user-usage` 读取 `limit_num` / `used_num`（`limit_num = -1` 表示无限）。结果存入账号并在 `workbuddyAuthView.accounts[].credits` 返回 `remaining` / `total` / `used` / `unlimited` / `plan` / `updated_at`；登录成功和手动刷新令牌后也会立即刷新一次积分。
+- 个人账号的积分刷新还会调用 `POST /billing/meter/get-user-resource-paid-packages` 与 `POST /billing/meter/get-user-resource-free-packages`（带 `PackageCodes`）读取各积分包的剩余数量与到期时间，筛选 `Status=0` 且仍有剩余的包，按 `CycleEndTime` / `DeductionEndTime` 排序后写入 `credits.expiring_packages`，并把最早就近到期时间写入 `credits.earliest_expiry`。转发层会按账号的 `earliest_expiry` 排序优先选择即将过期积分所在的账号（同一最早到期组内轮询；账号失败、额度耗尽或过期后回退下一个账号）。注意：单个账号内部具体扣减哪个积分包由 WorkBuddy 服务端决定，网关通过账号级路由让即将到期的积分优先被消耗，并刷新拓扑使排序生效。
+- 转发层对同一会话/对话前缀做账号粘性（按 `x-session-id` / `x-claude-code-session-id` / `x-conversation-id` 或对话前缀 hash 识别，上次成功使用的账号保留 30 分钟）：同一会话持续命中同一账号以保持 prompt 缓存；仅当该账号已不在最早到期组、失败、额度耗尽或积分过期时才切换到下一个账号并重新绑定。新会话在最早到期组内轮询分配。
+- 每个账号还会调用 `POST /v2/billing/meter/checkin-activity-status` 获取签到活动状态，并在 `workbuddyAuthView.accounts[].checkin_status` 返回 `active` / `today_checked_in` / `streak_days` / `daily_credit` / `today_credit` / `next_streak_day` / `is_streak_day` / `checkin_dates` / `total_credits` / `cumulative_days` / `milestones` / `tier_info` / 活动名称与时间等字段；后台 5 分钟循环、登录成功和手动刷新令牌后都会刷新。控制台卡片会展示连签天数、今日已签状态、今日/每日积分与累计天数，悬停可查看里程碑与档位信息。
+- 控制台的 WorkBuddy 编辑表单把模型清单与官方倍率合并为同一个可点击列表，不再重复展示两份模型列表；已声明模型高亮，点击即可加入/移出。
+- 该登录流程只适用于 `preset: workbuddy` 的接入点，其他接入点返回 `400`。`instanceView` 的 `workbuddy_auth` 字段仅在 workbuddy 预设上返回。
+
 ### 模型
 
 #### 列表
@@ -507,7 +552,7 @@ DELETE /admin/api/models/1 → 204
 
 - 模型的 `name` 是对外暴露的名字；每个候选的 `upstream` 是真正发给该接入点的模型名，必填。
 - `upstream` 必须出现在对应接入点的 `models` 声明里，否则返回 `400`（报出是哪个模型、哪个接入点缺哪一项）。
-- 同一对外模型的不同候选可以指向不同接入点的不同上游模型，例如 `workbuddy/glm-5.3-flash` → 接入点 A 的 `glm-5.3-flash`。
+- 同一对外模型的不同候选可以指向不同接入点的不同上游模型，例如对外 `glm-5.3-flash-cn` → 接入点 A 的 `glm-5.3-flash`。
 - `instances` 至少一项，且引用的接入点必须存在，否则 `400`。
 - 同一个模型不能重复引用同一个接入点。
 - 模型名重复返回 `409`。

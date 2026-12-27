@@ -34,6 +34,10 @@ type Preset struct {
 	OpenAIBaseURL    string   `json:"openai_base_url"`
 	AnthropicBaseURL string   `json:"anthropic_base_url"`
 	Models           []string `json:"models"`
+	// ModelMultipliers maps upstream model ids to the vendor's billing
+	// multiplier (WorkBuddy credits), stored as decimal strings. Empty for
+	// presets whose vendor does not publish a per-model multiplier.
+	ModelMultipliers map[string]string `json:"model_multipliers,omitempty"`
 	// SessionHeader is the request header the vendor uses for session
 	// affinity and requires on every call. Empty means the vendor does not
 	// need one. The gateway derives a stable value when the client omits it.
@@ -155,6 +159,56 @@ var all = []Preset{
 		PrivateUpstream:  true,
 		DynamicModels:    true,
 	},
+	// WorkBuddy is Tencent's desktop coding agent. Its chat request goes to
+	// <endpoint>/v2/chat/completions on the WorkBuddy product gateway, so the
+	// compiled OpenAI base ends with /v2 and the gateway appends
+	// /chat/completions as usual. WorkBuddy has no Anthropic Messages
+	// entrance, hence no anthropic base.
+	//
+	// The instance key is the Bearer access token issued by the WorkBuddy
+	// desktop login flow. Product headers the upstream expects (X-User-Id,
+	// X-Enterprise-Id, X-Domain, ...) are forwarded from the caller by the
+	// transport; the gateway itself only injects Authorization.
+	{
+		ID:            "workbuddy",
+		Family:        "workbuddy",
+		FamilyName:    "WorkBuddy",
+		DefaultName:   "workbuddy",
+		DocsURL:       "https://www.workbuddy.cn/docs/workbuddy/Overview",
+		OpenAIBaseURL: "https://www.workbuddy.cn/v2",
+		Models: []string{
+			"deepseek-v4.1-flash",
+			"glm-5.3-flash",
+			"hy4.1-flash",
+			"kimi-k3.1-pro",
+		},
+		// Official WorkBuddy credits multipliers (from the product config).
+		ModelMultipliers: map[string]string{
+			"fast-model":           "0.15",
+			"balanced-model":       "0.50",
+			"deep-model":           "1.00",
+			"hy4std":               "0.29",
+			"hy4.1-flash":          "0.00",
+			"hy4.1-flash-paid":     "0.03",
+			"deepseek-v4.1-flash":  "0.11",
+			"kimi-k3.2-flash":      "0.10",
+			"minimax-m4":           "0.35",
+			"qwen4-max":            "0.53",
+			"minimax-m4-highspeed": "0.70",
+			"glm-5.4":              "0.69",
+			"glm-5.3":              "0.69",
+			"glm-5.3-flash":        "0.08",
+			"glm-5.2":              "0.79",
+			"space-bunny":          "0.08",
+			"minimax-m3.1-flash":   "0.08",
+			"kimi-k3.1-pro":        "0.97",
+			"kimi-k3-1":            "1.62",
+			"kimi-k2.8-preview":    "0.77",
+			"deepseek-v4-pro":      "0.51",
+			"step-5":               "0.33",
+			"mimo-v2.6-pro":        "0.13",
+		},
+	},
 }
 
 // Label is the display name of the preset: the family name, with the variant
@@ -172,7 +226,19 @@ func All() []Preset {
 	for i, p := range all {
 		out[i] = p
 		out[i].Models = append([]string{}, p.Models...)
+		out[i].ModelMultipliers = copyStringMap(p.ModelMultipliers)
 		out[i].Quota = copyQuota(p.Quota)
+	}
+	return out
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
 	}
 	return out
 }
@@ -192,6 +258,7 @@ func Lookup(id string) (Preset, bool) {
 	for _, p := range all {
 		if p.ID == id {
 			p.Models = append([]string{}, p.Models...)
+			p.ModelMultipliers = copyStringMap(p.ModelMultipliers)
 			p.Quota = copyQuota(p.Quota)
 			return p, true
 		}

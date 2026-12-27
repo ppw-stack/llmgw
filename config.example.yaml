@@ -57,7 +57,7 @@ instances:
   # 内置端点：端点地址由程序内置，随版本升级自动更新。
   # 国内套餐用 minimax-mplan-cn（api.minimax.cn），国际套餐用 minimax-mplan-global。
   # 另外还有 opencode-go（OpenCode Go 订阅）、ark-coding-plan-cn（火山方舟 Coding Plan）
-  # 与 magpie（自托管聚合网关，地址需按部署填写，见下）。
+  # 、workbuddy（WorkBuddy 产品网关）与 magpie（自托管聚合网关，地址需按部署填写，见下）。
   - name: minimax-cn
     preset: minimax-mplan-cn
     api_key: "${MINIMAX_KEY}"
@@ -109,6 +109,14 @@ instances:
       access_key_id: "${VOLC_ACCESS_KEY_ID}"
       secret_access_key: "${VOLC_SECRET_ACCESS_KEY}"
     models: [ark-code-latest, doubao-seed-2.1-pro]
+
+  # WorkBuddy 产品网关（端点地址由程序内置：www.workbuddy.cn/v2）。
+  # 只有 OpenAI 聊天入口（/v2/chat/completions）；api_key 填 WorkBuddy 桌面端
+  # 登录态的 access token，调用方按需透传 X-User-Id / X-Enterprise-Id / X-Domain。
+  # - name: workbuddy
+  #   preset: workbuddy
+  #   api_key: "${WORKBUDDY_ACCESS_TOKEN}"
+  #   models: [hy4.1-flash]
 
   # Magpie 自托管网关（https://github.com/yetone/magpie）：
   # 默认地址是 127.0.0.1:3425，部署在容器/内网/公网时用 endpoints 覆盖。

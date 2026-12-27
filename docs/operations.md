@@ -41,7 +41,7 @@ instances:
   # 内置端点：端点地址由程序内置，升级自动更新
   # 国内用 minimax-mplan-cn，国际用 minimax-mplan-global（两者 Key 不通用）
   # 另外还有 opencode-go（OpenCode Go 订阅）、ark-coding-plan-cn（火山方舟 Coding Plan）
-  # 与 magpie（自托管聚合网关，地址需按部署填写，见下）
+  # 、workbuddy（WorkBuddy 产品网关）与 magpie（自托管聚合网关，地址需按部署填写，见下）
   - name: minimax-cn
     preset: minimax-mplan-cn
     api_key: "${MINIMAX_KEY}"
@@ -52,6 +52,14 @@ instances:
     preset: minimax-mplan-cn
     api_key: "${MINIMAX_KEY_BACKUP}"
     models: [MiniMax-M3.1-Flash]
+
+  # WorkBuddy 产品网关：只有 OpenAI 聊天入口（/v2/chat/completions）。
+  # api_key 填 WorkBuddy 桌面端登录态的 access token；调用方按需透传
+  # X-User-Id / X-Enterprise-Id / X-Domain 等产品头。
+  # - name: workbuddy
+  #   preset: workbuddy
+  #   api_key: "${WORKBUDDY_ACCESS_TOKEN}"
+  #   models: [hy4.1-flash]
 
   # 自托管预设：magpie 的地址取决于部署位置，默认 127.0.0.1:3425。
   # 模型名由 magpie 当前配置决定（通常是 provider/model），需从 /v1/models 拉取或手填。
@@ -135,6 +143,9 @@ models:
   `magpie`：它编译的 `127.0.0.1:3425` 只是默认值，部署在容器或内网时用 `endpoints`
   覆盖成实际可达地址；模型由 magpie 自己决定，`models` 必须手填（或在控制台从
   `/v1/models` 拉取）。
+- 内置端点 `workbuddy` 只提供 OpenAI 入口，聊天路径是 `/v2/chat/completions`，所以预设的
+  OpenAI base 为 `https://www.workbuddy.cn/v2`；`api_key` 填 WorkBuddy 桌面端登录态的
+  access token，调用方按需透传 `X-User-Id` / `X-Enterprise-Id` / `X-Domain` 等产品头。
 - 指向 loopback / 内网 / 云元数据地址的端点默认被拒绝；自托管预设同样需要显式
   `allow_private_upstream: true`，后端不会因为选了 preset 就静默放行。
 - 模型名全局唯一，重复会**拒绝启动**。

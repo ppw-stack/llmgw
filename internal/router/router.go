@@ -32,9 +32,17 @@ type Target struct {
 	Version       string
 	UpstreamModel string
 	Key           string
-	Timeout       time.Duration
-	MaxFails      int
-	Cooldown      time.Duration
+	// Keys holds all per-account credentials of this target. A multi-account
+	// upstream (WorkBuddy) populates one entry per logged-in account and the
+	// forwarder rotates over them. Key keeps the first entry for callers that
+	// only understand a single credential.
+	Keys []string
+	// Accounts pairs each key with the account identity the upstream expects
+	// in headers (WorkBuddy X-User-Id / X-Domain / enterprise headers).
+	Accounts []config.AccountCredential
+	Timeout  time.Duration
+	MaxFails int
+	Cooldown time.Duration
 	// Windows are the compiled time windows of the candidate. They decide
 	// the effective priority at the moment of the request.
 	Windows []config.EffectiveWindow
@@ -190,6 +198,8 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 					Version:          version,
 					UpstreamModel:    cand.Upstream,
 					Key:              inst.APIKey,
+					Keys:             append([]string(nil), inst.APIKeys...),
+					Accounts:         append([]config.AccountCredential(nil), inst.Accounts...),
 					Timeout:          timeout,
 					MaxFails:         inst.MaxFails,
 					Cooldown:         time.Duration(inst.CooldownSecs) * time.Second,

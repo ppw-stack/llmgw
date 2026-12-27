@@ -566,7 +566,7 @@ instances:
       - {protocol: openai, base_url: "https://b/v1"}
     models: [glm-5.3-flash]
 models:
-  - name: workbuddy/glm-5.3-flash
+  - name: glm-5.3-flash
     instances:
       - {name: a, upstream: glm-4.6, priority: 0}
       - {name: b, upstream: glm-5.3-flash, priority: 1}
@@ -646,6 +646,35 @@ models:
 	}
 }
 
+func TestWorkBuddyPresetInstanceExpandsEndpoint(t *testing.T) {
+	body := `
+server:
+  addr: ":0"
+database:
+  path: "/tmp/x.db"
+instances:
+  - name: wb
+    preset: workbuddy
+    api_key: "k"
+    models: [hy4.1-flash]
+models:
+  - name: hy4-flash
+    instances:
+      - {name: wb, upstream: hy4.1-flash}
+`
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Instances[0].Endpoints) != 1 {
+		t.Fatalf("preset endpoints = %v", cfg.Instances[0].Endpoints)
+	}
+	ep := cfg.Instances[0].Endpoints[0]
+	if ep.Protocol != ProtocolOpenAI || ep.BaseURL != "https://www.workbuddy.cn/v2" {
+		t.Fatalf("preset endpoint = %+v", ep)
+	}
+}
+
 func TestPresetInstanceRejectsCustomEndpoints(t *testing.T) {
 	body := `
 server:
@@ -677,6 +706,7 @@ func TestPresetModelsEndpoint(t *testing.T) {
 		"minimax-mplan-cn":     "https://api.minimax.cn/v1/models",
 		"opencode-go":          "https://opencode.ai/inference/go/openai/v1/models",
 		"ark-coding-plan-cn":   "https://ark.cn-beijing.volces.com/api/coding/v3/models",
+		"workbuddy":            "https://www.workbuddy.cn/v2/models",
 	}
 	for id, want := range cases {
 		got, protocol, err := PresetModelsEndpoint(id)

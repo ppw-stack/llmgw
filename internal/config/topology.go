@@ -56,6 +56,18 @@ func (c QuotaCredential) Empty() bool {
 	return c.AccessKeyID == "" && c.SecretAccessKey == ""
 }
 
+// AccountCredential is one per-account credential of a multi-account upstream:
+// the access token plus the account identity used to fill upstream headers.
+type AccountCredential struct {
+	Token        string
+	UID          string
+	EnterpriseID string
+	Domain       string
+	// CreditsExpireAt is the earliest expiry among this account's remaining
+	// credit packages. Zero means unknown/no expiring package.
+	CreditsExpireAt time.Time
+}
+
 // Instance is a physical upstream: one account plus the protocol entrances it
 // serves. It carries no routing strategy - the strategy belongs to the model
 // that uses the instance, because one instance may serve several models with
@@ -67,15 +79,21 @@ func (c QuotaCredential) Empty() bool {
 // required, so a typo in a model's upstream name fails at configuration time
 // instead of at the first upstream call.
 type Instance struct {
-	Name            string          `yaml:"name"`
-	Preset          string          `yaml:"preset"`
-	APIKey          string          `yaml:"api_key"`
-	QuotaCredential QuotaCredential `yaml:"quota_credential"`
-	Endpoints       []Endpoint      `yaml:"endpoints"`
-	Models          []string        `yaml:"models"`
-	MaxFails        int             `yaml:"max_fails"`
-	CooldownSecs    int             `yaml:"cooldown_secs"`
-	TimeoutSecs     int             `yaml:"timeout_secs"`
+	Name   string `yaml:"name"`
+	Preset string `yaml:"preset"`
+	APIKey string `yaml:"api_key"`
+	// APIKeys carries one credential per account of a multi-account upstream
+	// (WorkBuddy). It is populated at runtime from the encrypted account pool
+	// and cannot be set from config files.
+	APIKeys []string `yaml:"-"`
+	// Accounts pairs each API key with the account identity for headers.
+	Accounts        []AccountCredential `yaml:"-"`
+	QuotaCredential QuotaCredential     `yaml:"quota_credential"`
+	Endpoints       []Endpoint          `yaml:"endpoints"`
+	Models          []string            `yaml:"models"`
+	MaxFails        int                 `yaml:"max_fails"`
+	CooldownSecs    int                 `yaml:"cooldown_secs"`
+	TimeoutSecs     int                 `yaml:"timeout_secs"`
 	// AllowPrivateUpstream permits endpoints that point at loopback or a
 	// private address. Without it, such an endpoint is rejected so a stolen
 	// admin session cannot use the gateway as an internal-network proxy.
@@ -154,8 +172,12 @@ type EffectiveInstance struct {
 	Name string
 	// Preset is the built-in endpoint the instance was created from. It is
 	// used to fill model metadata from the compiled-in catalog.
-	Preset       string
-	APIKey       string
+	Preset string
+	APIKey string
+	// APIKeys holds every per-account credential of a multi-account upstream.
+	APIKeys []string
+	// Accounts pairs each API key with the account identity for headers.
+	Accounts     []AccountCredential
 	Endpoints    []EffectiveEndpoint
 	Models       []string
 	MaxFails     int
@@ -570,6 +592,8 @@ func (c *Config) Effective() (Effective, error) {
 			Name:                 inst.Name,
 			Preset:               inst.Preset,
 			APIKey:               inst.APIKey,
+			APIKeys:              append([]string(nil), inst.APIKeys...),
+			Accounts:             append([]AccountCredential(nil), inst.Accounts...),
 			Models:               append([]string(nil), inst.Models...),
 			MaxFails:             inst.MaxFails,
 			CooldownSecs:         inst.CooldownSecs,

@@ -51,6 +51,12 @@ type instanceInput struct {
 	// update, nil preserves the stored configuration, an object clears or
 	// replaces it (both fields empty clears it).
 	MagpieWeb *magpieWebInput `json:"magpie_web"`
+	// WorkBuddyAutoCheckin enables daily check-in for the accounts of a
+	// workbuddy preset instance. Nil keeps the stored value on update.
+	WorkBuddyAutoCheckin *bool `json:"workbuddy_auto_checkin"`
+	// WorkBuddyAutoTravel enables automatic Buddy (猫猫) travel dispatch.
+	// Nil keeps the stored value on update.
+	WorkBuddyAutoTravel *bool `json:"workbuddy_auto_travel"`
 }
 
 // magpieWebInput is the write form of the magpie management page
@@ -110,6 +116,12 @@ type instanceView struct {
 	// MagpieWeb describes the configured management page of a magpie
 	// gateway, when the instance has one.
 	MagpieWeb *magpieWebView `json:"magpie_web,omitempty"`
+	// WorkBuddy is the login state of a workbuddy preset instance.
+	WorkBuddy *workBuddyAuthView `json:"workbuddy_auth,omitempty"`
+	// WorkBuddyAutoCheckin reports whether daily check-in is enabled.
+	WorkBuddyAutoCheckin bool `json:"workbuddy_auto_checkin"`
+	// WorkBuddyAutoTravel reports whether automatic Buddy travel is enabled.
+	WorkBuddyAutoTravel bool `json:"workbuddy_auto_travel"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -215,6 +227,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminResetInstanceBreaker(w, r, id, instanceID)
+		return
+	}
+	if idx := strings.Index(rawID, "/workbuddy/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminWorkBuddy(w, r, id, instanceID, rawID[idx+len("/workbuddy/"):])
 		return
 	}
 	instanceID, ok := parseID(rawID)
@@ -366,6 +387,12 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	pr, ok := preset.Lookup(presetID)
 	if !ok {
 		writeAdminError(w, http.StatusBadRequest, "unknown preset")
+		return
+	}
+	if pr.ID == "workbuddy" {
+		// WorkBuddy has no static API key; its model list uses the stored
+		// account-pool token instead of the usual /models query.
+		s.adminWorkBuddyPresetModels(w, r, existing, pr)
 		return
 	}
 	if usingStoredKey {
@@ -536,6 +563,8 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		CooldownSecs:         rec.CooldownSecs,
 		TimeoutSecs:          rec.TimeoutSecs,
 		AllowPrivateUpstream: rec.AllowPrivateUpstream,
+		WorkBuddyAutoCheckin: rec.WorkBuddyAutoCheckin,
+		WorkBuddyAutoTravel:  rec.WorkBuddyAutoTravel,
 		SessionHeader:        rec.SessionHeader,
 		FailoverStatuses:     append([]int{}, rec.FailoverStatuses...),
 		CreatedAt:            rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
@@ -584,6 +613,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 			}
 		}
 	}
+	if rec.Preset == "workbuddy" {
+		view.WorkBuddy = s.workBuddyAuthView(rec)
+	}
 	if s.forwarder != nil {
 		st := s.forwarder.BreakerStatus(rec.Name)
 		view.Breaker = &st
@@ -627,8 +659,24 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
+		return
+	}
+	autoCheckin := false
+	if in.WorkBuddyAutoCheckin != nil {
+		autoCheckin = *in.WorkBuddyAutoCheckin
+	}
+	if autoCheckin && instance.Preset != "workbuddy" {
+		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_checkin is only supported on workbuddy preset instances")
+		return
+	}
+	autoTravel := false
+	if in.WorkBuddyAutoTravel != nil {
+		autoTravel = *in.WorkBuddyAutoTravel
+	}
+	if autoTravel && instance.Preset != "workbuddy" {
+		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_travel is only supported on workbuddy preset instances")
 		return
 	}
 
@@ -689,6 +737,8 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		FailoverStatuses:         instance.FailoverStatuses,
 		EncryptedProxyURL:        encryptedProxyURL,
 		EncryptedMagpieWeb:       encryptedMagpieWeb,
+		WorkBuddyAutoCheckin:     autoCheckin,
+		WorkBuddyAutoTravel:      autoTravel,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -700,6 +750,12 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		return
 	}
 	s.audit(r, id.Username, "instance.create", instance.Name, "success")
+	if autoCheckin {
+		go s.checkinWorkBuddyInstance(context.Background(), rec.ID)
+	}
+	if autoTravel {
+		go s.autoTravelWorkBuddyInstance(context.Background(), rec.ID)
+	}
 	writeJSON(w, http.StatusCreated, s.instanceView(r, *rec))
 }
 
@@ -749,6 +805,22 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	instance, err := in.toInstance(presetID)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	autoCheckin := existing.WorkBuddyAutoCheckin
+	if in.WorkBuddyAutoCheckin != nil {
+		autoCheckin = *in.WorkBuddyAutoCheckin
+	}
+	if autoCheckin && instance.Preset != "workbuddy" {
+		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_checkin is only supported on workbuddy preset instances")
+		return
+	}
+	autoTravel := existing.WorkBuddyAutoTravel
+	if in.WorkBuddyAutoTravel != nil {
+		autoTravel = *in.WorkBuddyAutoTravel
+	}
+	if autoTravel && instance.Preset != "workbuddy" {
+		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_travel is only supported on workbuddy preset instances")
 		return
 	}
 	// The quota credential is only replaced when the request carries one;
@@ -844,6 +916,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		FailoverStatuses:         instance.FailoverStatuses,
 		EncryptedProxyURL:        encryptedProxyURL,
 		EncryptedMagpieWeb:       encryptedMagpieWeb,
+		EncryptedWorkBuddyAuth:   existing.EncryptedWorkBuddyAuth,
+		WorkBuddyAutoCheckin:     autoCheckin,
+		WorkBuddyAutoTravel:      autoTravel,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -861,6 +936,12 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	s.magpieQuota.delete(instanceID)
 	s.magpieWeb.delete(instanceID)
 	s.audit(r, id.Username, "instance.update", instance.Name, "success")
+	if autoCheckin {
+		go s.checkinWorkBuddyInstance(context.Background(), instanceID)
+	}
+	if autoTravel {
+		go s.autoTravelWorkBuddyInstance(context.Background(), instanceID)
+	}
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
 		InstanceSpec: store.InstanceSpec{
@@ -878,6 +959,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			FailoverStatuses:         instance.FailoverStatuses,
 			EncryptedProxyURL:        encryptedProxyURL,
 			EncryptedMagpieWeb:       encryptedMagpieWeb,
+			EncryptedWorkBuddyAuth:   existing.EncryptedWorkBuddyAuth,
+			WorkBuddyAutoCheckin:     autoCheckin,
+			WorkBuddyAutoTravel:      autoTravel,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),
@@ -885,6 +969,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 }
 
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64) {
+	s.workbuddy.cancelInstanceAttempts(instanceID)
 	if err := s.store.DeleteInstance(instanceID); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {

@@ -13,8 +13,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +52,11 @@ type Forwarder struct {
 	timeout  time.Duration
 	breaker  *health.Breaker
 	notifier *alert.Notifier
+	// accountRR rotates the starting account index of multi-account targets.
+	accountRR sync.Map // instance name -> *atomic.Uint64
+	// accountSticky pins a conversation/session to one account so prompt
+	// caches stay warm while still respecting expiry priority.
+	accountSticky accountStickyCache
 
 	// blockPrivate refuses to dial loopback and private addresses, so a
 	// mistyped or attacker-supplied upstream URL cannot reach the internal
@@ -370,7 +377,7 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 
 	upstreamURL := upstreamURL(target, in.Endpoint)
 
-	send := func(payload []byte) (*http.Response, error) {
+	send := func(payload []byte, cred config.AccountCredential) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
@@ -382,11 +389,30 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 		req.Header.Del("Anthropic-Version")
 		if target.Protocol == config.ProtocolAnthropic {
 			req.Header.Set("anthropic-version", target.Version)
-			if target.Key != "" {
-				req.Header.Set("x-api-key", target.Key)
+			if cred.Token != "" {
+				req.Header.Set("x-api-key", cred.Token)
 			}
-		} else if target.Key != "" {
-			req.Header.Set("Authorization", "Bearer "+target.Key)
+		} else if cred.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+cred.Token)
+		}
+		if cred.UID != "" {
+			// Account-scoped headers follow the selected account of a
+			// multi-account pool so a request never carries one account's
+			// token with another account's identity.
+			req.Header.Set("X-User-Id", cred.UID)
+			req.Header.Del("X-Department-Info")
+			if cred.EnterpriseID != "" {
+				req.Header.Set("X-Enterprise-Id", cred.EnterpriseID)
+				req.Header.Set("X-Tenant-Id", cred.EnterpriseID)
+			} else {
+				req.Header.Del("X-Enterprise-Id")
+				req.Header.Del("X-Tenant-Id")
+			}
+			if cred.Domain != "" {
+				req.Header.Set("X-Domain", cred.Domain)
+			} else {
+				req.Header.Del("X-Domain")
+			}
 		}
 		if target.SessionHeader != "" {
 			value, err := sessionHeaderValue(r, in, target)
@@ -404,7 +430,58 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 		return f.client.Do(req)
 	}
 
-	resp, lastErr := send(body)
+	var (
+		resp     *http.Response
+		lastErr  error
+		credUsed config.AccountCredential
+	)
+	rawAccounts := targetAccounts(target)
+	accounts := orderAccountsByExpiry(rawAccounts, func(n int) int {
+		return f.nextAccountIndex(target.Instance, n)
+	})
+	stickyKey := accountStickyKey(r, in, target)
+	stickyIdentity := f.accountSticky.get(stickyKey, time.Now())
+	if stickyIdentity != "" {
+		stickyOK := false
+		for i := range rawAccounts {
+			if accountIdentity(rawAccounts[i]) == stickyIdentity &&
+				accountInEarliestExpiryGroup(rawAccounts, rawAccounts[i]) {
+				stickyOK = true
+				break
+			}
+		}
+		if stickyOK {
+			accounts = moveAccountFirst(accounts, stickyIdentity)
+		}
+	}
+	total := len(accounts)
+	if total == 0 {
+		total = 1
+	}
+	for n := 0; n < total; n++ {
+		cred := config.AccountCredential{}
+		if len(accounts) > 0 {
+			cred = accounts[n]
+		}
+		credUsed = cred
+		resp, lastErr = send(body, cred)
+		if lastErr != nil {
+			break
+		}
+		if n < total-1 && shouldTryAnotherAccount(resp.StatusCode) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+			resp.Body.Close()
+			f.log.Warn("upstream account failed, trying the next account",
+				"request_id", in.RequestID, "instance", target.Instance,
+				"status", resp.StatusCode)
+			continue
+		}
+		break
+	}
+	if stickyKey != "" && lastErr == nil && resp != nil &&
+		(resp.StatusCode < 400 || !shouldTryAnotherAccount(resp.StatusCode)) {
+		f.accountSticky.set(stickyKey, accountIdentity(credUsed), time.Now())
+	}
 	if lastErr == nil && resp.StatusCode == http.StatusBadRequest && injected {
 		// Some OpenAI-compatible upstreams reject stream_options. Retry once
 		// without the injected flag and mark usage as estimated.
@@ -413,7 +490,7 @@ func (f *Forwarder) attempt(w http.ResponseWriter, r *http.Request, in Request, 
 		if bytes.Contains(raw, []byte("stream_options")) {
 			body, _ = sjson.SetBytes(in.Meta.RawBody, "model", target.UpstreamModel)
 			injected = false
-			resp, lastErr = send(body)
+			resp, lastErr = send(body, credUsed)
 		} else {
 			resp = &http.Response{
 				StatusCode: http.StatusBadRequest,
@@ -653,6 +730,227 @@ func upstreamURL(t router.Target, endpoint string) string {
 	default:
 		return t.BaseURL + "/chat/completions"
 	}
+}
+
+// targetAccounts returns every credential the forwarder may use for one
+// target. Multi-account instances populate Accounts (token + identity);
+// single-key targets fall back to Keys / Key with no identity metadata.
+func targetAccounts(target router.Target) []config.AccountCredential {
+	if len(target.Accounts) > 0 {
+		return target.Accounts
+	}
+	keys := target.Keys
+	if len(keys) == 0 && target.Key != "" {
+		keys = []string{target.Key}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]config.AccountCredential, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, config.AccountCredential{Token: key})
+	}
+	return out
+}
+
+// orderAccountsByExpiry orders attempts so the account whose remaining credits
+// expire soonest is tried first. Accounts sharing the earliest expiry (within
+// one minute) rotate; accounts without expiry info keep the round-robin order
+// and serve as fallbacks.
+func orderAccountsByExpiry(accounts []config.AccountCredential, rotate func(int) int) []config.AccountCredential {
+	if len(accounts) <= 1 {
+		return accounts
+	}
+	earliestIdx := -1
+	for i := range accounts {
+		exp := accounts[i].CreditsExpireAt
+		if exp.IsZero() {
+			continue
+		}
+		if earliestIdx < 0 || exp.Before(accounts[earliestIdx].CreditsExpireAt) {
+			earliestIdx = i
+		}
+	}
+	if earliestIdx < 0 {
+		start := rotate(len(accounts))
+		if start <= 0 {
+			return accounts
+		}
+		out := make([]config.AccountCredential, 0, len(accounts))
+		out = append(out, accounts[start:]...)
+		out = append(out, accounts[:start]...)
+		return out
+	}
+	earliest := accounts[earliestIdx].CreditsExpireAt
+	group := make([]config.AccountCredential, 0, len(accounts))
+	rest := make([]config.AccountCredential, 0, len(accounts))
+	for _, cred := range accounts {
+		exp := cred.CreditsExpireAt
+		if !exp.IsZero() && !exp.Before(earliest) && exp.Sub(earliest) <= time.Minute {
+			group = append(group, cred)
+		} else {
+			rest = append(rest, cred)
+		}
+	}
+	sort.SliceStable(rest, func(i, j int) bool {
+		a, b := rest[i].CreditsExpireAt, rest[j].CreditsExpireAt
+		if a.IsZero() != b.IsZero() {
+			return !a.IsZero()
+		}
+		if a.IsZero() {
+			return false
+		}
+		return a.Before(b)
+	})
+	ordered := make([]config.AccountCredential, 0, len(accounts))
+	start := rotate(len(group))
+	for i := 0; i < len(group); i++ {
+		ordered = append(ordered, group[(start+i)%len(group)])
+	}
+	ordered = append(ordered, rest...)
+	return ordered
+}
+
+const accountStickyTTL = 30 * time.Minute
+
+type accountStickyEntry struct {
+	identity  string
+	expiresAt time.Time
+}
+
+type accountStickyCache struct {
+	mu      sync.Mutex
+	entries map[string]accountStickyEntry
+	sets    uint64
+}
+
+func (c *accountStickyCache) get(key string, now time.Time) string {
+	if key == "" {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return ""
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(c.entries, key)
+		return ""
+	}
+	return entry.identity
+}
+
+func (c *accountStickyCache) set(key, identity string, now time.Time) {
+	if key == "" || identity == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]accountStickyEntry)
+	}
+	c.entries[key] = accountStickyEntry{identity: identity, expiresAt: now.Add(accountStickyTTL)}
+	c.sets++
+	if c.sets%256 == 0 {
+		for k, entry := range c.entries {
+			if !now.Before(entry.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+	}
+}
+
+func accountIdentity(cred config.AccountCredential) string {
+	if uid := strings.TrimSpace(cred.UID); uid != "" {
+		return "uid:" + uid
+	}
+	if cred.Token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(cred.Token))
+	return "tok:" + hex.EncodeToString(sum[:16])
+}
+
+func accountStickyKey(r *http.Request, in Request, target router.Target) string {
+	for _, alias := range sessionHeaderAliases {
+		if v := strings.TrimSpace(r.Header.Get(alias)); v != "" {
+			sum := sha256.Sum256([]byte("header:" + alias + ":" + v))
+			return target.Instance + "|h:" + hex.EncodeToString(sum[:16])
+		}
+	}
+	prefix, err := conversationPrefix(in.Meta.RawBody)
+	if err != nil {
+		return ""
+	}
+	seed := fmt.Sprintf("key:%d\nprefix:", in.APIKeyID)
+	return target.Instance + "|p:" + hex.EncodeToString(byteSeed(seed+prefix))
+}
+
+func accountInEarliestExpiryGroup(accounts []config.AccountCredential, cred config.AccountCredential) bool {
+	earliest := time.Time{}
+	for i := range accounts {
+		exp := accounts[i].CreditsExpireAt
+		if exp.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || exp.Before(earliest) {
+			earliest = exp
+		}
+	}
+	if earliest.IsZero() {
+		return true
+	}
+	exp := cred.CreditsExpireAt
+	if exp.IsZero() {
+		return false
+	}
+	return !exp.Before(earliest) && exp.Sub(earliest) <= time.Minute
+}
+
+func moveAccountFirst(accounts []config.AccountCredential, identity string) []config.AccountCredential {
+	if identity == "" || len(accounts) <= 1 {
+		return accounts
+	}
+	idx := -1
+	for i := range accounts {
+		if accountIdentity(accounts[i]) == identity {
+			idx = i
+			break
+		}
+	}
+	if idx <= 0 {
+		return accounts
+	}
+	out := make([]config.AccountCredential, 0, len(accounts))
+	out = append(out, accounts[idx])
+	out = append(out, accounts[:idx]...)
+	out = append(out, accounts[idx+1:]...)
+	return out
+}
+
+// nextAccountIndex rotates the starting account of a request within a pool.
+func (f *Forwarder) nextAccountIndex(instance string, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	value, _ := f.accountRR.LoadOrStore(instance, new(atomic.Uint64))
+	counter, ok := value.(*atomic.Uint64)
+	if !ok {
+		return 0
+	}
+	return int((counter.Add(1) - 1) % uint64(n))
+}
+
+// shouldTryAnotherAccount reports whether the status of one account's answer
+// may succeed with a different account of the same instance.
+func shouldTryAnotherAccount(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired,
+		http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return status >= 500
 }
 
 func writeRaw(w http.ResponseWriter, resp *http.Response, body []byte, requestID string) {

@@ -85,6 +85,7 @@ type Server struct {
 	quota        *quota.Service
 	magpieQuota  *magpieQuotaCache
 	magpieWeb    *magpieWebCache
+	workbuddy    *workBuddyManager
 	alert        *alert.Notifier
 }
 
@@ -136,6 +137,7 @@ func New(o Options) (*Server, error) {
 		quota:          quotaService,
 		magpieQuota:    newMagpieQuotaCache(),
 		magpieWeb:      newMagpieWebCache(),
+		workbuddy:      newWorkBuddyManager(),
 		alert:          o.Alert,
 	}
 	s.SetMetricsToken(o.MetricsToken)

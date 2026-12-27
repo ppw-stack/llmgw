@@ -1035,10 +1035,11 @@ func (f *Forwarder) clientFor(proxyURL *url.URL, cred config.AccountCredential) 
 	if proxyURL != nil {
 		proxyKey = proxyURL.String()
 	}
-	acctKey := ""
-	if cred.UID != "" {
-		acctKey = accountIdentity(cred)
-	}
+	// Isolate by account for every credential, including token-only accounts
+	// whose target.Accounts are built from an API key. Relying on the UID
+	// alone would silently share one transport (and one HTTP/2 connection)
+	// across distinct token-only accounts.
+	acctKey := accountIdentity(cred)
 	if proxyKey == "" && acctKey == "" {
 		return f.client
 	}
@@ -1115,7 +1116,7 @@ func (f *Forwarder) sendAccountRequest(
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create upstream account request: %w", err)
 	}
 	f.applyUpstreamHeaders(req, r, in, target, cred, crossProtocol)
 	return f.clientFor(proxyURL, cred).Do(req)
@@ -1393,27 +1394,20 @@ func (f *Forwarder) applyUpstreamHeaders(
 		}
 	}
 	if target.ConversationHeaders {
-		if strings.TrimSpace(req.Header.Get("X-Conversation-ID")) == "" {
-			seed := accountStickyKey(r, in, target)
-			if seed == "" {
-				seed = "req:" + in.RequestID
-			}
-			req.Header.Set("X-Conversation-ID", deterministicUUIDv4("conv:"+seed))
+		// These headers carry the conversation trace that the upstream relies on
+		// for correlation. A client-supplied value must not override the
+		// deterministic generation: always set them so a spoofed or stale value
+		// cannot break the trace.
+		seed := accountStickyKey(r, in, target)
+		if seed == "" {
+			seed = "req:" + in.RequestID
 		}
-		if strings.TrimSpace(req.Header.Get("X-Conversation-Request-ID")) == "" {
-			req.Header.Set("X-Conversation-Request-ID", newUUIDv4())
-		}
-		if strings.TrimSpace(req.Header.Get("X-Conversation-Message-ID")) == "" {
-			req.Header.Set("X-Conversation-Message-ID", newUUIDv4())
-		}
-		reqID := strings.TrimSpace(req.Header.Get("X-Request-ID"))
-		if reqID == "" {
-			reqID = newUUIDv4()
-			req.Header.Set("X-Request-ID", reqID)
-		}
-		if strings.TrimSpace(req.Header.Get("X-Root-Request-ID")) == "" {
-			req.Header.Set("X-Root-Request-ID", reqID)
-		}
+		req.Header.Set("X-Conversation-ID", deterministicUUIDv4("conv:"+seed))
+		req.Header.Set("X-Conversation-Request-ID", newUUIDv4())
+		req.Header.Set("X-Conversation-Message-ID", newUUIDv4())
+		reqID := newUUIDv4()
+		req.Header.Set("X-Request-ID", reqID)
+		req.Header.Set("X-Root-Request-ID", reqID)
 	}
 	if target.SessionHeader != "" {
 		value, err := sessionHeaderValue(r, in, target)

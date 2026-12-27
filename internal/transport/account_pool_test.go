@@ -23,26 +23,27 @@ import (
 )
 
 // Account tokens are injected via environment so no credential-shaped literal
-// lives in the test source. The defaults are synthetic, non-secret placeholders
-// that keep the tests self-contained when the env vars are unset.
-func testAccountToken(t *testing.T, envName, fallback string) string {
+// lives in the test source. When the env var is missing the tests skip instead
+// of falling back to a placeholder that would mask a real config gap.
+func testAccountToken(t *testing.T, envName string) string {
 	t.Helper()
 	if v := os.Getenv(envName); v != "" {
 		return v
 	}
-	return fallback
+	t.Skipf("skipping: missing required test account token env %s", envName)
+	return ""
 }
 
 func testAccountTokenA(t *testing.T) string {
-	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_A", "test-placeholder-token-a")
+	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_A")
 }
 
 func testAccountTokenB(t *testing.T) string {
-	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_B", "test-placeholder-token-b")
+	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_B")
 }
 
 func testAccountTokenC(t *testing.T) string {
-	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_C", "test-placeholder-token-c")
+	return testAccountToken(t, "LLMGW_TEST_ACCOUNT_TOKEN_C")
 }
 
 func newMultiAccountForwarder(t *testing.T, upstreamURL string) (*Forwarder, []router.Target) {
@@ -168,6 +169,7 @@ func TestMultiAccountIdentityHeaders(t *testing.T) {
 func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
+	tokenB := testAccountTokenB(t)
 	var (
 		mu          sync.Mutex
 		seen        []string
@@ -180,7 +182,7 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 		fail := failSoonest
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer "+testAccountTokenB(t) && fail {
+		if auth == "Bearer "+tokenB && fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 			return
@@ -256,6 +258,7 @@ func TestMultiAccountExpiringCreditsPriority(t *testing.T) {
 func TestMultiAccountStickySession(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
+	tokenA := testAccountTokenA(t)
 	var (
 		mu    sync.Mutex
 		seen  []string
@@ -268,7 +271,7 @@ func TestMultiAccountStickySession(t *testing.T) {
 		fail := failA
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer "+testAccountTokenA(t) && fail {
+		if auth == "Bearer "+tokenA && fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 			return
@@ -407,6 +410,7 @@ func TestMultiAccountRoundRobin(t *testing.T) {
 
 func TestMultiAccountFallsBackToNextAccount(t *testing.T) {
 	t.Parallel()
+	tokenA := testAccountTokenA(t)
 	var (
 		mu   sync.Mutex
 		seen []string
@@ -417,7 +421,7 @@ func TestMultiAccountFallsBackToNextAccount(t *testing.T) {
 		seen = append(seen, auth)
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer "+testAccountTokenA(t) {
+		if auth == "Bearer "+tokenA {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error":{"message":"account a expired"}}`)
 			return

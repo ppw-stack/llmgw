@@ -65,6 +65,8 @@ mock 用 `api_key` 区分行为，所以测试配置能复现生产的两种异�
 | `MiniMax-M3.1-Flash` | `minimax(p0) → opencode-go(p1)` | minimax 恒 402 → 自动切到 opencode-go 并注入会话头 → **200** |
 | `deepseek-v4.1-flash` | `opencode-go(p0) → workbuddy(p1) → fangzhou(p2)` | 首选 opencode-go，网关注入会话头 → **200** |
 | `glm-5.3-flash` | `fangzhou(p0) → workbuddy(p0) → opencode-go(p1)` | 两个 p0 平局取 fangzhou → **200** |
+| `hy4-flash` | `workbuddy(p0)` | 单点，mock 正常应答 → **200** |
+| `kimi-k3.1-pro` | `workbuddy(p0)` | 单点，mock 正常应答 → **200** |
 
 ## 验证
 

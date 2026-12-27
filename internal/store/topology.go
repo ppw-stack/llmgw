@@ -12,6 +12,7 @@ import (
 	"github.com/pw/llmgw/internal/modelmeta"
 	"github.com/pw/llmgw/internal/preset"
 	"github.com/pw/llmgw/internal/secret"
+	"github.com/pw/llmgw/internal/workbuddy"
 )
 
 // InstanceSpec is the write form of an instance. The upstream key stays
@@ -39,6 +40,14 @@ type InstanceSpec struct {
 	// EncryptedMagpieWeb holds the encrypted management page configuration of
 	// a self-hosted magpie gateway. It is empty when the instance has none.
 	EncryptedMagpieWeb string
+	// EncryptedWorkBuddyAuth holds the encrypted WorkBuddy login session
+	// (tokens and account summary). It is empty until the operator logs in.
+	EncryptedWorkBuddyAuth string
+	// WorkBuddyAutoCheckin enables the daily check-in job for the accounts of
+	// a workbuddy preset instance.
+	WorkBuddyAutoCheckin bool
+	// WorkBuddyAutoTravel enables automatic Buddy (猫猫) travel dispatch.
+	WorkBuddyAutoTravel bool
 }
 
 // InstanceRecord is the storage form of an instance.
@@ -100,7 +109,8 @@ func (s *Store) CountInstances() (int, error) {
 // instanceRecordColumns lists the columns of an instance read, in the order
 // scanInstanceRecord expects them.
 const instanceRecordColumns = `id, name, preset, key_enc, quota_cred_enc, endpoints_json, models_json,
-	allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
+	allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc, workbuddy_auth_enc,
+	workbuddy_auto_checkin, workbuddy_auto_travel, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
 type rowScanner interface {
@@ -147,17 +157,21 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 		endpoints    string
 		models       string
 		allowPrivate int
+		autoCheckin  int
+		autoTravel   int
 		statuses     string
 		created      string
 		updated      string
 	)
 	if err := row.Scan(&rec.ID, &rec.Name, &rec.Preset, &rec.EncryptedKey, &rec.EncryptedQuotaCredential,
 		&endpoints, &models, &allowPrivate, &rec.SessionHeader, &statuses, &rec.EncryptedProxyURL,
-		&rec.EncryptedMagpieWeb, &rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs,
-		&created, &updated); err != nil {
+		&rec.EncryptedMagpieWeb, &rec.EncryptedWorkBuddyAuth, &autoCheckin, &autoTravel,
+		&rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs, &created, &updated); err != nil {
 		return InstanceRecord{}, err
 	}
 	rec.AllowPrivateUpstream = allowPrivate != 0
+	rec.WorkBuddyAutoCheckin = autoCheckin != 0
+	rec.WorkBuddyAutoTravel = autoTravel != 0
 	if endpoints != "" {
 		if err := json.Unmarshal([]byte(endpoints), &rec.Endpoints); err != nil {
 			return InstanceRecord{}, fmt.Errorf("instance %q: bad endpoints: %w", rec.Name, err)
@@ -204,11 +218,13 @@ func (s *Store) CreateInstance(spec InstanceSpec) (*InstanceRecord, error) {
 	now := nowStamp()
 	res, err := s.db.Exec(`INSERT INTO instances(name, preset, key_enc, quota_cred_enc, endpoints_json,
 		models_json, allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc,
-		max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		workbuddy_auth_enc, workbuddy_auto_checkin, workbuddy_auto_travel, max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
-		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, now, now)
+		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, boolInt(spec.WorkBuddyAutoCheckin),
+		boolInt(spec.WorkBuddyAutoTravel),
+		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -241,14 +257,38 @@ func (s *Store) UpdateInstance(id int64, spec InstanceSpec) error {
 	}
 	res, err := s.db.Exec(`UPDATE instances SET name=?, preset=?, key_enc=?, quota_cred_enc=?, endpoints_json=?,
 		models_json=?, allow_private=?, session_header=?, failover_statuses_json=?, proxy_url_enc=?, magpie_web_enc=?,
-		max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
+		workbuddy_auth_enc=?, workbuddy_auto_checkin=?, workbuddy_auto_travel=?, max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
-		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
+		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, boolInt(spec.WorkBuddyAutoCheckin),
+		boolInt(spec.WorkBuddyAutoTravel),
+		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
 	if err != nil {
-		return err
+		return fmt.Errorf("update instance %d: %w", id, err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read updated instance count for %d: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetInstanceWorkBuddyAuth replaces the encrypted WorkBuddy login session of
+// one instance. An empty encrypted value clears the stored session.
+func (s *Store) SetInstanceWorkBuddyAuth(id int64, encrypted string) error {
+	res, err := s.db.Exec(`UPDATE instances SET workbuddy_auth_enc=?, updated_at=? WHERE id=?`,
+		encrypted, nowStamp(), id)
+	if err != nil {
+		return fmt.Errorf("update WorkBuddy auth for instance %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read WorkBuddy auth update count for %d: %w", id, err)
+	}
+	if n == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -455,12 +495,45 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 	instances := make([]config.Instance, 0, len(records))
 	for _, rec := range records {
 		key := ""
+		var apiKeys []string
+		var accountCredentials []config.AccountCredential
 		if rec.EncryptedKey != "" {
 			plain, err := box.Decrypt(rec.EncryptedKey)
 			if err != nil {
 				return nil, nil, fmt.Errorf("instance %q: cannot decrypt upstream key: %w", rec.Name, err)
 			}
 			key = plain
+		}
+		if rec.EncryptedWorkBuddyAuth != "" {
+			plain, err := box.Decrypt(rec.EncryptedWorkBuddyAuth)
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: cannot decrypt WorkBuddy auth: %w", rec.Name, err)
+			}
+			accounts, err := workbuddy.DecodeStoredAccounts(plain)
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: decode WorkBuddy auth: %w", rec.Name, err)
+			}
+			for _, auth := range accounts {
+				if auth.AccessToken != "" {
+					apiKeys = append(apiKeys, auth.AccessToken)
+					var creditsExpire time.Time
+					if auth.Credits != nil && auth.Credits.EarliestExpiry != "" {
+						if parsed, parseErr := time.Parse(time.RFC3339, auth.Credits.EarliestExpiry); parseErr == nil {
+							creditsExpire = parsed
+						}
+					}
+					accountCredentials = append(accountCredentials, config.AccountCredential{
+						Token:           auth.AccessToken,
+						UID:             auth.Account.UID,
+						EnterpriseID:    auth.Account.EnterpriseID,
+						Domain:          auth.Domain,
+						CreditsExpireAt: creditsExpire,
+					})
+				}
+			}
+			if len(apiKeys) > 0 {
+				key = apiKeys[0]
+			}
 		}
 		credential, err := decryptQuotaCredential(box, rec.EncryptedQuotaCredential)
 		if err != nil {
@@ -482,6 +555,8 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 			Name:                 rec.Name,
 			Preset:               rec.Preset,
 			APIKey:               key,
+			APIKeys:              apiKeys,
+			Accounts:             accountCredentials,
 			QuotaCredential:      credential,
 			Endpoints:            rec.Endpoints,
 			Models:               rec.Models,

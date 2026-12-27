@@ -25,6 +25,125 @@ export interface BreakerStatus {
 }
 
 /** GET /admin/api/instances 中的单个上游接入点 */
+/** WorkBuddy 登录账号摘要 */
+export interface WorkBuddyAccountView {
+  uid: string;
+  nickname?: string;
+  type?: string;
+  enterprise_id?: string;
+  expires_at?: string;
+  refresh_expires_at?: string;
+  device_id?: string;
+  last_checkin_date?: string;
+  last_checkin_at?: string;
+  last_checkin_status?: string;
+  checkin_status?: WorkBuddyCheckinStatus;
+  travel_status?: WorkBuddyTravelStatus;
+  credits?: WorkBuddyCreditsInfo;
+  expired?: boolean;
+}
+
+/** 等待完成的 WorkBuddy 浏览器登录 */
+export interface WorkBuddyLoginView {
+  login_id: string;
+  auth_url?: string;
+  status: 'pending' | 'error';
+  error?: string;
+  expires_at?: string;
+}
+
+/** workbuddy 预设接入点的登录状态 */
+export interface WorkBuddyAuthView {
+  status: 'idle' | 'pending' | 'authenticated' | 'expired' | 'error';
+  accounts: WorkBuddyAccountView[];
+  logins?: WorkBuddyLoginView[];
+  error?: string;
+}
+
+/** WorkBuddy 账号积分（credits）快照 */
+export interface WorkBuddyCreditsInfo {
+  remaining: number;
+  total: number;
+  used: number;
+  unlimited?: boolean;
+  plan?: string;
+  earliest_expiry?: string;
+  expiring_packages?: WorkBuddyCreditPackage[];
+  updated_at?: string;
+}
+
+export interface WorkBuddyCreditPackage {
+  package_code?: string;
+  package_name?: string;
+  remaining: number;
+  expires_at?: string;
+  grant_source?: string;
+  grant_reason?: string;
+}
+
+export interface WorkBuddyCheckinMilestone {
+  days: number;
+  type: string;
+  credit: number;
+  claimed: boolean;
+}
+
+export interface WorkBuddyCheckinTierInfo {
+  current: { daily_credit: number; max_credits: number };
+  upgrades?: { daily_credit: number; max_credits: number; max_credits_diff: number }[];
+}
+
+export interface WorkBuddyCheckinStatus {
+  active: boolean;
+  today_checked_in: boolean;
+  streak_days: number;
+  daily_credit: number;
+  today_credit: number;
+  is_streak_day: boolean;
+  next_streak_day: number;
+  streak_bonus_days?: unknown;
+  streak_bonus_credit?: unknown;
+  checkin_dates?: string[];
+  total_credits: number;
+  cumulative_days: number;
+  milestones?: WorkBuddyCheckinMilestone[];
+  tier_info?: WorkBuddyCheckinTierInfo;
+  start_time?: unknown;
+  end_time?: unknown;
+  theme_name?: unknown;
+  season?: unknown;
+  activity_name?: unknown;
+  claim_button_text?: unknown;
+  action_button?: unknown;
+  updated_at?: string;
+}
+
+/** 猫猫（Buddy）旅行状态 */
+export interface WorkBuddyTravelStatus {
+  state: string;
+  daily_limit_reached: boolean;
+  buddy_id?: number;
+  record_id?: number;
+  depart_at?: number;
+  arrive_at?: number;
+  server_now?: number;
+  duration_hours?: number;
+  reward_credit?: number;
+  reward_type?: string;
+  reward_energy?: number;
+  updated_at?: string;
+  location?: unknown;
+  letter?: unknown;
+  use_deeplink?: string;
+}
+
+/** POST /admin/api/instances/{id}/workbuddy/login 的响应 */
+export interface WorkBuddyLoginResponse {
+  login_id: string;
+  auth_url: string;
+  expires_in: number;
+}
+
 export interface Instance {
   id: number;
   name: string;
@@ -50,6 +169,12 @@ export interface Instance {
   proxy_has_auth?: boolean;
   /** magpie 网关管理页面的配置；仅 magpie 预设接入点且已配置时存在 */
   magpie_web?: MagpieWebView;
+  /** workbuddy 预设接入点的登录状态 */
+  workbuddy_auth?: WorkBuddyAuthView;
+  /** workbuddy 预设接入点是否开启每日自动签到 */
+  workbuddy_auto_checkin: boolean;
+  /** workbuddy 预设接入点是否开启自动派猫猫旅行 */
+  workbuddy_auto_travel: boolean;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -96,6 +221,10 @@ export interface InstancePayload {
    * url 与 key 都为空表示清除
    */
   magpie_web?: MagpieWebPayload;
+  /** workbuddy 预设接入点是否开启每日自动签到 */
+  workbuddy_auto_checkin?: boolean;
+  /** workbuddy 预设接入点是否开启自动派猫猫旅行 */
+  workbuddy_auto_travel?: boolean;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;
@@ -171,6 +300,8 @@ export interface InstancePreset {
   openai_base_url: string;
   anthropic_base_url: string;
   models: string[];
+  /** 各上游模型的官方计费倍率（WorkBuddy credits），键为模型 ID，值为十进制字符串 */
+  model_multipliers?: Record<string, string>;
   /** 地址由部署位置决定，控制台允许填写/覆盖端点 */
   self_hosted?: boolean;
   /** 通常位于本机或内网，控制台默认勾选「允许指向内网 / 本机地址」 */

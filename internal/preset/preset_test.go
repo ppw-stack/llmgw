@@ -155,6 +155,57 @@ func TestMagpiePreset(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyPreset(t *testing.T) {
+	t.Parallel()
+	p, ok := Lookup("workbuddy")
+	if !ok {
+		t.Fatal("missing workbuddy preset")
+	}
+	if p.Label() != "WorkBuddy" || p.DefaultName != "workbuddy" {
+		t.Fatalf("workbuddy label/name = %q / %q", p.Label(), p.DefaultName)
+	}
+	// The gateway appends /chat/completions to the OpenAI base, which yields
+	// the WorkBuddy product gateway chat path /v2/chat/completions.
+	if p.OpenAIBaseURL != "https://www.workbuddy.cn/v2" {
+		t.Fatalf("openai base url = %q", p.OpenAIBaseURL)
+	}
+	if p.AnthropicBaseURL != "" {
+		t.Fatalf("workbuddy must not declare an anthropic base url: %q", p.AnthropicBaseURL)
+	}
+	for _, want := range []string{
+		"deepseek-v4.1-flash",
+		"glm-5.3-flash",
+		"hy4.1-flash",
+		"kimi-k3.1-pro",
+	} {
+		found := false
+		for _, model := range p.Models {
+			if model == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("workbuddy preset is missing model %q", want)
+		}
+	}
+	if got := p.ModelMultipliers["hy4.1-flash"]; got != "0.00" {
+		t.Errorf("hy4.1-flash multiplier = %q, want 0.00", got)
+	}
+	if got := p.ModelMultipliers["kimi-k3.1-pro"]; got != "0.97" {
+		t.Errorf("kimi-k3.1-pro multiplier = %q, want 0.97", got)
+	}
+	if len(p.ModelMultipliers) < 20 {
+		t.Errorf("workbuddy multipliers = %d entries", len(p.ModelMultipliers))
+	}
+	// Returned copies must not leak mutations into the catalog.
+	p.ModelMultipliers["hy4.1-flash"] = "9.99"
+	again, ok := Lookup("workbuddy")
+	if !ok || again.ModelMultipliers["hy4.1-flash"] != "0.00" {
+		t.Fatalf("workbuddy preset catalog was mutated: %v", again.ModelMultipliers["hy4.1-flash"])
+	}
+}
+
 func TestLabelsOmitEmptyVariant(t *testing.T) {
 	t.Parallel()
 	global, _ := Lookup("minimax-mplan-global")

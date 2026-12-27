@@ -90,6 +90,9 @@ CREATE TABLE IF NOT EXISTS instances (
     failover_statuses_json TEXT NOT NULL DEFAULT '[]',
     proxy_url_enc   TEXT    NOT NULL DEFAULT '',
     magpie_web_enc  TEXT    NOT NULL DEFAULT '',
+    workbuddy_auth_enc TEXT NOT NULL DEFAULT '',
+    workbuddy_auto_checkin INTEGER NOT NULL DEFAULT 0,
+    workbuddy_auto_travel INTEGER NOT NULL DEFAULT 0,
     max_fails       INTEGER NOT NULL DEFAULT 3,
     cooldown_secs   INTEGER NOT NULL DEFAULT 30,
     timeout_secs    INTEGER NOT NULL DEFAULT 0,
@@ -307,6 +310,18 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	if err := migrateInstanceMagpieWeb(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance magpie_web: %w", err)
+	}
+	if err := migrateInstanceWorkBuddyAuth(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance workbuddy auth: %w", err)
+	}
+	if err := migrateInstanceWorkBuddyAutoCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance workbuddy auto checkin: %w", err)
+	}
+	if err := migrateInstanceWorkBuddyAutoTravel(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance workbuddy auto travel: %w", err)
 	}
 	if err := migrateModelInstanceWindows(ctx, db, log); err != nil {
 		db.Close()
@@ -744,6 +759,75 @@ func migrateInstanceMagpieWeb(ctx context.Context, db *sql.DB, log *slog.Logger)
 		return fmt.Errorf("add instances magpie_web_enc column: %w", err)
 	}
 	log.Info("added the magpie_web_enc column to instances")
+	return nil
+}
+
+// migrateInstanceWorkBuddyAuth adds the column that holds the encrypted
+// WorkBuddy login session (access/refresh tokens and account summary) of an
+// instance. Existing rows keep an empty string and continue using api_key.
+//
+// The change carries the same properties as migrateInstanceMagpieWeb: it is
+// additive, a metadata-only ALTER TABLE with a constant DEFAULT, and safe to
+// roll back because the old code never selects workbuddy_auth_enc.
+func migrateInstanceWorkBuddyAuth(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["workbuddy_auth_enc"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN workbuddy_auth_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances workbuddy_auth_enc column: %w", err)
+	}
+	log.Info("added the workbuddy_auth_enc column to instances")
+	return nil
+}
+
+// migrateInstanceWorkBuddyAutoCheckin adds the per-instance toggle that
+// enables daily WorkBuddy account check-in. It is additive and safe to roll
+// back because older code never selects the column.
+func migrateInstanceWorkBuddyAutoCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["workbuddy_auto_checkin"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN workbuddy_auto_checkin INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add instances workbuddy_auto_checkin column: %w", err)
+	}
+	log.Info("added the workbuddy_auto_checkin column to instances")
+	return nil
+}
+
+// migrateInstanceWorkBuddyAutoTravel adds the per-instance toggle that
+// enables automatic Buddy (猫猫) travel dispatch. Additive and safe to roll back.
+func migrateInstanceWorkBuddyAutoTravel(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["workbuddy_auto_travel"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN workbuddy_auto_travel INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add instances workbuddy_auto_travel column: %w", err)
+	}
+	log.Info("added the workbuddy_auto_travel column to instances")
 	return nil
 }
 

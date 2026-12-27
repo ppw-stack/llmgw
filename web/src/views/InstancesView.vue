@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { api, formatMs } from '../api';
+import { api, formatMs, formatTime } from '../api';
 import AppIcon from '../components/AppIcon.vue';
 import BaseModal from '../components/BaseModal.vue';
 import CopyButton from '../components/CopyButton.vue';
@@ -18,6 +18,11 @@ import type {
   QuotaReport,
   QuotaReports,
   QuotaWindow,
+  WorkBuddyAuthView,
+  WorkBuddyCheckinStatus,
+  WorkBuddyCreditsInfo,
+  WorkBuddyLoginResponse,
+  WorkBuddyTravelStatus,
 } from '../types';
 import { confirmAction } from '../utils/confirm';
 import { errorMessage } from '../utils/error';
@@ -72,6 +77,10 @@ interface InstanceForm {
   magpieWebKeyHint: string;
   /** 存量管理页面地址，用于判断地址是否被修改 */
   magpieWebStoredUrl: string;
+  /** WorkBuddy 每日自动签到 */
+  workBuddyAutoCheckin: boolean;
+  /** WorkBuddy 自动派猫猫旅行 */
+  workBuddyAutoTravel: boolean;
   maxFails: string;
   cooldownSecs: string;
   timeoutSecs: string;
@@ -95,6 +104,12 @@ const candidatesError = ref('');
 const testingIds = ref<Record<number, boolean>>({});
 const testResults = ref<Record<number, InstanceTestResponse>>({});
 const testErrors = ref<Record<number, string>>({});
+
+/** WorkBuddy 登录：发起中 / 刷新与退出进行中 / 错误 / 轮询定时器。 */
+const wbStarting = ref<Record<number, boolean>>({});
+const wbBusy = ref<Record<number, boolean>>({});
+const wbErrors = ref<Record<number, string>>({});
+const wbPollTimers = new Map<number, number>();
 
 /** 弹窗草稿连通性测试状态。 */
 const draftTesting = ref(false);
@@ -226,6 +241,9 @@ const isSelfHostedPreset = computed<boolean>(() => selectedPreset.value?.self_ho
 /** 该预设是 magpie 自托管网关：只有它能配置管理页面。 */
 const isMagpiePreset = computed<boolean>(() => selectedPreset.value?.id === 'magpie');
 
+/** 该预设是 WorkBuddy：API Key 可留空，创建后在卡片上完成浏览器登录。 */
+const isWorkBuddyPreset = computed<boolean>(() => selectedPreset.value?.id === 'workbuddy');
+
 /** 该预设需要单独配置额度查询凭证：火山方舟读套餐额度要用 Access Key 对。 */
 const needsQuotaCredential = computed<boolean>(() => selectedPreset.value?.quota?.kind === 'ark');
 
@@ -253,6 +271,32 @@ const builtinEndpoints = computed<InstanceEndpoint[]>(() => {
 const declaredModelCount = computed(() =>
   editing.value ? modelLines(editing.value.modelsText).length : 0,
 );
+
+/** WorkBuddy 模型列表（官方倍率 + 当前已声明的未知模型），按倍率升序。 */
+const workBuddyModelRows = computed<{ model: string; multiplier: string }[]>(() => {
+  if (selectedPreset.value?.id !== 'workbuddy') {
+    return [];
+  }
+  const multipliers = selectedPreset.value.model_multipliers ?? {};
+  const rows = Object.entries(multipliers)
+    .map(([model, multiplier]) => ({ model, multiplier }))
+    .sort((a, b) => {
+      const diff = Number(a.multiplier) - Number(b.multiplier);
+      return diff !== 0 ? diff : a.model.localeCompare(b.model);
+    });
+  const known = new Set(rows.map((row) => row.model));
+  const form = editing.value;
+  if (form) {
+    for (const line of modelLines(form.modelsText)) {
+      const model = modelLineUpstream(line);
+      if (model && !known.has(model)) {
+        known.add(model);
+        rows.push({ model, multiplier: '' });
+      }
+    }
+  }
+  return rows;
+});
 
 /** 按搜索关键字过滤后的候选模型列表。 */
 const filteredCandidates = computed(() => {
@@ -344,6 +388,8 @@ function newForm(): InstanceForm {
     magpieWebKey: '',
     magpieWebKeyHint: '',
     magpieWebStoredUrl: '',
+    workBuddyAutoCheckin: false,
+    workBuddyAutoTravel: false,
     maxFails: '3',
     cooldownSecs: '30',
     timeoutSecs: '0',
@@ -432,6 +478,32 @@ function modelLines(text: string): string[] {
     .filter(Boolean);
 }
 
+function modelLineUpstream(line: string): string {
+  const idx = line.indexOf('=');
+  return (idx >= 0 ? line.slice(idx + 1) : line).trim();
+}
+
+function isDeclaredWorkBuddyModel(model: string): boolean {
+  const form = editing.value;
+  if (!form) {
+    return false;
+  }
+  return modelLines(form.modelsText).some((line) => modelLineUpstream(line) === model);
+}
+
+function toggleWorkBuddyModel(model: string): void {
+  const form = editing.value;
+  if (!form) {
+    return;
+  }
+  const lines = modelLines(form.modelsText);
+  const remaining = lines.filter((line) => modelLineUpstream(line) !== model);
+  if (remaining.length === lines.length) {
+    remaining.push(model);
+  }
+  form.modelsText = remaining.join('\n');
+}
+
 /** 清空上一次查询留下的候选模型。 */
 function resetCandidates() {
   candidates.value = [];
@@ -455,7 +527,7 @@ async function queryCandidates() {
   const apiKey = form.apiKey.trim();
   // 编辑已保存的接入点时可以留空：后端会复用已存储的 Key、端点与代理。
   const reuseStored = form.id !== null && !apiKey;
-  if (form.id === null && !apiKey) {
+  if (form.id === null && !apiKey && !isWorkBuddyPreset.value) {
     candidatesError.value = '请先填写上游 API Key';
     return;
   }
@@ -639,6 +711,11 @@ async function load() {
     ]);
     instances.value = instanceList;
     models.value = modelList;
+    for (const inst of instanceList) {
+      if (inst.workbuddy_auth?.status === 'pending') {
+        scheduleWorkBuddyPoll(inst.id);
+      }
+    }
   } catch (e) {
     error.value = errorMessage(e);
   } finally {
@@ -684,6 +761,8 @@ function openEdit(inst: Instance) {
     magpieWebKey: '',
     magpieWebKeyHint: inst.magpie_web?.key_hint ?? '',
     magpieWebStoredUrl: inst.magpie_web?.url ?? '',
+    workBuddyAutoCheckin: inst.workbuddy_auto_checkin,
+    workBuddyAutoTravel: inst.workbuddy_auto_travel,
     maxFails: String(inst.max_fails),
     cooldownSecs: String(inst.cooldown_secs),
     timeoutSecs: String(inst.timeout_secs),
@@ -827,7 +906,7 @@ async function save() {
     error.value = '请填写接入点名称';
     return;
   }
-  if (f.id === null && !f.apiKey.trim()) {
+  if (f.id === null && !f.apiKey.trim() && !isWorkBuddyPreset.value) {
     error.value = '请填写上游 API Key';
     return;
   }
@@ -872,8 +951,12 @@ async function save() {
     }
     payload.endpoints = endpoints;
   }
-  if (f.id === null || f.apiKey.trim()) {
+  if (!isWorkBuddyPreset.value && (f.id === null || f.apiKey.trim())) {
     payload.api_key = f.apiKey.trim();
+  }
+  if (isWorkBuddyPreset.value) {
+    payload.workbuddy_auto_checkin = f.workBuddyAutoCheckin;
+    payload.workbuddy_auto_travel = f.workBuddyAutoTravel;
   }
 
   const quotaAccessKeyId = f.quotaAccessKeyId.trim();
@@ -981,6 +1064,303 @@ async function resetBreaker(inst: Instance) {
   }
 }
 
+function isWorkBuddyInstance(inst: Instance): boolean {
+  return inst.preset === 'workbuddy';
+}
+
+/** 找到并原地更新列表里的接入点对象。 */
+function patchInstanceAuth(id: number, auth: WorkBuddyAuthView): void {
+  const inst = instances.value.find((item) => item.id === id);
+  if (inst) {
+    inst.workbuddy_auth = auth;
+  }
+}
+
+function stopWorkBuddyPoll(id: number): void {
+  const timer = wbPollTimers.get(id);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    wbPollTimers.delete(id);
+  }
+}
+
+function scheduleWorkBuddyPoll(id: number): void {
+  stopWorkBuddyPoll(id);
+  const timer = window.setTimeout(() => {
+    void pollWorkBuddyStatus(id);
+  }, 1500);
+  wbPollTimers.set(id, timer);
+}
+
+async function pollWorkBuddyStatus(id: number): Promise<void> {
+  try {
+    const view = await api<WorkBuddyAuthView>(`/instances/${id}/workbuddy/login`);
+    patchInstanceAuth(id, view);
+    const hasPending = (view.logins ?? []).some((item) => item.status === 'pending');
+    if (hasPending) {
+      scheduleWorkBuddyPoll(id);
+      return;
+    }
+    wbErrors.value = { ...wbErrors.value, [id]: '' };
+    await load();
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [id]: errorMessage(e) };
+  }
+}
+
+function isTrustedWorkBuddyAuthUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn');
+  } catch {
+    return false;
+  }
+}
+
+async function startWorkBuddyLogin(inst: Instance): Promise<void> {
+  wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
+  wbStarting.value = { ...wbStarting.value, [inst.id]: true };
+  try {
+    const res = await api<WorkBuddyLoginResponse>(`/instances/${inst.id}/workbuddy/login`, {
+      method: 'POST',
+    });
+    const current = instances.value.find((item) => item.id === inst.id)?.workbuddy_auth;
+    patchInstanceAuth(inst.id, {
+      status: 'pending',
+      accounts: current?.accounts ?? [],
+      logins: [
+        ...(current?.logins ?? []),
+        { login_id: res.login_id, auth_url: res.auth_url, status: 'pending' },
+      ],
+    });
+    scheduleWorkBuddyPoll(inst.id);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbStarting.value = omitKey(wbStarting.value, inst.id);
+  }
+}
+
+async function cancelWorkBuddyLogin(inst: Instance, loginId: string): Promise<void> {
+  try {
+    const view = await api<WorkBuddyAuthView>(
+      `/instances/${inst.id}/workbuddy/login/${encodeURIComponent(loginId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+    patchInstanceAuth(inst.id, view);
+    if (!(view.logins ?? []).some((item) => item.status === 'pending')) {
+      stopWorkBuddyPoll(inst.id);
+    }
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  }
+}
+
+async function logoutWorkBuddyAccount(inst: Instance, uid: string): Promise<void> {
+  wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
+  wbBusy.value = { ...wbBusy.value, [inst.id]: true };
+  try {
+    const view = await api<WorkBuddyAuthView>(
+      `/instances/${inst.id}/workbuddy/accounts/${encodeURIComponent(uid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+    patchInstanceAuth(inst.id, view);
+    await load();
+    showToast(`已退出 WorkBuddy 账号 ${uid}`);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbBusy.value = omitKey(wbBusy.value, inst.id);
+  }
+}
+
+async function clearWorkBuddyLogins(inst: Instance): Promise<void> {
+  try {
+    const view = await api<WorkBuddyAuthView>(`/instances/${inst.id}/workbuddy/login`, {
+      method: 'DELETE',
+    });
+    patchInstanceAuth(inst.id, view);
+    stopWorkBuddyPoll(inst.id);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  }
+}
+
+async function logoutWorkBuddy(inst: Instance): Promise<void> {
+  wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
+  wbBusy.value = { ...wbBusy.value, [inst.id]: true };
+  stopWorkBuddyPoll(inst.id);
+  try {
+    const view = await api<WorkBuddyAuthView>(`/instances/${inst.id}/workbuddy/logout`, {
+      method: 'POST',
+    });
+    patchInstanceAuth(inst.id, view);
+    await load();
+    showToast(`已退出 WorkBuddy「${inst.name}」的登录`);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbBusy.value = omitKey(wbBusy.value, inst.id);
+  }
+}
+
+async function refreshWorkBuddyToken(inst: Instance): Promise<void> {
+  wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
+  wbBusy.value = { ...wbBusy.value, [inst.id]: true };
+  try {
+    const view = await api<WorkBuddyAuthView>(`/instances/${inst.id}/workbuddy/refresh`, {
+      method: 'POST',
+    });
+    patchInstanceAuth(inst.id, view);
+    await load();
+    showToast(`已刷新 WorkBuddy「${inst.name}」的令牌`);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbBusy.value = omitKey(wbBusy.value, inst.id);
+  }
+}
+
+function wbStatusLabel(status: WorkBuddyAuthView['status'] | undefined): string {
+  switch (status) {
+    case 'authenticated':
+      return '已登录';
+    case 'pending':
+      return '等待登录';
+    case 'expired':
+      return '已过期';
+    case 'error':
+      return '异常';
+    default:
+      return '未登录';
+  }
+}
+
+function shortDeviceID(id: string | undefined): string {
+  return id ? id.slice(0, 8) : '';
+}
+
+function formatWorkBuddyCredits(credits: WorkBuddyCreditsInfo | undefined): string {
+  if (!credits) {
+    return '';
+  }
+  if (credits.unlimited) {
+    return '积分无限';
+  }
+  return `积分剩余 ${credits.remaining}/${credits.total}`;
+}
+
+function workBuddyCreditsTitle(credits: WorkBuddyCreditsInfo | undefined): string {
+  if (!credits) {
+    return '';
+  }
+  const parts: string[] = [];
+  if (credits.plan) {
+    parts.push(credits.plan);
+  }
+  if (credits.earliest_expiry) {
+    parts.push(`最近过期 ${formatTime(credits.earliest_expiry)}`);
+  }
+  const nearest = credits.expiring_packages?.[0];
+  if (nearest) {
+    const label = nearest.package_name || nearest.package_code || '积分包';
+    parts.push(`${label} 剩余 ${Math.round(nearest.remaining * 100) / 100}`);
+  }
+  if (credits.updated_at) {
+    parts.push(`更新于 ${formatTime(credits.updated_at)}`);
+  }
+  return parts.join(' · ');
+}
+
+function workBuddyCheckinTitle(status: WorkBuddyCheckinStatus | undefined): string {
+  if (!status) {
+    return '';
+  }
+  const parts: string[] = [];
+  if (typeof status.activity_name === 'string' && status.activity_name) {
+    parts.push(status.activity_name);
+  }
+  parts.push(`连续签到 ${status.streak_days} 天`);
+  parts.push(`累计 ${status.cumulative_days} 天`);
+  if (status.next_streak_day > 0) {
+    parts.push(`下一连签里程碑第 ${status.next_streak_day} 天`);
+  }
+  if (status.total_credits > 0) {
+    parts.push(`累计签到积分 ${status.total_credits}`);
+  }
+  const milestones = status.milestones ?? [];
+  if (milestones.length) {
+    const claimed = milestones.filter((item) => item.claimed).length;
+    parts.push(`里程碑已领 ${claimed}/${milestones.length}`);
+  }
+  if (status.tier_info) {
+    parts.push(
+      `当前档位 每日 ${status.tier_info.current.daily_credit} / 上限 ${status.tier_info.current.max_credits}`,
+    );
+  }
+  if (status.updated_at) {
+    parts.push(`更新于 ${formatTime(status.updated_at)}`);
+  }
+  return parts.join(' · ');
+}
+
+function workBuddyTravelLabel(status: WorkBuddyTravelStatus | undefined): string {
+  if (!status) {
+    return '';
+  }
+  switch (status.state) {
+    case 'traveling':
+      return '猫猫旅行中';
+    case 'arrived':
+      return '猫猫已返航';
+    case 'idle':
+      return status.daily_limit_reached ? '猫猫今日已出行' : '猫猫待出发';
+    default:
+      return `猫猫${status.state}`;
+  }
+}
+
+function workBuddyTravelTitle(status: WorkBuddyTravelStatus | undefined): string {
+  if (!status) {
+    return '';
+  }
+  const parts: string[] = [workBuddyTravelLabel(status)];
+  if (status.state === 'traveling' && status.arrive_at) {
+    parts.push(`预计返航 ${formatTime(new Date(status.arrive_at * 1000).toISOString())}`);
+  }
+  if (status.reward_credit) {
+    parts.push(`奖励 ${status.reward_credit} 积分`);
+  }
+  if (status.reward_energy) {
+    parts.push(`奖励 ${status.reward_energy} 能量`);
+  }
+  if (status.updated_at) {
+    parts.push(`更新于 ${formatTime(status.updated_at)}`);
+  }
+  return parts.join(' · ');
+}
+
+function wbStatusClass(status: WorkBuddyAuthView['status'] | undefined): string {
+  switch (status) {
+    case 'authenticated':
+      return 'ok';
+    case 'pending':
+      return 'accent';
+    case 'expired':
+    case 'error':
+      return 'danger';
+    default:
+      return '';
+  }
+}
+
 /** 刷新列表与额度。 */
 async function refresh() {
   await load();
@@ -1017,6 +1397,10 @@ onUnmounted(() => {
   if (tickTimer !== undefined) {
     window.clearInterval(tickTimer);
   }
+  for (const timer of wbPollTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  wbPollTimers.clear();
   document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>
@@ -1107,6 +1491,24 @@ onUnmounted(() => {
             <span>打开 Magpie</span>
           </button>
           <button
+            v-if="isWorkBuddyInstance(inst)"
+            type="button"
+            class="ghost sm"
+            :disabled="Boolean(wbStarting[inst.id])"
+            @click="startWorkBuddyLogin(inst)"
+          >
+            <AppIcon name="lock" :size="13" />
+            <span>
+              {{
+                wbStarting[inst.id]
+                  ? '发起中…'
+                  : (inst.workbuddy_auth?.accounts.length ?? 0) > 0
+                    ? '再登录账号'
+                    : '登录 WorkBuddy'
+              }}
+            </span>
+          </button>
+          <button
             type="button"
             class="ghost sm"
             :disabled="Boolean(testingIds[inst.id])"
@@ -1124,6 +1526,176 @@ onUnmounted(() => {
             <span>删除</span>
           </button>
         </div>
+      </div>
+
+      <div v-if="isWorkBuddyInstance(inst)" class="quota-box">
+        <div class="row space-between">
+          <span class="quota-title">WorkBuddy 登录</span>
+          <span class="badge" :class="wbStatusClass(inst.workbuddy_auth?.status)">
+            {{ wbStatusLabel(inst.workbuddy_auth?.status) }}
+          </span>
+        </div>
+
+        <div
+          v-for="account in inst.workbuddy_auth?.accounts ?? []"
+          :key="account.uid"
+          class="row space-between"
+          style="gap: 8px; flex-wrap: wrap; align-items: center"
+        >
+          <span class="small">
+            <code>{{ account.nickname || account.uid }}</code>
+            <span v-if="account.nickname && account.uid" class="muted">（{{ account.uid }}）</span>
+            <span v-if="account.device_id" class="muted">
+              · 指纹 <code>{{ shortDeviceID(account.device_id) }}</code>
+            </span>
+            <template v-if="account.checkin_status">
+              <span v-if="!account.checkin_status.active" class="muted">· 签到活动未开启</span>
+              <template v-else>
+                <span class="muted">· 连签 {{ account.checkin_status.streak_days }} 天</span>
+                <span class="badge" :class="account.checkin_status.today_checked_in ? 'ok' : 'off'">
+                  {{ account.checkin_status.today_checked_in ? '今日已签' : '今日未签' }}
+                </span>
+                <span v-if="account.checkin_status.today_credit > 0" class="muted">
+                  今日 +{{ account.checkin_status.today_credit }}
+                </span>
+                <span v-else-if="account.checkin_status.daily_credit > 0" class="muted">
+                  每日 +{{ account.checkin_status.daily_credit }}
+                </span>
+                <span class="muted" :title="workBuddyCheckinTitle(account.checkin_status)">
+                  · 累计 {{ account.checkin_status.cumulative_days }} 天
+                </span>
+              </template>
+            </template>
+            <span v-else-if="account.last_checkin_date" class="muted">
+              · 已签到 {{ account.last_checkin_date }}
+            </span>
+            <span
+              v-if="account.credits"
+              class="badge"
+              :class="account.credits.unlimited ? 'ok' : 'accent'"
+              :title="workBuddyCreditsTitle(account.credits)"
+            >
+              {{ formatWorkBuddyCredits(account.credits) }}
+            </span>
+            <span
+              v-if="account.travel_status"
+              class="badge"
+              :class="
+                account.travel_status.state === 'traveling'
+                  ? 'accent'
+                  : account.travel_status.state === 'arrived'
+                    ? 'ok'
+                    : 'off'
+              "
+              :title="workBuddyTravelTitle(account.travel_status)"
+            >
+              {{ workBuddyTravelLabel(account.travel_status) }}
+            </span>
+            <span v-if="account.expired" class="badge danger">令牌已过期</span>
+            <span v-else-if="account.expires_at" class="muted">
+              · 有效至 {{ formatTime(account.expires_at) }}
+            </span>
+          </span>
+          <button
+            type="button"
+            class="ghost danger sm"
+            :disabled="Boolean(wbBusy[inst.id])"
+            @click="logoutWorkBuddyAccount(inst, account.uid)"
+          >
+            <AppIcon name="logout" :size="13" />
+            <span>退出该账号</span>
+          </button>
+        </div>
+
+        <div
+          v-if="(inst.workbuddy_auth?.accounts.length ?? 0) > 0"
+          class="row"
+          style="gap: 8px; flex-wrap: wrap"
+        >
+          <button
+            type="button"
+            class="ghost sm"
+            :disabled="Boolean(wbBusy[inst.id])"
+            @click="refreshWorkBuddyToken(inst)"
+          >
+            <AppIcon name="refresh" :size="13" />
+            <span>刷新全部令牌</span>
+          </button>
+          <button
+            type="button"
+            class="ghost danger sm"
+            :disabled="Boolean(wbBusy[inst.id])"
+            @click="logoutWorkBuddy(inst)"
+          >
+            <AppIcon name="logout" :size="13" />
+            <span>退出全部账号</span>
+          </button>
+        </div>
+
+        <template v-if="inst.workbuddy_auth?.logins?.length">
+          <div class="row space-between">
+            <span class="small">等待完成的登录（可同时登录多个账号）：</span>
+            <button type="button" class="ghost sm" @click="clearWorkBuddyLogins(inst)">
+              <AppIcon name="close" :size="13" />
+              <span>取消全部</span>
+            </button>
+          </div>
+          <div
+            v-for="login in inst.workbuddy_auth?.logins ?? []"
+            :key="login.login_id"
+            class="row"
+            style="gap: 8px; flex-wrap: wrap; align-items: center"
+          >
+            <template v-if="login.status === 'pending'">
+              <a
+                v-if="isTrustedWorkBuddyAuthUrl(login.auth_url)"
+                class="btn ghost sm"
+                :href="login.auth_url"
+                target="_blank"
+                rel="noreferrer"
+              >
+                <AppIcon name="external" :size="13" />
+                <span>打开 WorkBuddy 登录页</span>
+              </a>
+              <span v-if="login.expires_at" class="small muted">
+                有效期至 {{ formatTime(login.expires_at) }}
+              </span>
+              <button
+                type="button"
+                class="ghost sm"
+                @click="cancelWorkBuddyLogin(inst, login.login_id)"
+              >
+                <AppIcon name="close" :size="13" />
+                <span>取消</span>
+              </button>
+            </template>
+            <template v-else>
+              <span class="small status-bad">{{ login.error || '登录失败' }}</span>
+              <button
+                type="button"
+                class="ghost sm"
+                @click="cancelWorkBuddyLogin(inst, login.login_id)"
+              >
+                <AppIcon name="close" :size="13" />
+                <span>移除</span>
+              </button>
+            </template>
+          </div>
+        </template>
+
+        <p v-if="wbErrors[inst.id]" class="small status-bad">{{ wbErrors[inst.id] }}</p>
+        <p v-if="inst.workbuddy_auth?.error" class="small status-bad">
+          {{ inst.workbuddy_auth.error }}
+        </p>
+        <p
+          v-if="
+            (inst.workbuddy_auth?.accounts.length ?? 0) === 0 &&
+            !inst.workbuddy_auth?.logins?.length
+          "
+          class="small muted"
+        >
+          尚未登录。点击「登录 WorkBuddy」获取授权链接；可重复点击以同时登录多个账号。
+        </p>
       </div>
 
       <div class="endpoint-list">
@@ -1305,7 +1877,7 @@ onUnmounted(() => {
             <input id="instance-name" v-model="editing.name" placeholder="例如 minimax" />
           </div>
 
-          <div class="field">
+          <div v-if="!isWorkBuddyPreset" class="field">
             <label for="instance-api-key">
               上游 API Key
               <span v-if="editing.id !== null && editing.keyHint" class="muted">
@@ -1331,6 +1903,47 @@ onUnmounted(() => {
                 </button>
               </span>
             </div>
+          </div>
+          <div v-else class="field">
+            <span class="field-caption">WorkBuddy 账号</span>
+            <p class="field-hint">
+              无需配置上游 API Key。保存后在接入点卡片上点击「登录
+              WorkBuddy」完成浏览器登录，网关会保存并自动续期账号令牌。
+            </p>
+          </div>
+        </div>
+
+        <div v-if="isWorkBuddyPreset" class="checkbox-card">
+          <input
+            id="instance-wb-auto-checkin"
+            v-model="editing.workBuddyAutoCheckin"
+            type="checkbox"
+          />
+          <div class="stack" style="gap: 4px">
+            <label for="instance-wb-auto-checkin" style="font-weight: 600; cursor: pointer">
+              每日自动签到
+            </label>
+            <p class="field-hint">
+              开启后，网关每天使用账号池中每个已登录的 WorkBuddy
+              账号自动完成签到（每日每账号一次，后台定时执行）。
+            </p>
+          </div>
+        </div>
+
+        <div v-if="isWorkBuddyPreset" class="checkbox-card">
+          <input
+            id="instance-wb-auto-travel"
+            v-model="editing.workBuddyAutoTravel"
+            type="checkbox"
+          />
+          <div class="stack" style="gap: 4px">
+            <label for="instance-wb-auto-travel" style="font-weight: 600; cursor: pointer">
+              自动派猫猫旅行
+            </label>
+            <p class="field-hint">
+              开启后，网关会在猫猫空闲且今日未达出行上限时自动派它去旅行；返航后自动领取积分奖励，后台每
+              5 分钟检查一次。
+            </p>
           </div>
         </div>
 
@@ -1450,26 +2063,50 @@ onUnmounted(() => {
         <!-- 4. 支持的模型 + 候选查询 -->
         <div class="form-section">
           <div class="row space-between">
-            <label for="instance-models" class="form-section-title">
+            <label v-if="!isWorkBuddyPreset" for="instance-models" class="form-section-title">
               支持的上游模型（每行一个，必填）
             </label>
+            <span v-else class="form-section-title">支持的上游模型（点击选择，必填）</span>
             <span class="badge">{{ declaredModelCount }} 个模型</span>
           </div>
 
-          <textarea
-            id="instance-models"
-            v-model="editing.modelsText"
-            rows="4"
-            placeholder="例如 MiniMax-M3.1-Flash"
-          />
+          <template v-if="isWorkBuddyPreset">
+            <p class="field-hint">
+              WorkBuddy 使用官方模型 ID
+              与倍率（按倍率升序）；点击模型加入/移出，已声明的模型高亮显示。保存后在卡片上登录账号即可。
+            </p>
+            <div v-if="workBuddyModelRows.length" class="tag-list">
+              <button
+                v-for="row in workBuddyModelRows"
+                :key="row.model"
+                type="button"
+                class="chip-btn"
+                :class="{ active: isDeclaredWorkBuddyModel(row.model) }"
+                :title="`点击添加/移除 ${row.model}`"
+                @click="toggleWorkBuddyModel(row.model)"
+              >
+                <span class="mono">{{ row.model }}</span>
+                <span v-if="row.multiplier" class="badge accent">×{{ row.multiplier }}</span>
+                <span v-else class="badge off">倍率未知</span>
+              </button>
+            </div>
+          </template>
 
-          <p class="field-hint">
-            <template v-if="selectedPreset?.dynamic_models">
-              模型名由 magpie 决定，通常是 <code>provider/model</code> 形式；填写 Key
-              后从上游拉取（已保存的接入点会复用已存 Key）。
-            </template>
-            模型页绑定该接入点时，仅允许从这里声明的上游模型名中选择。
-          </p>
+          <template v-else>
+            <textarea
+              id="instance-models"
+              v-model="editing.modelsText"
+              rows="4"
+              placeholder="例如 MiniMax-M3.1-Flash"
+            />
+            <p class="field-hint">
+              <template v-if="selectedPreset?.dynamic_models">
+                模型名由 magpie 决定，通常是 <code>provider/model</code> 形式；填写 Key
+                后从上游拉取（已保存的接入点会复用已存 Key）。
+              </template>
+              模型页绑定该接入点时，仅允许从这里声明的上游模型名中选择。
+            </p>
+          </template>
 
           <div
             v-if="editing.mode === 'builtin'"
@@ -1481,7 +2118,10 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="ghost sm"
-                  :disabled="candidatesLoading || (editing.id === null && !editing.apiKey.trim())"
+                  :disabled="
+                    candidatesLoading ||
+                    (!isWorkBuddyPreset && editing.id === null && !editing.apiKey.trim())
+                  "
                   @click="queryCandidates"
                 >
                   <AppIcon name="search" :size="13" />
@@ -1496,8 +2136,17 @@ onUnmounted(() => {
                   全部添加（{{ filteredCandidates.length }}）
                 </button>
               </div>
-              <span v-if="editing.id === null && !editing.apiKey.trim()" class="field-hint">
+              <span
+                v-if="editing.id === null && !editing.apiKey.trim() && !isWorkBuddyPreset"
+                class="field-hint"
+              >
                 请先填写上方 API Key
+              </span>
+              <span v-else-if="isWorkBuddyPreset && editing.id === null" class="field-hint">
+                保存接入点并登录 WorkBuddy 账号后可拉取上游模型
+              </span>
+              <span v-else-if="isWorkBuddyPreset && editing.id !== null" class="field-hint">
+                使用已登录的 WorkBuddy 账号令牌拉取上游模型
               </span>
               <span v-else-if="editing.id !== null && !editing.apiKey.trim()" class="field-hint">
                 将复用已保存的 API Key
@@ -1705,7 +2354,13 @@ onUnmounted(() => {
         <div class="row space-between">
           <button type="button" class="ghost" @click="closeModal">取消</button>
           <div class="row">
-            <button type="button" class="ghost" :disabled="draftTesting" @click="testDraft">
+            <button
+              v-if="!isWorkBuddyPreset"
+              type="button"
+              class="ghost"
+              :disabled="draftTesting"
+              @click="testDraft"
+            >
               <AppIcon name="activity" :size="14" />
               <span>{{ draftTesting ? '测试中…' : '测试连接' }}</span>
             </button>

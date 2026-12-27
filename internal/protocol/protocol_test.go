@@ -471,12 +471,10 @@ func TestDecodeResponsesRequestErrorsOnInvalidFields(t *testing.T) {
 }
 
 func TestAggregateStreamSizeLimitAndCancel(t *testing.T) {
-	old := maxAggregatedStreamBytes
-	maxAggregatedStreamBytes = 128
-	defer func() { maxAggregatedStreamBytes = old }()
+	t.Parallel()
 
 	big := strings.Repeat("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"abcdefghij\"}}]}\n\n", 4)
-	_, err := AggregateStream(context.Background(), io.NopCloser(strings.NewReader(big)), WireOpenAIChat, "m", 5*time.Second)
+	_, err := aggregateStream(context.Background(), io.NopCloser(strings.NewReader(big)), WireOpenAIChat, "m", 5*time.Second, 128)
 	if !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
 	}

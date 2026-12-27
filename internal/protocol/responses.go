@@ -188,7 +188,7 @@ func decodeResponsesInput(raw json.RawMessage, req *IRRequest) error {
 		case "function_call_output":
 			parts, err := decodeResponsesItemContent(item.Output)
 			if err != nil {
-				return err
+				return fmt.Errorf("decode OpenAI responses function_call_output content: %w", err)
 			}
 			req.Messages = append(req.Messages, IRMessage{
 				Role: "tool",
@@ -220,7 +220,7 @@ func decodeResponsesInput(raw json.RawMessage, req *IRRequest) error {
 			// Treat "message" or role-only objects as conversation messages.
 			parts, err := decodeResponsesItemContent(item.Content)
 			if err != nil {
-				return err
+				return fmt.Errorf("decode OpenAI responses message content: %w", err)
 			}
 			if len(parts) == 0 {
 				continue

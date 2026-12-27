@@ -15,8 +15,7 @@ import (
 
 // maxAggregatedStreamBytes caps total SSE data bytes buffered during
 // AggregateStream so a runaway upstream cannot exhaust gateway memory.
-// Var so tests can lower it.
-var maxAggregatedStreamBytes int64 = 64 << 20
+const maxAggregatedStreamBytes int64 = 64 << 20
 
 // StreamDecoder decodes upstream SSE frames into normalized IREvents.
 type StreamDecoder interface {
@@ -224,6 +223,10 @@ func StreamTranslate(
 // If the total SSE payload exceeds maxAggregatedStreamBytes, ErrResponseTooLarge
 // is returned.
 func AggregateStream(ctx context.Context, body io.ReadCloser, upstream WireProtocol, clientModel string, idle time.Duration) (*IRResponse, error) {
+	return aggregateStream(ctx, body, upstream, clientModel, idle, maxAggregatedStreamBytes)
+}
+
+func aggregateStream(ctx context.Context, body io.ReadCloser, upstream WireProtocol, clientModel string, idle time.Duration, maxBytes int64) (*IRResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -255,7 +258,7 @@ func AggregateStream(ctx context.Context, body io.ReadCloser, upstream WireProto
 			return nil, err
 		}
 		totalBytes += int64(len(frame.Data))
-		if totalBytes > maxAggregatedStreamBytes {
+		if maxBytes > 0 && totalBytes > maxBytes {
 			return nil, ErrResponseTooLarge
 		}
 		dec.Decode(frame, agg.Consume)

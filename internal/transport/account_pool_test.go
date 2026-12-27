@@ -23,15 +23,26 @@ import (
 )
 
 // Account tokens are injected via environment so no credential-shaped literal
-// lives in the test source. When the env var is missing the tests skip instead
-// of falling back to a placeholder that would mask a real config gap.
+// lives in the test source. When the env var is missing the tests fall back to
+// fixed, non-credential placeholder tokens: these tests only assert request
+// headers against a local httptest upstream, so placeholder values are enough
+// to keep the account-pool isolation regression tests executable everywhere.
 func testAccountToken(t *testing.T, envName string) string {
 	t.Helper()
 	if v := os.Getenv(envName); v != "" {
 		return v
 	}
-	t.Skipf("skipping: missing required test account token env %s", envName)
-	return ""
+	switch envName {
+	case "LLMGW_TEST_ACCOUNT_TOKEN_A":
+		return "test-account-a"
+	case "LLMGW_TEST_ACCOUNT_TOKEN_B":
+		return "test-account-b"
+	case "LLMGW_TEST_ACCOUNT_TOKEN_C":
+		return "test-account-c"
+	default:
+		t.Fatalf("unsupported test account token env %s", envName)
+		return ""
+	}
 }
 
 func testAccountTokenA(t *testing.T) string {

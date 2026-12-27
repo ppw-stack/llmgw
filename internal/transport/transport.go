@@ -1025,12 +1025,14 @@ type scopedClientEntry struct {
 }
 
 // clientFor returns an *http.Client whose Transport is isolated to the given
-// (proxyURL, account) pair. Go's standard http2.Transport pools connections
-// solely by target host:port, ignoring dynamic Proxy functions; isolating the
-// Transport per (proxy, account) guarantees distinct proxies actually dial
-// their configured proxy and distinct accounts never share one TLS/HTTP2
-// connection.
-func (f *Forwarder) clientFor(proxyURL *url.URL, cred config.AccountCredential) *http.Client {
+// (instance, proxyURL, account) pair. Go's standard http2.Transport pools
+// connections solely by target host:port, ignoring dynamic Proxy functions;
+// isolating the Transport per (proxy, account) guarantees distinct proxies
+// actually dial their configured proxy and distinct accounts never share one
+// TLS/HTTP2 connection. The instance is part of the key because the UID alone
+// is only unique within one instance: accounts on different instances that
+// happen to share a UID must not share a Transport.
+func (f *Forwarder) clientFor(instance string, proxyURL *url.URL, cred config.AccountCredential) *http.Client {
 	proxyKey := ""
 	if proxyURL != nil {
 		proxyKey = proxyURL.String()
@@ -1043,7 +1045,14 @@ func (f *Forwarder) clientFor(proxyURL *url.URL, cred config.AccountCredential) 
 	if proxyKey == "" && acctKey == "" {
 		return f.client
 	}
-	key := proxyKey + "|" + acctKey
+	key := instance + "|" + proxyKey + "|" + acctKey
+	if cred.Token != "" {
+		// Token fingerprint makes the key robust when two accounts share a
+		// UID but carry different tokens (e.g. same user re-logged into two
+		// instances with refreshed credentials).
+		sum := sha256.Sum256([]byte(cred.Token))
+		key += "|tok:" + hex.EncodeToString(sum[:8])
+	}
 	now := time.Now()
 
 	f.scopedClientsMu.Lock()
@@ -1119,7 +1128,7 @@ func (f *Forwarder) sendAccountRequest(
 		return nil, fmt.Errorf("create upstream account request: %w", err)
 	}
 	f.applyUpstreamHeaders(req, r, in, target, cred, crossProtocol)
-	return f.clientFor(proxyURL, cred).Do(req)
+	return f.clientFor(target.Instance, proxyURL, cred).Do(req)
 }
 
 func (f *Forwarder) selectAccounts(

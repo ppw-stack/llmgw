@@ -1045,14 +1045,11 @@ func (f *Forwarder) clientFor(instance string, proxyURL *url.URL, cred config.Ac
 	if proxyKey == "" && acctKey == "" {
 		return f.client
 	}
+	// Key on stable account identity only: the token rotates during refresh
+	// while the UID stays constant, so putting a token fingerprint in the key
+	// would mint a new Transport per refresh, drop reusable HTTP/2 connections
+	// and churn the LRU cache.
 	key := instance + "|" + proxyKey + "|" + acctKey
-	if cred.Token != "" {
-		// Token fingerprint makes the key robust when two accounts share a
-		// UID but carry different tokens (e.g. same user re-logged into two
-		// instances with refreshed credentials).
-		sum := sha256.Sum256([]byte(cred.Token))
-		key += "|tok:" + hex.EncodeToString(sum[:8])
-	}
 	now := time.Now()
 
 	f.scopedClientsMu.Lock()

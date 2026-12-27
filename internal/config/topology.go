@@ -197,6 +197,10 @@ type EffectiveInstance struct {
 	FailoverStatuses []int
 	// ProxyURL is the optional outbound proxy configured on this instance.
 	ProxyURL string
+	// StreamOnly and NoResponses mirror the built-in preset capabilities so
+	// the transport knows when to aggregate streams or translate /responses.
+	StreamOnly  bool
+	NoResponses bool
 }
 
 // EffectiveEndpoint is one protocol entrance of an instance.
@@ -621,13 +625,17 @@ func (c *Config) Effective() (Effective, error) {
 		}
 		supports[inst.Name] = names
 		endpoints := inst.Endpoints
-		if len(endpoints) == 0 && inst.Preset != "" {
-			// A preset instance that was not expanded yet still routes.
+		if inst.Preset != "" {
 			pr, ok := preset.Lookup(inst.Preset)
 			if !ok {
 				return Effective{}, fmt.Errorf("instance %q: unknown preset %q", inst.Name, inst.Preset)
 			}
-			endpoints = presetEndpoints(pr)
+			eff.StreamOnly = pr.StreamOnly
+			eff.NoResponses = pr.NoResponses
+			if len(endpoints) == 0 {
+				// A preset instance that was not expanded yet still routes.
+				endpoints = presetEndpoints(pr)
+			}
 		}
 		for _, ep := range endpoints {
 			if ep.BaseURL == "" {

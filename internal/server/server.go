@@ -513,7 +513,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, protocol, en
 		return
 	}
 
-	opts := router.ResolveOptions{}
+	opts := router.ResolveOptions{
+		NativeOnly: endpoint == transport.EndpointOpenAIImagesGenerations ||
+			endpoint == transport.EndpointOpenAIEmbeddings,
+	}
 	if snap := s.router.Snapshot(); snap != nil && snap.Strategies[meta.Model] == config.StrategySticky {
 		sessionKey, err := ingress.SessionKey(r.Header, key.ID, body)
 		if err != nil {

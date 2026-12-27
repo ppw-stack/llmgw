@@ -683,9 +683,9 @@ func TestCustomInstancePreservesClientUserAgent(t *testing.T) {
 // the wire instead of falling back to Go's default "Go-http-client/1.1".
 func TestStripClientHeadersOmitsDefaultGoUserAgent(t *testing.T) {
 	t.Parallel()
-	var got http.Header
+	got := make(chan http.Header, 1)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Clone()
+		got <- r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"strip-1","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
 	}))
@@ -727,10 +727,77 @@ func TestStripClientHeadersOmitsDefaultGoUserAgent(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if vals := got.Values("User-Agent"); len(vals) != 0 {
-		t.Fatalf("expected User-Agent to be omitted on the wire, got %q", vals)
+	select {
+	case headers := <-got:
+		if vals := headers.Values("User-Agent"); len(vals) != 0 {
+			t.Fatalf("expected User-Agent to be omitted on the wire, got %q", vals)
+		}
+		if headers.Get("X-Stainless-Lang") != "" {
+			t.Fatalf("leaked X-Stainless-Lang = %q", headers.Get("X-Stainless-Lang"))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for upstream request")
 	}
-	if got.Get("X-Stainless-Lang") != "" {
-		t.Fatalf("leaked X-Stainless-Lang = %q", got.Get("X-Stainless-Lang"))
+}
+
+// TestStripClientHeadersPreservesPresetUserAgent ensures enabling
+// StripClientHeaders alongside a preset User-Agent forwards the preset value
+// while still stripping client fingerprint headers.
+func TestStripClientHeadersPreservesPresetUserAgent(t *testing.T) {
+	t.Parallel()
+	got := make(chan http.Header, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"strip-2","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:      "strip-with-preset-ua",
+			APIKey:    upstreamTestKey(),
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: up.URL}},
+			Models:    []string{"m"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "strip-with-preset-ua", Upstream: "m"}},
+		}},
+	}
+	fwd, rt, _ := openTestRouterAndForwarder(t, cfg)
+	targets, err := rt.Resolve(config.ProtocolOpenAI, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets[0].StripClientHeaders = true
+	targets[0].Headers = map[string]string{"User-Agent": "PresetAgent/1.0"}
+
+	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("User-Agent", "custom-harness/1.0")
+	req.Header.Set("X-Stainless-Lang", "js")
+	rec := httptest.NewRecorder()
+	fwd.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Endpoint:  EndpointDefault,
+		Meta:      ingress.Meta{Model: "m", Stream: false, RawBody: raw},
+		Targets:   targets,
+		APIKeyID:  1,
+		RequestID: "req-strip-preset-ua",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	select {
+	case headers := <-got:
+		if ua := headers.Get("User-Agent"); ua != "PresetAgent/1.0" {
+			t.Fatalf("User-Agent = %q, want %q", ua, "PresetAgent/1.0")
+		}
+		if headers.Get("X-Stainless-Lang") != "" {
+			t.Fatalf("leaked X-Stainless-Lang = %q", headers.Get("X-Stainless-Lang"))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for upstream request")
 	}
 }

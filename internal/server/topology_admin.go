@@ -57,6 +57,9 @@ type instanceInput struct {
 	// WorkBuddyAutoTravel enables automatic Buddy (猫猫) travel dispatch.
 	// Nil keeps the stored value on update.
 	WorkBuddyAutoTravel *bool `json:"workbuddy_auto_travel"`
+	// MiniMaxCodeAutoCheckin enables daily check-in for a minimax-code preset
+	// instance. Nil keeps the stored value on update.
+	MiniMaxCodeAutoCheckin *bool `json:"minimax_code_auto_checkin"`
 }
 
 // magpieWebInput is the write form of the magpie management page
@@ -122,6 +125,10 @@ type instanceView struct {
 	WorkBuddyAutoCheckin bool `json:"workbuddy_auto_checkin"`
 	// WorkBuddyAutoTravel reports whether automatic Buddy travel is enabled.
 	WorkBuddyAutoTravel bool `json:"workbuddy_auto_travel"`
+	// MiniMaxCodeAutoCheckin reports whether daily MiniMax Code check-in is enabled.
+	MiniMaxCodeAutoCheckin bool `json:"minimax_code_auto_checkin"`
+	// MiniMaxCodeLastCheckinDate is the last successful check-in day.
+	MiniMaxCodeLastCheckinDate string `json:"minimax_code_last_checkin_date,omitempty"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -236,6 +243,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminWorkBuddy(w, r, id, instanceID, rawID[idx+len("/workbuddy/"):])
+		return
+	}
+	if strings.HasSuffix(rawID, "/minimax-code/checkin") {
+		instanceID, ok := parseID(strings.TrimSuffix(rawID, "/minimax-code/checkin"))
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminMiniMaxCodeCheckin(w, r, id, instanceID)
 		return
 	}
 	instanceID, ok := parseID(rawID)
@@ -553,22 +569,24 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanceView {
 	view := instanceView{
-		ID:                   rec.ID,
-		Name:                 rec.Name,
-		Preset:               rec.Preset,
-		Source:               "custom",
-		KeyHint:              s.keyHint(rec.EncryptedKey),
-		Models:               append([]string{}, rec.Models...),
-		MaxFails:             rec.MaxFails,
-		CooldownSecs:         rec.CooldownSecs,
-		TimeoutSecs:          rec.TimeoutSecs,
-		AllowPrivateUpstream: rec.AllowPrivateUpstream,
-		WorkBuddyAutoCheckin: rec.WorkBuddyAutoCheckin,
-		WorkBuddyAutoTravel:  rec.WorkBuddyAutoTravel,
-		SessionHeader:        rec.SessionHeader,
-		FailoverStatuses:     append([]int{}, rec.FailoverStatuses...),
-		CreatedAt:            rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
-		UpdatedAt:            rec.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		ID:                         rec.ID,
+		Name:                       rec.Name,
+		Preset:                     rec.Preset,
+		Source:                     "custom",
+		KeyHint:                    s.keyHint(rec.EncryptedKey),
+		Models:                     append([]string{}, rec.Models...),
+		MaxFails:                   rec.MaxFails,
+		CooldownSecs:               rec.CooldownSecs,
+		TimeoutSecs:                rec.TimeoutSecs,
+		AllowPrivateUpstream:       rec.AllowPrivateUpstream,
+		WorkBuddyAutoCheckin:       rec.WorkBuddyAutoCheckin,
+		WorkBuddyAutoTravel:        rec.WorkBuddyAutoTravel,
+		MiniMaxCodeAutoCheckin:     rec.MiniMaxCodeAutoCheckin,
+		MiniMaxCodeLastCheckinDate: rec.MiniMaxCodeLastCheckinDate,
+		SessionHeader:              rec.SessionHeader,
+		FailoverStatuses:           append([]int{}, rec.FailoverStatuses...),
+		CreatedAt:                  rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		UpdatedAt:                  rec.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z"),
 	}
 	if rec.EncryptedQuotaCredential != "" {
 		credential, err := s.quotaCredentialView(rec.EncryptedQuotaCredential)
@@ -648,6 +666,10 @@ func (s *Server) adminResetInstanceBreaker(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, s.instanceView(r, *rec))
 }
 
+func isMiniMaxCodePreset(presetID string) bool {
+	return presetID == "minimax-code" || presetID == "minimax-code-global"
+}
+
 func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *adminIdentity) {
 	var in instanceInput
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
@@ -677,6 +699,14 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 	if autoTravel && instance.Preset != "workbuddy" {
 		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_travel is only supported on workbuddy preset instances")
+		return
+	}
+	mmAutoCheckin := false
+	if in.MiniMaxCodeAutoCheckin != nil {
+		mmAutoCheckin = *in.MiniMaxCodeAutoCheckin
+	}
+	if mmAutoCheckin && !isMiniMaxCodePreset(instance.Preset) {
+		writeAdminError(w, http.StatusBadRequest, "minimax_code_auto_checkin is only supported on minimax-code preset instances")
 		return
 	}
 
@@ -739,6 +769,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		EncryptedMagpieWeb:       encryptedMagpieWeb,
 		WorkBuddyAutoCheckin:     autoCheckin,
 		WorkBuddyAutoTravel:      autoTravel,
+		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -760,6 +791,12 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		instanceID := rec.ID
 		s.workbuddy.spawn(func(ctx context.Context) {
 			s.autoTravelWorkBuddyInstance(ctx, instanceID)
+		})
+	}
+	if mmAutoCheckin {
+		instanceID := rec.ID
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.checkinMiniMaxCodeInstance(ctx, instanceID)
 		})
 	}
 	writeJSON(w, http.StatusCreated, s.instanceView(r, *rec))
@@ -827,6 +864,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 	if autoTravel && instance.Preset != "workbuddy" {
 		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_travel is only supported on workbuddy preset instances")
+		return
+	}
+	mmAutoCheckin := existing.MiniMaxCodeAutoCheckin
+	if in.MiniMaxCodeAutoCheckin != nil {
+		mmAutoCheckin = *in.MiniMaxCodeAutoCheckin
+	}
+	if mmAutoCheckin && !isMiniMaxCodePreset(instance.Preset) {
+		writeAdminError(w, http.StatusBadRequest, "minimax_code_auto_checkin is only supported on minimax-code preset instances")
 		return
 	}
 	// The quota credential is only replaced when the request carries one;
@@ -925,6 +970,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		EncryptedWorkBuddyAuth:   existing.EncryptedWorkBuddyAuth,
 		WorkBuddyAutoCheckin:     autoCheckin,
 		WorkBuddyAutoTravel:      autoTravel,
+		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -952,6 +998,11 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			s.autoTravelWorkBuddyInstance(ctx, instanceID)
 		})
 	}
+	if mmAutoCheckin {
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.checkinMiniMaxCodeInstance(ctx, instanceID)
+		})
+	}
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
 		InstanceSpec: store.InstanceSpec{
@@ -972,6 +1023,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			EncryptedWorkBuddyAuth:   existing.EncryptedWorkBuddyAuth,
 			WorkBuddyAutoCheckin:     autoCheckin,
 			WorkBuddyAutoTravel:      autoTravel,
+			MiniMaxCodeAutoCheckin:   mmAutoCheckin,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),

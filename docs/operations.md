@@ -40,7 +40,8 @@ upstream_timeout: 120s
 instances:
   # 内置端点：端点地址由程序内置，升级自动更新
   # 国内用 minimax-mplan-cn，国际用 minimax-mplan-global（两者 Key 不通用）
-  # 另外还有 opencode-go（OpenCode Go 订阅）、ark-coding-plan-cn（火山方舟 Coding Plan）
+  # 另外还有 minimax-code / minimax-code-global（MiniMax Code 国内/国际，OAuth access token 认证）
+  # 、opencode-go（OpenCode Go 订阅）、ark-coding-plan-cn（火山方舟 Coding Plan）
   # 、workbuddy（WorkBuddy 产品网关）与 magpie（自托管聚合网关，地址需按部署填写，见下）
   - name: minimax-cn
     preset: minimax-mplan-cn
@@ -143,6 +144,18 @@ models:
   `magpie`：它编译的 `127.0.0.1:3425` 只是默认值，部署在容器或内网时用 `endpoints`
   覆盖成实际可达地址；模型由 magpie 自己决定，`models` 必须手填（或在控制台从
   `/v1/models` 拉取）。
+- 内置端点 `minimax-code` / `minimax-code-global`（MiniMax Code 国内/国际）走
+  `agent.minimax.cn` / `agent.minimax.io` 下的 `mavis` 网关，认证用 MiniMax Code 账号的
+  OAuth access token（设备登录签发），不是 M Plan API Key；国内与国际站点的 token 不通用。
+  网关在 OpenAI 协议上请求 `<base>/chat/completions`、Anthropic 协议上请求 `<base>/v1/messages`，
+  所以预设的 OpenAI Base URL 以 `/v1` 结尾、Anthropic Base URL 少一段 `/v1`。预设固定注入
+  MiniMax Code 客户端要求的头（`User-Agent: MiniMaxAgent`、`X-Mavis-Agent-Id: main`、
+  `accept-encoding: identity`），剥离第三方客户端指纹头，并按 `X-Mavis-Session-Id` 做会话粘性
+  （客户端带了原样透传，没带时按对话前缀派生稳定值）。这两个预设声明了 `minimax-code`
+  额度接口：网关用该接入点的 OAuth access token 调用 MiniMax Code 的签名账号 API，读取
+  M Plan 的 5 小时 / 每周窗口与积分账本，额度报告里 `windows` 之外还会附带 `credits` 积分
+  余额。积分是套餐上限之后的补充额度，不参与路由降级。控制台卡片支持手动「签到」，也可开启
+  `minimax_code_auto_checkin` 让网关每天自动签到一次（按 Asia/Shanghai 日期，当天已签则跳过）。
 - 内置端点 `workbuddy` 只提供 OpenAI 入口，聊天路径是 `/v2/chat/completions`，所以预设的
   OpenAI base 为 `https://www.workbuddy.cn/v2`；`api_key` 填 WorkBuddy 桌面端登录态的
   access token（或通过控制台多账号扫码登录），调用方按需透传 `X-User-Id` / `X-Enterprise-Id` /

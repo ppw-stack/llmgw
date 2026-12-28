@@ -46,10 +46,10 @@ type miniMaxModel struct {
 //
 // The plan has a rolling 5 hour window and a weekly window; there is no
 // monthly window, so only those two are reported.
-func (c *Client) fetchMiniMax(ctx context.Context, url, apiKey string) ([]Window, error) {
+func (c *Client) fetchMiniMax(ctx context.Context, url, apiKey string) ([]Window, *Credits, error) {
 	var body miniMaxRemains
 	if err := c.getJSON(ctx, url, apiKey, &body); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if body.BaseResp.StatusCode != 0 {
 		// The endpoint answers 200 with a business error: 1004 means the
@@ -57,12 +57,12 @@ func (c *Client) fetchMiniMax(ctx context.Context, url, apiKey string) ([]Window
 		// key itself is invalid.
 		switch body.BaseResp.StatusCode {
 		case 1004, 2049:
-			return nil, &HTTPError{
+			return nil, nil, &HTTPError{
 				Status: http.StatusUnauthorized,
 				Detail: sanitize(body.BaseResp.StatusMsg, apiKey),
 			}
 		}
-		return nil, fmt.Errorf("token plan rejected the key: %s", body.BaseResp.StatusMsg)
+		return nil, nil, fmt.Errorf("token plan rejected the key: %s", body.BaseResp.StatusMsg)
 	}
 
 	var general *miniMaxModel
@@ -73,7 +73,7 @@ func (c *Client) fetchMiniMax(ctx context.Context, url, apiKey string) ([]Window
 		}
 	}
 	if general == nil {
-		return nil, fmt.Errorf("unexpected token plan response shape")
+		return nil, nil, fmt.Errorf("unexpected token plan response shape")
 	}
 
 	windows := make([]Window, 0, 2)
@@ -115,9 +115,9 @@ func (c *Client) fetchMiniMax(ctx context.Context, url, apiKey string) ([]Window
 		windows = append(windows, window)
 	}
 	if len(windows) == 0 {
-		return nil, fmt.Errorf("unexpected token plan response shape")
+		return nil, nil, fmt.Errorf("unexpected token plan response shape")
 	}
-	return windows, nil
+	return windows, nil, nil
 }
 
 // millisToRFC3339 turns an epoch millisecond stamp into RFC 3339 in UTC.

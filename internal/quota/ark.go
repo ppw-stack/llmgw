@@ -75,9 +75,9 @@ type arkAgentWindow struct {
 // volcano variant of SigV4, which differs from AWS in three places - the
 // canonical headers keep a fixed order, the algorithm string has no AWS4
 // prefix and the credential scope ends in "request".
-func (c *Client) fetchArk(ctx context.Context, cred Credential) ([]Window, error) {
+func (c *Client) fetchArk(ctx context.Context, cred Credential) ([]Window, *Credits, error) {
 	if cred.AccessKeyID == "" || cred.SecretAccessKey == "" {
-		return nil, fmt.Errorf("the quota credential is incomplete")
+		return nil, nil, fmt.Errorf("the quota credential is incomplete")
 	}
 	host := c.ArkHost
 	if host == "" {
@@ -85,38 +85,39 @@ func (c *Client) fetchArk(ctx context.Context, cred Credential) ([]Window, error
 	}
 	// The Coding Plan is the common case; the Agent Plan answers with
 	// absolute values instead of percentages.
-	windows, err := c.arkAction(ctx, host, cred, arkActionCodingPlan)
+	windows, _, err := c.arkAction(ctx, host, cred, arkActionCodingPlan)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(windows) > 0 {
-		return windows, nil
+		return windows, nil, nil
 	}
-	return c.arkAction(ctx, host, cred, arkActionAgentPlan)
+	windows, _, err = c.arkAction(ctx, host, cred, arkActionAgentPlan)
+	return windows, nil, err
 }
 
 // arkAction calls one control plane action and turns its answer into windows.
-func (c *Client) arkAction(ctx context.Context, host string, cred Credential, action string) ([]Window, error) {
+func (c *Client) arkAction(ctx context.Context, host string, cred Credential, action string) ([]Window, *Credits, error) {
 	endpoint, headers, err := signArkRequest(host, cred, action, arkOpenAPIRegion, time.Now())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var body arkQuotaResponse
 	if err := c.postJSON(ctx, endpoint, headers, &body); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if body.ResponseMetadata.Error != nil {
 		code := body.ResponseMetadata.Error.Code
 		message := sanitize(body.ResponseMetadata.Error.Message, cred.SecretAccessKey)
 		switch code {
 		case "InvalidAccessKey", "InvalidAuthorization", "SignatureDoesNotMatch":
-			return nil, &HTTPError{Status: http.StatusUnauthorized, Detail: message}
+			return nil, nil, &HTTPError{Status: http.StatusUnauthorized, Detail: message}
 		case "AccessDenied", "Forbidden":
-			return nil, &HTTPError{Status: http.StatusForbidden, Detail: message}
+			return nil, nil, &HTTPError{Status: http.StatusForbidden, Detail: message}
 		}
-		return nil, fmt.Errorf("volcengine %s failed: %s: %s", action, code, message)
+		return nil, nil, fmt.Errorf("volcengine %s failed: %s: %s", action, code, message)
 	}
-	return arkWindows(body.Result), nil
+	return arkWindows(body.Result), nil, nil
 }
 
 // arkWindows turns the result of a control plane action into windows.

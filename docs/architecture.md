@@ -41,7 +41,7 @@
 ```
 cmd/llmgw/                 main：加载配置、启动 HTTP、优雅退出
 internal/config/           YAML 解析、校验、环境变量展开、热重载
-internal/preset/           内置端点目录（MiniMax 编码套餐等）
+internal/preset/           内置端点目录（MiniMax 编码套餐、MiniMax Code 等）
 internal/router/           查表路由与候选链 Target
 internal/health/           上游接入点的熔断状态（跨热重载存活）
 internal/ingress/          路径归一化、协议判定、请求元数据解析

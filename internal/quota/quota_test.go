@@ -42,7 +42,7 @@ func TestFetchOpenCodeGo(t *testing.T) {
 		"weekly":{"status":"ok","percent":78,"resetsAt":"2026-11-30T00:00:00.000Z"},
 		"monthly":{"status":"ok","percent":94,"resetsAt":"2026-12-20T14:43:31.000Z"}}}`)
 
-	windows, err := client.Fetch(context.Background(),
+	windows, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://opencode.ai/zen/go/v1/usage"}, "sk-test", Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -69,7 +69,7 @@ func TestFetchOpenCodeGoDropsPlaceholderReset(t *testing.T) {
 	client, _ := quotaServer(t, http.StatusOK,
 		`{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-01T00:00:00.000Z"}}}`)
 
-	windows, err := client.Fetch(context.Background(),
+	windows, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, "sk-test", Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -89,7 +89,7 @@ func TestFetchOpenCodeGoRateLimited(t *testing.T) {
 	client, _ := quotaServer(t, http.StatusOK,
 		`{"usage":{"rolling":{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T04:23:18.000Z"}}}`)
 
-	windows, err := client.Fetch(context.Background(),
+	windows, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, "sk-test", Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -103,7 +103,7 @@ func TestFetchOpenCodeGoUnexpectedShape(t *testing.T) {
 	t.Parallel()
 	client, _ := quotaServer(t, http.StatusOK, `{"unexpected":true}`)
 
-	if _, err := client.Fetch(context.Background(),
+	if _, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, "sk-test", Credential{}); err == nil {
 		t.Fatal("expected an error for an unknown response shape")
 	}
@@ -123,7 +123,7 @@ func TestFetchMiniMax(t *testing.T) {
 		 "current_weekly_total_count":21}],
 		"base_resp":{"status_code":0,"status_msg":"success"}}`)
 
-	windows, err := client.Fetch(context.Background(),
+	windows, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://api.minimax.cn/v1/token_plan/remains"}, "sk-test", Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -154,7 +154,7 @@ func TestFetchMiniMaxWithoutWeeklyWindow(t *testing.T) {
 		 "current_weekly_status":3,"current_weekly_remaining_percent":100}],
 		"base_resp":{"status_code":0,"status_msg":"success"}}`)
 
-	windows, err := client.Fetch(context.Background(),
+	windows, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://example.test/remains"}, "sk-test", Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -169,7 +169,7 @@ func TestFetchMiniMaxRejectedKey(t *testing.T) {
 	client, _ := quotaServer(t, http.StatusOK,
 		`{"base_resp":{"status_code":2049,"status_msg":"invalid api key"}}`)
 
-	_, err := client.Fetch(context.Background(),
+	_, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://example.test/remains"}, "sk-test", Credential{})
 	if err == nil {
 		t.Fatal("expected an error for a rejected key")
@@ -187,7 +187,7 @@ func TestFetchHidesTheKeyInErrors(t *testing.T) {
 	const secret = "sk-super-secret-value"
 	client, _ := quotaServer(t, http.StatusUnauthorized, `{"error":"invalid key `+secret+`"}`)
 
-	_, err := client.Fetch(context.Background(),
+	_, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, secret, Credential{})
 	if err == nil {
 		t.Fatal("expected an error")
@@ -201,7 +201,7 @@ func TestFetchUnknownKind(t *testing.T) {
 	t.Parallel()
 	client, calls := quotaServer(t, http.StatusOK, `{}`)
 
-	if _, err := client.Fetch(context.Background(),
+	if _, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: "nope", URL: "https://example.test/usage"}, "sk-test", Credential{}); err == nil {
 		t.Fatal("expected an error for an unknown kind")
 	}

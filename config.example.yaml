@@ -56,6 +56,8 @@ schedule:
 instances:
   # 内置端点：端点地址由程序内置，随版本升级自动更新。
   # 国内套餐用 minimax-mplan-cn（api.minimax.cn），国际套餐用 minimax-mplan-global。
+  # MiniMax Code 是独立端点：minimax-code（agent.minimax.cn）/ minimax-code-global
+  # （agent.minimax.io），走 mavis 网关，用账号 OAuth access token 认证。
   # 另外还有 opencode-go（OpenCode Go 订阅）、ark-coding-plan-cn（火山方舟 Coding Plan）
   # 、workbuddy（WorkBuddy 产品网关）与 magpie（自托管聚合网关，地址需按部署填写，见下）。
   - name: minimax-cn

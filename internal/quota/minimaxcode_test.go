@@ -1,0 +1,93 @@
+package quota
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/pw/llmgw/internal/preset"
+)
+
+func TestFetchMiniMaxCode(t *testing.T) {
+	t.Parallel()
+	now := int64(1795417200000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/api/user/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"userInfo": map[string]any{"realUserID": "u-1"}},
+			})
+		case "/matrix/api/v1/user/get_user_extra_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workspaces": []map[string]any{{"workspace_id": 7, "workspace_type": 0, "has_token_plan": true, "op_group_id": "g-1"}},
+			})
+		case "/matrix/api/v1/commerce/get_membership_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"has_token_plan": true, "op_group_id": "g-1"})
+		case "/backend/account/token_plan/remains_percent":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_remains": []map[string]any{{
+					"model_name":                         "general",
+					"current_interval_status":            1,
+					"current_interval_remaining_percent": 68,
+					"current_interval_end_time":          now,
+					"current_weekly_status":              1,
+					"current_weekly_remaining_percent":   88,
+					"current_weekly_end_time":            now,
+				}},
+				"base_resp": map[string]any{"status_code": 0},
+			})
+		case "/minimax-cloud/api/v1/credit/details":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"details": []map[string]any{{
+					"credit_type": 1, "granted_amount": "100", "remaining_amount": "40",
+					"expire_at_ms": time.Now().UnixMilli() + 86400000,
+				}},
+				"total_count": 1,
+			})
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	base, _ := url.Parse(srv.URL)
+	client := &Client{
+		HTTP: srv.Client(),
+		ResolveURL: func(raw string) string {
+			in, err := url.Parse(raw)
+			if err != nil {
+				return raw
+			}
+			in.Scheme = base.Scheme
+			in.Host = base.Host
+			return in.String()
+		},
+	}
+
+	windows, credits, err := client.Fetch(context.Background(),
+		preset.QuotaSpec{Kind: KindMiniMaxCode, URL: "https://www.minimaxi.com"}, "tok", Credential{})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if len(windows) != 2 {
+		t.Fatalf("windows = %+v", windows)
+	}
+	if windows[0].ID != Window5H || windows[0].UsedPct != 32 {
+		t.Fatalf("5h = %+v", windows[0])
+	}
+	if windows[1].ID != WindowWeekly || windows[1].UsedPct != 12 {
+		t.Fatalf("weekly = %+v", windows[1])
+	}
+	if credits == nil {
+		t.Fatal("credits is nil")
+	}
+	if credits.Total != 100 || credits.Used != 60 || credits.Balance != "40" {
+		t.Fatalf("credits = %+v", credits)
+	}
+}

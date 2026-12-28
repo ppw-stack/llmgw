@@ -69,7 +69,7 @@ func TestFetchArkCodingPlan(t *testing.T) {
 			  {"Level":"monthly","Percent":72.415083,"ResetTimestamp":1796399999,"Cap":100}]}}`
 	})
 
-	windows, err := client.Fetch(context.Background(),
+	windows, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindArk}, "sk-inference",
 		Credential{AccessKeyID: "AKLT-test", SecretAccessKey: "sk-test-secret"})
 	if err != nil {
@@ -106,7 +106,7 @@ func TestFetchArkFallsBackToAgentPlan(t *testing.T) {
 			"AFPMonthly":{"Quota":0,"Used":0,"ResetTime":0}}}`
 	})
 
-	windows, err := client.Fetch(context.Background(),
+	windows, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindArk}, "sk-inference",
 		Credential{AccessKeyID: "AKLT-test", SecretAccessKey: "sk-test-secret"})
 	if err != nil {
@@ -133,7 +133,7 @@ func TestFetchArkReportsAnAuthFailure(t *testing.T) {
 		return http.StatusOK, `{"ResponseMetadata":{"Error":{"Code":"InvalidAccessKey","Message":"bad key"}}}`
 	})
 
-	_, err := client.Fetch(context.Background(),
+	_, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindArk}, "sk-inference",
 		Credential{AccessKeyID: "AKLT-test", SecretAccessKey: "sk-test-secret"})
 	if err == nil {
@@ -152,7 +152,7 @@ func TestFetchArkNeedsACredential(t *testing.T) {
 		return http.StatusOK, "{}"
 	})
 
-	if _, err := client.Fetch(context.Background(),
+	if _, _, err := client.Fetch(context.Background(),
 		preset.QuotaSpec{Kind: KindArk}, "sk-inference", Credential{}); err == nil {
 		t.Fatal("expected an error")
 	}

@@ -334,7 +334,7 @@ func TestWorkBuddyPreset(t *testing.T) {
 	}
 	// Other presets stay untouched until opted in explicitly. WorkBuddy and
 	// the two MiniMax Code presets are the ones that pin fixed headers.
-	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true, "minimax-code-global": true}
+	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true, "minimax-code-global": true, "loomy": true}
 	for _, other := range All() {
 		if optedIn[other.ID] {
 			continue

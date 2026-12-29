@@ -20,6 +20,8 @@ const (
 	KindArk        = "ark"
 	// KindMiniMaxCode identifies quota requests for the MiniMax Code endpoint.
 	KindMiniMaxCode = "minimax-code"
+	// KindLoomy identifies quota requests for the Loomy (讯飞) endpoint.
+	KindLoomy = "loomy"
 )
 
 // maxQuotaBody caps how much of an upstream response is read.
@@ -90,6 +92,8 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 		return c.fetchMiniMax(ctx, url, apiKey)
 	case KindMiniMaxCode:
 		return c.fetchMiniMaxCode(ctx, spec.URL, apiKey)
+	case KindLoomy:
+		return c.fetchLoomy(ctx, apiKey)
 	case KindArk:
 		// The control plane address is compiled in, so the signed request
 		// always goes to the vendor.

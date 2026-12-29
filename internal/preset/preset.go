@@ -315,6 +315,27 @@ var all = []Preset{
 	// are enforced by the transport; account identity headers (X-User-Id,
 	// X-Enterprise-Id, X-Domain) are injected per account when logged in via
 	// the account pool, or forwarded from the caller for manual keys.
+	// Trae CN is ByteDance's AI coding IDE. Unlike OpenAI-compatible presets,
+	// its upstream uses AES-256-GCM encrypted v5/generate (with v3
+	// llm_utils_chat fallback), so requests are bridged by internal/trae.
+	{
+		ID:            "trae-cn",
+		Family:        "trae",
+		FamilyName:    "Trae",
+		VariantName:   "国内",
+		DefaultName:   "trae-cn",
+		DocsURL:       "https://www.trae.cn",
+		OpenAIBaseURL: "https://api5-normal.mchost.guru/api/agent/v5",
+		Models: []string{
+			"GLM-5.2",
+			"GLM-5",
+			"Kimi-K2.6",
+			"Qwen-3.7-Plus",
+			"DeepSeek-V4-Pro",
+			"DeepSeek-V4-Flash",
+		},
+		Quota: &QuotaSpec{Kind: "trae", URL: "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage"},
+	},
 	{
 		ID:                  "workbuddy",
 		Family:              "workbuddy",

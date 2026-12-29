@@ -20,6 +20,8 @@ const (
 	KindArk        = "ark"
 	// KindMiniMaxCode identifies quota requests for the MiniMax Code endpoint.
 	KindMiniMaxCode = "minimax-code"
+	// KindTrae identifies quota requests for the Trae CN endpoint.
+	KindTrae = "trae"
 )
 
 // maxQuotaBody caps how much of an upstream response is read.
@@ -90,6 +92,8 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 		return c.fetchMiniMax(ctx, url, apiKey)
 	case KindMiniMaxCode:
 		return c.fetchMiniMaxCode(ctx, spec.URL, apiKey)
+	case KindTrae:
+		return c.fetchTrae(ctx, spec.URL, apiKey)
 	case KindArk:
 		// The control plane address is compiled in, so the signed request
 		// always goes to the vendor.

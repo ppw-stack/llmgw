@@ -1,0 +1,776 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pw/llmgw/internal/config"
+	"github.com/pw/llmgw/internal/discovery"
+	"github.com/pw/llmgw/internal/netproxy"
+	"github.com/pw/llmgw/internal/preset"
+	"github.com/pw/llmgw/internal/store"
+	"github.com/pw/llmgw/internal/trae"
+)
+
+const traeLoginTimeout = 5 * time.Minute
+
+// traeAuthView is the redacted multi-account pool view returned to the console.
+type traeAuthView struct {
+	Status        string          `json:"status"` // signed_out | pending | signed_in | expired
+	Accounts      []trae.AuthView `json:"accounts"`
+	AuthURL       string          `json:"auth_url,omitempty"`
+	LoginExpireAt int64           `json:"login_expire_at,omitempty"`
+	LastError     string          `json:"last_error,omitempty"`
+}
+
+type traePendingLogin struct {
+	instanceID int64
+	authURL    string
+	expiresAt  int64
+	server     *http.Server
+	cancel     context.CancelFunc
+}
+
+type traeManager struct {
+	mu      sync.Mutex
+	pending map[int64]*traePendingLogin
+	rr      atomic.Uint64
+}
+
+func newTraeManager() *traeManager {
+	return &traeManager{pending: make(map[int64]*traePendingLogin)}
+}
+
+func (m *traeManager) nextRR() uint64 {
+	return m.rr.Add(1) - 1
+}
+
+func (m *traeManager) cancelPending(instanceID int64) {
+	m.mu.Lock()
+	p, ok := m.pending[instanceID]
+	if ok {
+		delete(m.pending, instanceID)
+	}
+	m.mu.Unlock()
+	if ok && p != nil {
+		p.cancel()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = p.server.Shutdown(shutdownCtx)
+	}
+}
+
+func (m *traeManager) getPending(instanceID int64) (authURL string, expiresAt int64, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, exists := m.pending[instanceID]
+	if !exists || time.Now().Unix() >= p.expiresAt {
+		return "", 0, false
+	}
+	return p.authURL, p.expiresAt, true
+}
+
+func (m *traeManager) setPending(instanceID int64, p *traePendingLogin) {
+	m.mu.Lock()
+	prev := m.pending[instanceID]
+	m.pending[instanceID] = p
+	m.mu.Unlock()
+	if prev != nil {
+		prev.cancel()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = prev.server.Shutdown(shutdownCtx)
+	}
+}
+
+func (s *Server) traeClientFor(rec store.InstanceRecord) *trae.Client {
+	client := trae.NewClient()
+	if s.traeHTTP != nil {
+		client.HTTP = s.traeHTTP
+	}
+	if s.traeSite != nil {
+		client.Site = *s.traeSite
+	}
+	_ = rec
+	return client
+}
+
+func (s *Server) traeContext(parent context.Context, rec store.InstanceRecord, timeout time.Duration) (context.Context, context.CancelFunc, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	if strings.TrimSpace(rec.EncryptedProxyURL) == "" {
+		return ctx, cancel, nil
+	}
+	plain, err := s.box.Decrypt(rec.EncryptedProxyURL)
+	if err != nil {
+		cancel()
+		return nil, nil, fmt.Errorf("decrypt proxy URL: %w", err)
+	}
+	parsed, err := url.Parse(strings.TrimSpace(plain))
+	if err != nil {
+		cancel()
+		return nil, nil, fmt.Errorf("parse proxy URL: %w", err)
+	}
+	return netproxy.WithURL(ctx, parsed), cancel, nil
+}
+
+func (s *Server) loadTraePool(rec store.InstanceRecord) (trae.AccountPool, error) {
+	if strings.TrimSpace(rec.EncryptedTraeAuth) == "" {
+		return trae.AccountPool{}, nil
+	}
+	plain, err := s.box.Decrypt(rec.EncryptedTraeAuth)
+	if err != nil {
+		return trae.AccountPool{}, fmt.Errorf("decrypt trae pool: %w", err)
+	}
+	return trae.DecodePool([]byte(plain))
+}
+
+func (s *Server) saveTraePool(instanceID int64, pool trae.AccountPool) error {
+	raw, err := json.Marshal(pool)
+	if err != nil {
+		return fmt.Errorf("marshal trae pool: %w", err)
+	}
+	enc, err := s.box.Encrypt(string(raw))
+	if err != nil {
+		return fmt.Errorf("encrypt trae pool: %w", err)
+	}
+	if err := s.store.SetInstanceTraeAuth(instanceID, enc); err != nil {
+		return err
+	}
+	// Keep EncryptedKey synchronized so the shared quota service reads the pool.
+	if cur, err := s.store.GetInstanceRecord(instanceID); err == nil {
+		spec := cur.InstanceSpec
+		spec.EncryptedKey = enc
+		spec.EncryptedTraeAuth = enc
+		_ = s.store.UpdateInstance(instanceID, spec)
+	}
+	return nil
+}
+
+func (s *Server) traeAuthViewFor(rec store.InstanceRecord) *traeAuthView {
+	view := &traeAuthView{Status: "signed_out", Accounts: []trae.AuthView{}}
+	pool, err := s.loadTraePool(rec)
+	if err != nil {
+		view.Status = "error"
+		view.LastError = "读取账号池失败"
+	} else {
+		view.Accounts = pool.PublicViews()
+		hasActive := false
+		for _, a := range view.Accounts {
+			if a.HasToken && a.Status != "expired" {
+				hasActive = true
+				break
+			}
+		}
+		if hasActive {
+			view.Status = "signed_in"
+		} else if len(view.Accounts) > 0 {
+			view.Status = "expired"
+		}
+	}
+	if authURL, exp, pending := s.trae.getPending(rec.ID); pending {
+		view.Status = "pending"
+		view.AuthURL = authURL
+		view.LoginExpireAt = exp
+	}
+	return view
+}
+
+type traeAccountTargetReq struct {
+	UID      string `json:"uid"`
+	DeviceID string `json:"device_id"`
+}
+
+func (r traeAccountTargetReq) key() string {
+	if strings.TrimSpace(r.UID) != "" {
+		return strings.TrimSpace(r.UID)
+	}
+	return strings.TrimSpace(r.DeviceID)
+}
+
+func parseTraeTargetKey(r *http.Request) string {
+	if q := strings.TrimSpace(r.URL.Query().Get("uid")); q != "" {
+		return q
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("device_id")); q != "" {
+		return q
+	}
+	var body traeAccountTargetReq
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	return body.key()
+}
+
+func (s *Server) adminTrae(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64, sub string) {
+	rec, err := s.findInstanceRecord(instanceID)
+	if err != nil {
+		writeAdminError(w, http.StatusNotFound, "instance not found")
+		return
+	}
+	if rec.Preset != trae.PresetID {
+		writeAdminError(w, http.StatusBadRequest, "trae operations are only supported on trae-cn preset instances")
+		return
+	}
+	switch sub {
+	case "auth":
+		if r.Method != http.MethodGet {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, s.traeAuthViewFor(*rec))
+	case "login":
+		if r.Method != http.MethodPost {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.startTraeLogin(w, r, id, *rec)
+	case "refresh":
+		if r.Method != http.MethodPost {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.refreshTraePool(w, r, id, *rec, parseTraeTargetKey(r))
+	case "logout", "accounts/remove":
+		if r.Method != http.MethodPost {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.removeTraeAccount(w, r, id, *rec, parseTraeTargetKey(r))
+	case "checkin":
+		if r.Method != http.MethodPost {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.manualTraeCheckin(w, r, id, *rec, parseTraeTargetKey(r))
+	case "models":
+		if r.Method != http.MethodGet {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.fetchTraeModels(w, r, *rec)
+	default:
+		writeAdminError(w, http.StatusNotFound, "unknown trae action")
+	}
+}
+
+func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord) {
+	dev, err := trae.GenerateDevice()
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "failed to generate device identity")
+		return
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "failed to open loopback callback listener")
+		return
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	callbackURL := fmt.Sprintf("http://127.0.0.1:%d/authorize", port)
+	traceBytes := make([]byte, 12)
+	_, _ = rand.Read(traceBytes)
+	traceID := hex.EncodeToString(traceBytes)
+	site := trae.DefaultSite()
+	if s.traeSite != nil {
+		site = *s.traeSite
+	}
+	authURL := trae.BuildAuthorizeURL(site, dev, callbackURL, traceID)
+	expiresAt := time.Now().Add(traeLoginTimeout).Unix()
+
+	loginCtx, cancel := context.WithTimeout(context.Background(), traeLoginTimeout)
+	var doneOnce sync.Once
+	mux := http.NewServeMux()
+	mux.HandleFunc("/authorize", func(cw http.ResponseWriter, cr *http.Request) {
+		cw.Header().Set("Content-Type", "text/html; charset=utf-8")
+		cw.Header().Set("Cache-Control", "no-store")
+		auth, err := trae.ParseCallbackParams(cr.URL.Query(), dev)
+		if err != nil {
+			s.log.Warn("Trae CN OAuth callback failed", "instance", rec.Name, "err", err)
+			_, _ = cw.Write([]byte("<html><body><h3>登录失败</h3><p>请返回控制台重试。</p></body></html>"))
+			doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+			return
+		}
+		if auth.RefreshToken != "" {
+			exCtx, exCancel, exErr := s.traeContext(context.Background(), rec, 20*time.Second)
+			if exErr == nil {
+				renewed, renewErr := s.traeClientFor(rec).Renew(exCtx, auth)
+				exCancel()
+				if renewErr == nil {
+					auth = renewed
+				} else if auth.AccessToken == "" {
+					s.log.Warn("Trae CN OAuth token exchange failed", "instance", rec.Name, "err", renewErr)
+					_, _ = cw.Write([]byte("<html><body><h3>换取登录令牌失败</h3><p>请返回控制台重试。</p></body></html>"))
+					doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+					return
+				}
+			}
+		}
+		cur, err := s.store.GetInstanceRecord(rec.ID)
+		if err != nil {
+			_, _ = cw.Write([]byte("<html><body><h3>实例不存在</h3><p>请返回控制台。</p></body></html>"))
+			doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+			return
+		}
+		pool, err := s.loadTraePool(*cur)
+		if err != nil {
+			pool = trae.AccountPool{}
+		}
+		pool.Upsert(auth)
+		if err := s.saveTraePool(rec.ID, pool); err != nil {
+			s.log.Warn("Trae CN save pool failed", "instance", rec.Name, "err", err)
+			_, _ = cw.Write([]byte("<html><body><h3>保存账号失败</h3><p>请返回控制台查看日志。</p></body></html>"))
+			doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+			return
+		}
+		s.log.Info("Trae CN account added to pool",
+			"instance", rec.Name,
+			"uid", auth.UID,
+			"name", auth.Name,
+			"pool_size", len(pool.Accounts),
+		)
+		_, _ = cw.Write([]byte("<html><body><h3>Trae CN 登录成功</h3><p>账号已加入账号池，可以关闭此页面并返回控制台。</p></body></html>"))
+		doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+	})
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	s.trae.setPending(rec.ID, &traePendingLogin{
+		instanceID: rec.ID,
+		authURL:    authURL,
+		expiresAt:  expiresAt,
+		server:     srv,
+		cancel:     cancel,
+	})
+	go func() {
+		defer ln.Close()
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.log.Warn("Trae CN callback server stopped", "instance", rec.Name, "err", err)
+		}
+	}()
+	go func() {
+		<-loginCtx.Done()
+		s.trae.cancelPending(rec.ID)
+	}()
+
+	s.audit(r, id.Username, "instance.trae_login_start", rec.Name, "")
+	view := s.traeAuthViewFor(rec)
+	view.Status = "pending"
+	view.AuthURL = authURL
+	view.LoginExpireAt = expiresAt
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) removeTraeAccount(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord, key string) {
+	if key == "" {
+		s.trae.cancelPending(rec.ID)
+		if err := s.saveTraePool(rec.ID, trae.AccountPool{}); err != nil {
+			writeAdminError(w, http.StatusInternalServerError, "clear trae pool failed")
+			return
+		}
+		s.audit(r, id.Username, "instance.trae_clear_pool", rec.Name, "")
+		cur, _ := s.store.GetInstanceRecord(rec.ID)
+		if cur == nil {
+			cur = &rec
+		}
+		writeJSON(w, http.StatusOK, s.traeAuthViewFor(*cur))
+		return
+	}
+	pool, err := s.loadTraePool(rec)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "load trae pool failed")
+		return
+	}
+	if !pool.Remove(key) {
+		writeAdminError(w, http.StatusNotFound, "account not found in pool")
+		return
+	}
+	if err := s.saveTraePool(rec.ID, pool); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "save trae pool failed")
+		return
+	}
+	s.audit(r, id.Username, "instance.trae_remove_account", rec.Name, key)
+	cur, _ := s.store.GetInstanceRecord(rec.ID)
+	if cur == nil {
+		cur = &rec
+	}
+	writeJSON(w, http.StatusOK, s.traeAuthViewFor(*cur))
+}
+
+func (s *Server) refreshTraePool(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord, key string) {
+	pool, err := s.loadTraePool(rec)
+	if err != nil || len(pool.Accounts) == 0 {
+		writeAdminError(w, http.StatusBadRequest, "trae-cn pool has no accounts")
+		return
+	}
+	targets := make([]int, 0, len(pool.Accounts))
+	if key != "" {
+		idx, ok := pool.Find(key)
+		if !ok {
+			writeAdminError(w, http.StatusNotFound, "account not found in pool")
+			return
+		}
+		targets = append(targets, idx)
+	} else {
+		for i := range pool.Accounts {
+			targets = append(targets, i)
+		}
+	}
+	ctx, cancel, err := s.traeContext(r.Context(), rec, 30*time.Second)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "prepare trae request failed")
+		return
+	}
+	defer cancel()
+
+	refreshed := 0
+	var lastErr error
+	for _, idx := range targets {
+		updated, err := s.traeClientFor(rec).Renew(ctx, pool.Accounts[idx])
+		if err != nil {
+			pool.Accounts[idx].Status = "expired"
+			pool.Accounts[idx].LastErr = err.Error()
+			lastErr = err
+			continue
+		}
+		updated.LastCheckinDate = pool.Accounts[idx].LastCheckinDate
+		updated.LastCheckinOutcome = pool.Accounts[idx].LastCheckinOutcome
+		updated.LastCheckinCredit = pool.Accounts[idx].LastCheckinCredit
+		pool.Accounts[idx] = updated
+		refreshed++
+	}
+	_ = s.saveTraePool(rec.ID, pool)
+	if refreshed == 0 && lastErr != nil {
+		writeAdminError(w, http.StatusBadGateway, "trae token renewal failed")
+		return
+	}
+	s.audit(r, id.Username, "instance.trae_refresh", rec.Name, fmt.Sprintf("%d/%d", refreshed, len(targets)))
+	cur, _ := s.store.GetInstanceRecord(rec.ID)
+	if cur == nil {
+		cur = &rec
+	}
+	writeJSON(w, http.StatusOK, s.traeAuthViewFor(*cur))
+}
+
+func (s *Server) ensureFreshAccount(parent context.Context, rec store.InstanceRecord, pool *trae.AccountPool, idx int) (trae.AuthState, error) {
+	auth := pool.Accounts[idx]
+	if !auth.NeedsRefresh(time.Now()) {
+		return auth, nil
+	}
+	ctx, cancel, err := s.traeContext(parent, rec, 20*time.Second)
+	if err != nil {
+		return auth, err
+	}
+	defer cancel()
+	updated, err := s.traeClientFor(rec).Renew(ctx, auth)
+	if err != nil {
+		pool.Accounts[idx].Status = "expired"
+		pool.Accounts[idx].LastErr = err.Error()
+		_ = s.saveTraePool(rec.ID, *pool)
+		return auth, fmt.Errorf("renew trae account: %w", err)
+	}
+	updated.LastCheckinDate = auth.LastCheckinDate
+	updated.LastCheckinOutcome = auth.LastCheckinOutcome
+	updated.LastCheckinCredit = auth.LastCheckinCredit
+	pool.Accounts[idx] = updated
+	_ = s.saveTraePool(rec.ID, *pool)
+	return updated, nil
+}
+
+func (s *Server) manualTraeCheckin(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord, key string) {
+	results, err := s.runTraePoolCheckin(r.Context(), rec, key, true)
+	if err != nil {
+		s.log.Warn("Trae CN check-in failed", "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusBadGateway, "Trae CN check-in failed")
+		return
+	}
+	s.audit(r, id.Username, "instance.trae_checkin", rec.Name, fmt.Sprintf("%d account(s)", len(results)))
+	if len(results) == 1 {
+		writeJSON(w, http.StatusOK, results[0])
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (s *Server) runTraePoolCheckin(parent context.Context, rec store.InstanceRecord, key string, update bool) ([]trae.CheckinResult, error) {
+	pool, err := s.loadTraePool(rec)
+	if err != nil {
+		return nil, err
+	}
+	if len(pool.Accounts) == 0 {
+		return nil, errors.New("trae-cn pool has no accounts")
+	}
+	targets := make([]int, 0, len(pool.Accounts))
+	if key != "" {
+		idx, ok := pool.Find(key)
+		if !ok {
+			return nil, errors.New("account not found in pool")
+		}
+		targets = append(targets, idx)
+	} else {
+		for i := range pool.Accounts {
+			targets = append(targets, i)
+		}
+	}
+	today := workBuddyCheckinDay(time.Now())
+	var results []trae.CheckinResult
+	anySettled := false
+	for _, idx := range targets {
+		if parent.Err() != nil {
+			break
+		}
+		auth, err := s.ensureFreshAccount(parent, rec, &pool, idx)
+		if err != nil {
+			results = append(results, trae.CheckinResult{Outcome: "failed", Message: err.Error()})
+			continue
+		}
+		ctx, cancel, err := s.traeContext(parent, rec, 25*time.Second)
+		if err != nil {
+			results = append(results, trae.CheckinResult{Outcome: "failed", Message: err.Error()})
+			continue
+		}
+		res, err := s.traeClientFor(rec).Checkin(ctx, auth)
+		cancel()
+		if err != nil {
+			results = append(results, res)
+			continue
+		}
+		if update && (res.Outcome == "claimed" || res.Outcome == "done" || res.Outcome == "ineligible") {
+			pool.Accounts[idx].LastCheckinDate = today
+			pool.Accounts[idx].LastCheckinOutcome = res.Outcome
+			pool.Accounts[idx].LastCheckinCredit = res.Credit
+			anySettled = true
+		}
+		results = append(results, res)
+	}
+	if anySettled {
+		_ = s.saveTraePool(rec.ID, pool)
+		_ = s.store.SetInstanceTraeLastCheckinDate(rec.ID, time.Now())
+	}
+	return results, nil
+}
+
+func (s *Server) adminTraePresetModels(w http.ResponseWriter, r *http.Request, existing *store.InstanceRecord, pr preset.Preset) {
+	suggested, err := config.PresetModels(pr.ID)
+	if err != nil {
+		s.log.Error("load trae preset suggested models", "method", r.Method, "path", r.URL.Path,
+			"request_id", requestID(r), "preset", pr.ID, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "failed to load preset models")
+		return
+	}
+	view := presetModelsView{
+		Models:    []discovery.Candidate{},
+		Suggested: suggested,
+		Warning:   presetModelsWarning(pr),
+	}
+	if existing == nil {
+		view.Warning = joinWarnings(view.Warning, "请先保存接入点并在卡片上添加 Trae CN 账号，再从上游拉取模型")
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	pool, err := s.loadTraePool(*existing)
+	if err != nil {
+		s.log.Error("read Trae CN pool for model list", "request_id", requestID(r), "instance", existing.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "cannot read Trae CN account pool")
+		return
+	}
+	indices := pool.ActiveIndices(s.trae.nextRR())
+	if len(indices) == 0 {
+		view.Warning = joinWarnings(view.Warning, "Trae CN 账号池暂无有效账号，请先添加账号后再拉取模型")
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	auth, err := s.ensureFreshAccount(r.Context(), *existing, &pool, indices[0])
+	if err != nil {
+		view.Warning = joinWarnings(view.Warning, "刷新 Trae CN 账号令牌失败，请检查账号状态")
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	ctx, cancel, err := s.traeContext(r.Context(), *existing, 30*time.Second)
+	if err != nil {
+		view.Warning = joinWarnings(view.Warning, "准备 Trae CN 请求失败")
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	defer cancel()
+
+	models, err := s.traeClientFor(*existing).FetchModels(ctx, auth)
+	if err != nil {
+		s.log.Warn("Trae CN preset model sync failed", "instance", existing.Name, "err", err)
+		view.Warning = joinWarnings(view.Warning, fmt.Sprintf("拉取 Trae CN 上游模型失败：%v", err))
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	candidates := make([]discovery.Candidate, 0, len(models))
+	for _, m := range models {
+		candidates = append(candidates, discovery.Candidate{ID: m.ID})
+	}
+	view.Models = candidates
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) fetchTraeModels(w http.ResponseWriter, r *http.Request, rec store.InstanceRecord) {
+	pool, err := s.loadTraePool(rec)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "load trae pool failed")
+		return
+	}
+	indices := pool.ActiveIndices(s.trae.nextRR())
+	if len(indices) == 0 {
+		writeAdminError(w, http.StatusBadRequest, "trae-cn pool has no active account")
+		return
+	}
+	auth, err := s.ensureFreshAccount(r.Context(), rec, &pool, indices[0])
+	if err != nil {
+		writeAdminError(w, http.StatusBadGateway, "renew trae account failed")
+		return
+	}
+	ctx, cancel, err := s.traeContext(r.Context(), rec, 30*time.Second)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "prepare trae request failed")
+		return
+	}
+	defer cancel()
+	models, err := s.traeClientFor(rec).FetchModels(ctx, auth)
+	if err != nil {
+		s.log.Warn("Trae CN fetch models failed", "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusBadGateway, "fetch trae models failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+// traeRoundTrip implements transport.TraeRoundTripper using round-robin
+// selection across the instance's multi-account pool with failover on 401/429.
+func (s *Server) traeRoundTrip(ctx context.Context, instanceName string, payload []byte) (*http.Response, bool, error) {
+	records, err := s.store.ListInstanceRecords()
+	if err != nil {
+		return nil, false, nil
+	}
+	var found *store.InstanceRecord
+	for i := range records {
+		if records[i].Name == instanceName {
+			found = &records[i]
+			break
+		}
+	}
+	if found == nil || found.Preset != trae.PresetID {
+		return nil, false, nil
+	}
+	pool, err := s.loadTraePool(*found)
+	if err != nil {
+		return nil, true, err
+	}
+	indices := pool.ActiveIndices(s.trae.nextRR())
+	if len(indices) == 0 {
+		return nil, true, errors.New("trae-cn pool has no active accounts")
+	}
+
+	var lastResp *http.Response
+	var lastErr error
+	for _, idx := range indices {
+		auth, err := s.ensureFreshAccount(ctx, *found, &pool, idx)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		reqCtx, cancel, err := s.traeContext(ctx, *found, 5*time.Minute)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		resp, err := s.traeClientFor(*found).ChatRoundTrip(reqCtx, auth, payload)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			pool.Accounts[idx].Status = "expired"
+			pool.Accounts[idx].LastErr = "HTTP 401"
+			_ = s.saveTraePool(found.ID, pool)
+			_ = resp.Body.Close()
+			cancel()
+			lastResp = resp
+			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && len(indices) > 1 {
+			if lastResp != nil {
+				_ = lastResp.Body.Close()
+			}
+			lastResp = resp
+			cancel()
+			continue
+		}
+		// Keep context alive until stream closes.
+		_ = cancel
+		return resp, true, nil
+	}
+	if lastResp != nil {
+		return lastResp, true, nil
+	}
+	return nil, true, lastErr
+}
+
+// checkinTraeOnce runs daily check-in for every account not yet settled today
+// across all trae-cn instances with auto check-in enabled.
+func (s *Server) checkinTraeOnce(parent context.Context) {
+	records, err := s.store.ListInstanceRecords()
+	if err != nil {
+		s.log.Warn("Trae CN check-in: list instances failed", "err", err)
+		return
+	}
+	today := workBuddyCheckinDay(time.Now())
+	for _, rec := range records {
+		if parent.Err() != nil {
+			return
+		}
+		if rec.Preset != trae.PresetID || !rec.TraeAutoCheckin {
+			continue
+		}
+		pool, err := s.loadTraePool(rec)
+		if err != nil || len(pool.Accounts) == 0 {
+			continue
+		}
+		anyUpdated := false
+		for idx := range pool.Accounts {
+			if parent.Err() != nil {
+				return
+			}
+			if pool.Accounts[idx].LastCheckinDate == today {
+				continue
+			}
+			auth, err := s.ensureFreshAccount(parent, rec, &pool, idx)
+			if err != nil {
+				s.log.Warn("Trae CN daily check-in refresh failed", "instance", rec.Name, "uid", pool.Accounts[idx].UID, "err", err)
+				continue
+			}
+			ctx, cancel, err := s.traeContext(parent, rec, 25*time.Second)
+			if err != nil {
+				continue
+			}
+			res, err := s.traeClientFor(rec).Checkin(ctx, auth)
+			cancel()
+			if err != nil {
+				s.log.Warn("Trae CN daily check-in failed", "instance", rec.Name, "uid", auth.UID, "err", err)
+				continue
+			}
+			if res.Outcome == "claimed" || res.Outcome == "done" || res.Outcome == "ineligible" {
+				pool.Accounts[idx].LastCheckinDate = today
+				pool.Accounts[idx].LastCheckinOutcome = res.Outcome
+				pool.Accounts[idx].LastCheckinCredit = res.Credit
+				anyUpdated = true
+			}
+		}
+		if anyUpdated {
+			_ = s.saveTraePool(rec.ID, pool)
+			_ = s.store.SetInstanceTraeLastCheckinDate(rec.ID, time.Now())
+		}
+	}
+}

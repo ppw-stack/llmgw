@@ -156,6 +156,32 @@ export interface WorkBuddyDeviceTokenConfigResponse extends WorkBuddyDeviceToken
   generated_push_token?: string;
 }
 
+/** trae-cn 账号池中的单个账号（脱敏视图） */
+export interface TraeAccountView {
+  status: string;
+  uid?: string;
+  name?: string;
+  email?: string;
+  device_id?: string;
+  expires_at?: number;
+  refresh_expires_at?: number;
+  has_token: boolean;
+  last_error?: string;
+  auth_time?: number;
+  last_checkin_date?: string;
+  last_checkin_outcome?: string;
+  last_checkin_credit?: number;
+}
+
+/** trae-cn 预设接入点的多账号池登录状态 */
+export interface TraeAuthView {
+  status: string;
+  accounts: TraeAccountView[];
+  auth_url?: string;
+  login_expire_at?: number;
+  last_error?: string;
+}
+
 /** workbuddy 预设接入点的登录状态 */
 export interface WorkBuddyAuthView {
   status: 'idle' | 'pending' | 'authenticated' | 'expired' | 'error';
@@ -286,6 +312,12 @@ export interface Instance {
   minimax_code_auto_checkin: boolean;
   /** minimax-code 最近一次成功签到的日期（Asia/Shanghai） */
   minimax_code_last_checkin_date?: string;
+  /** trae-cn 预设接入点的登录状态 */
+  trae_auth?: TraeAuthView;
+  /** trae-cn 预设接入点是否开启每日自动签到 */
+  trae_auto_checkin: boolean;
+  /** trae-cn 最近一次签到或结算的日期（Asia/Shanghai） */
+  trae_last_checkin_date?: string;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -338,6 +370,8 @@ export interface InstancePayload {
   workbuddy_auto_travel?: boolean;
   /** minimax-code 预设接入点是否开启每日自动签到 */
   minimax_code_auto_checkin?: boolean;
+  /** trae-cn 预设接入点是否开启每日自动签到 */
+  trae_auto_checkin?: boolean;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;

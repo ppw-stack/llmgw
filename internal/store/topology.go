@@ -58,6 +58,13 @@ type InstanceSpec struct {
 	// automatic check-in, so the scheduler runs it once a day. The zero time
 	// means no check-in has been recorded.
 	MiniMaxCodeLastCheckinDate time.Time
+	// EncryptedTraeAuth holds the encrypted Trae CN OAuth session JSON.
+	EncryptedTraeAuth string
+	// TraeAutoCheckin enables the daily check-in job for a trae-cn instance.
+	TraeAutoCheckin bool
+	// TraeLastCheckinDate is the China-time day of the last successful or
+	// settled Trae CN check-in.
+	TraeLastCheckinDate time.Time
 }
 
 // InstanceRecord is the storage form of an instance.
@@ -121,7 +128,8 @@ func (s *Store) CountInstances() (int, error) {
 const instanceRecordColumns = `id, name, preset, key_enc, quota_cred_enc, endpoints_json, models_json,
 	allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc, workbuddy_auth_enc,
 	workbuddy_device_token_enc, workbuddy_auto_checkin, workbuddy_auto_travel, minimax_code_auto_checkin,
-	minimax_code_last_checkin_date, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
+	minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin, trae_last_checkin_date,
+	max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
 type rowScanner interface {
@@ -164,22 +172,25 @@ func (s *Store) GetInstanceRecord(id int64) (*InstanceRecord, error) {
 // scanInstanceRecord decodes one instance row, including its JSON columns.
 func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 	var (
-		rec           InstanceRecord
-		endpoints     string
-		models        string
-		allowPrivate  int
-		autoCheckin   int
-		autoTravel    int
-		mmAutoCheckin int
-		lastCheckin   string
-		statuses      string
-		created       string
-		updated       string
+		rec             InstanceRecord
+		endpoints       string
+		models          string
+		allowPrivate    int
+		autoCheckin     int
+		autoTravel      int
+		mmAutoCheckin   int
+		lastCheckin     string
+		traeAutoCheckin int
+		traeLastCheckin string
+		statuses        string
+		created         string
+		updated         string
 	)
 	if err := row.Scan(&rec.ID, &rec.Name, &rec.Preset, &rec.EncryptedKey, &rec.EncryptedQuotaCredential,
 		&endpoints, &models, &allowPrivate, &rec.SessionHeader, &statuses, &rec.EncryptedProxyURL,
 		&rec.EncryptedMagpieWeb, &rec.EncryptedWorkBuddyAuth, &rec.EncryptedWorkBuddyDeviceToken,
 		&autoCheckin, &autoTravel, &mmAutoCheckin, &lastCheckin,
+		&rec.EncryptedTraeAuth, &traeAutoCheckin, &traeLastCheckin,
 		&rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs, &created, &updated); err != nil {
 		return InstanceRecord{}, err
 	}
@@ -187,12 +198,20 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 	rec.WorkBuddyAutoCheckin = autoCheckin != 0
 	rec.WorkBuddyAutoTravel = autoTravel != 0
 	rec.MiniMaxCodeAutoCheckin = mmAutoCheckin != 0
+	rec.TraeAutoCheckin = traeAutoCheckin != 0
 	if lastCheckin != "" {
 		parsedDay, err := time.ParseInLocation(checkinDayLayout, lastCheckin, chinaLocation())
 		if err != nil {
 			return InstanceRecord{}, fmt.Errorf("invalid MiniMax Code check-in date %q: %w", lastCheckin, err)
 		}
 		rec.MiniMaxCodeLastCheckinDate = parsedDay
+	}
+	if traeLastCheckin != "" {
+		parsedDay, err := time.ParseInLocation(checkinDayLayout, traeLastCheckin, chinaLocation())
+		if err != nil {
+			return InstanceRecord{}, fmt.Errorf("invalid Trae check-in date %q: %w", traeLastCheckin, err)
+		}
+		rec.TraeLastCheckinDate = parsedDay
 	}
 	if endpoints != "" {
 		if err := json.Unmarshal([]byte(endpoints), &rec.Endpoints); err != nil {
@@ -241,13 +260,15 @@ func (s *Store) CreateInstance(spec InstanceSpec) (*InstanceRecord, error) {
 	res, err := s.db.Exec(`INSERT INTO instances(name, preset, key_enc, quota_cred_enc, endpoints_json,
 		models_json, allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc,
 		workbuddy_auth_enc, workbuddy_device_token_enc, workbuddy_auto_checkin, workbuddy_auto_travel,
-		minimax_code_auto_checkin, minimax_code_last_checkin_date, max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		minimax_code_auto_checkin, minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin,
+		trae_last_checkin_date, max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
 		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, spec.EncryptedWorkBuddyDeviceToken,
 		boolInt(spec.WorkBuddyAutoCheckin), boolInt(spec.WorkBuddyAutoTravel),
 		boolInt(spec.MiniMaxCodeAutoCheckin), formatCheckinDay(spec.MiniMaxCodeLastCheckinDate),
+		spec.EncryptedTraeAuth, boolInt(spec.TraeAutoCheckin), formatCheckinDay(spec.TraeLastCheckinDate),
 		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, now, now)
 	if err != nil {
 		return nil, err
@@ -282,12 +303,14 @@ func (s *Store) UpdateInstance(id int64, spec InstanceSpec) error {
 	res, err := s.db.Exec(`UPDATE instances SET name=?, preset=?, key_enc=?, quota_cred_enc=?, endpoints_json=?,
 		models_json=?, allow_private=?, session_header=?, failover_statuses_json=?, proxy_url_enc=?, magpie_web_enc=?,
 		workbuddy_auth_enc=?, workbuddy_device_token_enc=?, workbuddy_auto_checkin=?, workbuddy_auto_travel=?,
-		minimax_code_auto_checkin=?, minimax_code_last_checkin_date=?, max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
+		minimax_code_auto_checkin=?, minimax_code_last_checkin_date=?, trae_auth_enc=?, trae_auto_checkin=?,
+		trae_last_checkin_date=?, max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
 		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, spec.EncryptedWorkBuddyDeviceToken,
 		boolInt(spec.WorkBuddyAutoCheckin), boolInt(spec.WorkBuddyAutoTravel),
 		boolInt(spec.MiniMaxCodeAutoCheckin), formatCheckinDay(spec.MiniMaxCodeLastCheckinDate),
+		spec.EncryptedTraeAuth, boolInt(spec.TraeAutoCheckin), formatCheckinDay(spec.TraeLastCheckinDate),
 		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
 	if err != nil {
 		return fmt.Errorf("update instance %d: %w", id, err)
@@ -370,6 +393,41 @@ func (s *Store) SetInstanceMiniMaxCodeLastCheckinDate(id int64, day time.Time) e
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("read MiniMax Code check-in update count for %d: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetInstanceTraeAuth replaces the encrypted Trae CN login session of one instance.
+func (s *Store) SetInstanceTraeAuth(id int64, encrypted string) error {
+	res, err := s.db.Exec(`UPDATE instances SET trae_auth_enc=?, updated_at=? WHERE id=?`,
+		encrypted, nowStamp(), id)
+	if err != nil {
+		return fmt.Errorf("update Trae auth for instance %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read Trae auth update count for %d: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetInstanceTraeLastCheckinDate records the China-time day of the last
+// completed or ineligible Trae CN check-in of one instance.
+func (s *Store) SetInstanceTraeLastCheckinDate(id int64, day time.Time) error {
+	res, err := s.db.Exec(`UPDATE instances SET trae_last_checkin_date=?, updated_at=? WHERE id=?`,
+		formatCheckinDay(day), nowStamp(), id)
+	if err != nil {
+		return fmt.Errorf("update Trae check-in date for instance %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read Trae check-in update count for %d: %w", id, err)
 	}
 	if n == 0 {
 		return ErrNotFound

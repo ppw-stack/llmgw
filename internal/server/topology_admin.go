@@ -60,6 +60,9 @@ type instanceInput struct {
 	// MiniMaxCodeAutoCheckin enables daily check-in for a minimax-code preset
 	// instance. Nil keeps the stored value on update.
 	MiniMaxCodeAutoCheckin *bool `json:"minimax_code_auto_checkin"`
+	// TraeAutoCheckin enables daily check-in for a trae-cn preset instance.
+	// Nil keeps the stored value on update.
+	TraeAutoCheckin *bool `json:"trae_auto_checkin"`
 }
 
 // magpieWebInput is the write form of the magpie management page
@@ -129,6 +132,12 @@ type instanceView struct {
 	MiniMaxCodeAutoCheckin bool `json:"minimax_code_auto_checkin"`
 	// MiniMaxCodeLastCheckinDate is the last successful check-in day.
 	MiniMaxCodeLastCheckinDate string `json:"minimax_code_last_checkin_date,omitempty"`
+	// Trae is the login state of a trae-cn preset instance.
+	Trae *traeAuthView `json:"trae_auth,omitempty"`
+	// TraeAutoCheckin reports whether daily Trae CN check-in is enabled.
+	TraeAutoCheckin bool `json:"trae_auto_checkin"`
+	// TraeLastCheckinDate is the last settled Trae CN check-in day.
+	TraeLastCheckinDate string `json:"trae_last_checkin_date,omitempty"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -252,6 +261,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminMiniMaxCodeCheckin(w, r, id, instanceID)
+		return
+	}
+	if idx := strings.Index(rawID, "/trae/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminTrae(w, r, id, instanceID, rawID[idx+len("/trae/"):])
 		return
 	}
 	instanceID, ok := parseID(rawID)
@@ -409,6 +427,12 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		// WorkBuddy has no static API key; its model list uses the stored
 		// account-pool token instead of the usual /models query.
 		s.adminWorkBuddyPresetModels(w, r, existing, pr)
+		return
+	}
+	if pr.ID == "trae-cn" {
+		// Trae CN has no static API key; query batch_get_detail_param using
+		// the instance's account-pool OAuth token.
+		s.adminTraePresetModels(w, r, existing, pr)
 		return
 	}
 	if usingStoredKey {
@@ -583,6 +607,8 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		WorkBuddyAutoTravel:        rec.WorkBuddyAutoTravel,
 		MiniMaxCodeAutoCheckin:     rec.MiniMaxCodeAutoCheckin,
 		MiniMaxCodeLastCheckinDate: miniMaxCodeCheckinDay(rec.MiniMaxCodeLastCheckinDate),
+		TraeAutoCheckin:            rec.TraeAutoCheckin,
+		TraeLastCheckinDate:        miniMaxCodeCheckinDay(rec.TraeLastCheckinDate),
 		SessionHeader:              rec.SessionHeader,
 		FailoverStatuses:           append([]int{}, rec.FailoverStatuses...),
 		CreatedAt:                  rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
@@ -633,6 +659,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 	}
 	if rec.Preset == "workbuddy" {
 		view.WorkBuddy = s.workBuddyAuthView(rec)
+	}
+	if rec.Preset == "trae-cn" {
+		view.Trae = s.traeAuthViewFor(rec)
 	}
 	if s.forwarder != nil {
 		st := s.forwarder.BreakerStatus(rec.Name)
@@ -694,7 +723,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
@@ -717,6 +746,14 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	mmAutoCheckin, err := resolveMiniMaxCodeAutoCheckin(in.MiniMaxCodeAutoCheckin, false, instance.Preset)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	traeAutoCheckin := false
+	if in.TraeAutoCheckin != nil {
+		traeAutoCheckin = *in.TraeAutoCheckin
+	}
+	if traeAutoCheckin && instance.Preset != "trae-cn" {
+		writeAdminError(w, http.StatusBadRequest, "trae_auto_checkin is only supported on trae-cn preset instances")
 		return
 	}
 
@@ -780,6 +817,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		WorkBuddyAutoCheckin:     autoCheckin,
 		WorkBuddyAutoTravel:      autoTravel,
 		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
+		TraeAutoCheckin:          traeAutoCheckin,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -881,6 +919,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	traeAutoCheckin := existing.TraeAutoCheckin
+	if in.TraeAutoCheckin != nil {
+		traeAutoCheckin = *in.TraeAutoCheckin
+	}
+	if traeAutoCheckin && instance.Preset != "trae-cn" {
+		writeAdminError(w, http.StatusBadRequest, "trae_auto_checkin is only supported on trae-cn preset instances")
+		return
+	}
 	// The quota credential is only replaced when the request carries one;
 	// an omitted field keeps the stored credential.
 	encryptedCredential := existing.EncryptedQuotaCredential
@@ -980,6 +1026,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		WorkBuddyAutoTravel:           autoTravel,
 		MiniMaxCodeAutoCheckin:        mmAutoCheckin,
 		MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
+		EncryptedTraeAuth:             existing.EncryptedTraeAuth,
+		TraeAutoCheckin:               traeAutoCheckin,
+		TraeLastCheckinDate:           existing.TraeLastCheckinDate,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -1035,6 +1084,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			WorkBuddyAutoTravel:           autoTravel,
 			MiniMaxCodeAutoCheckin:        mmAutoCheckin,
 			MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
+			EncryptedTraeAuth:             existing.EncryptedTraeAuth,
+			TraeAutoCheckin:               traeAutoCheckin,
+			TraeLastCheckinDate:           existing.TraeLastCheckinDate,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),
@@ -1043,6 +1095,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64) {
 	s.workbuddy.cancelInstanceAttempts(instanceID)
+	s.trae.cancelPending(instanceID)
 	if err := s.store.DeleteInstance(instanceID); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {

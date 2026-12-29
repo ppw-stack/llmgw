@@ -338,6 +338,18 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance minimax code last checkin: %w", err)
 	}
+	if err := migrateInstanceTraeAuth(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance trae auth: %w", err)
+	}
+	if err := migrateInstanceTraeAutoCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance trae auto checkin: %w", err)
+	}
+	if err := migrateInstanceTraeLastCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance trae last checkin: %w", err)
+	}
 	if err := migrateModelInstanceWindows(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate model instance windows: %w", err)
@@ -907,6 +919,63 @@ func migrateInstanceMiniMaxCodeLastCheckin(ctx context.Context, db *sql.DB, log 
 		return fmt.Errorf("add instances minimax_code_last_checkin_date column: %w", err)
 	}
 	log.Info("added the minimax_code_last_checkin_date column to instances")
+	return nil
+}
+
+func migrateInstanceTraeAuth(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["trae_auth_enc"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN trae_auth_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances trae_auth_enc column: %w", err)
+	}
+	log.Info("added the trae_auth_enc column to instances")
+	return nil
+}
+
+func migrateInstanceTraeAutoCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["trae_auto_checkin"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN trae_auto_checkin INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add instances trae_auto_checkin column: %w", err)
+	}
+	log.Info("added the trae_auto_checkin column to instances")
+	return nil
+}
+
+func migrateInstanceTraeLastCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["trae_last_checkin_date"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN trae_last_checkin_date TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances trae_last_checkin_date column: %w", err)
+	}
+	log.Info("added the trae_last_checkin_date column to instances")
 	return nil
 }
 

@@ -87,6 +87,7 @@ interface InstanceForm {
   workBuddyAutoTravel: boolean;
   /** MiniMax Code 每日自动签到 */
   miniMaxCodeAutoCheckin: boolean;
+  traeAutoCheckin: boolean;
   maxFails: string;
   cooldownSecs: string;
   timeoutSecs: string;
@@ -113,6 +114,9 @@ const testErrors = ref<Record<number, string>>({});
 
 /** MiniMax Code 手动签到进行中：按接入点 id 索引。 */
 const mmChecking = ref<Record<number, boolean>>({});
+const traeChecking = ref<Record<number, boolean>>({});
+const traeLoggingIn = ref<Record<number, boolean>>({});
+const traePollTimers = new Map<number, number>();
 
 /** WorkBuddy 登录：发起中 / 刷新与退出进行中 / 错误 / 轮询定时器 / 账号级代理编辑。 */
 const wbStarting = ref<Record<number, boolean>>({});
@@ -309,6 +313,9 @@ const isMiniMaxCodePreset = computed<boolean>(
     selectedPreset.value?.id === 'minimax-code-global',
 );
 
+/** 该预设是 Trae CN：使用浏览器 OAuth 回调登录，并支持每日自动签到。 */
+const isTraePreset = computed<boolean>(() => selectedPreset.value?.id === 'trae-cn');
+
 /** 该预设需要单独配置额度查询凭证：火山方舟读套餐额度要用 Access Key 对。 */
 const needsQuotaCredential = computed<boolean>(() => selectedPreset.value?.quota?.kind === 'ark');
 
@@ -456,6 +463,7 @@ function newForm(): InstanceForm {
     workBuddyAutoCheckin: false,
     workBuddyAutoTravel: false,
     miniMaxCodeAutoCheckin: false,
+    traeAutoCheckin: false,
     maxFails: '3',
     cooldownSecs: '30',
     timeoutSecs: '0',
@@ -593,7 +601,7 @@ async function queryCandidates() {
   const apiKey = form.apiKey.trim();
   // 编辑已保存的接入点时可以留空：后端会复用已存储的 Key、端点与代理。
   const reuseStored = form.id !== null && !apiKey;
-  if (form.id === null && !apiKey && !isWorkBuddyPreset.value) {
+  if (form.id === null && !apiKey && !isWorkBuddyPreset.value && !isTraePreset.value) {
     candidatesError.value = '请先填写上游 API Key';
     return;
   }
@@ -781,6 +789,9 @@ async function load() {
       if (inst.workbuddy_auth?.status === 'pending') {
         scheduleWorkBuddyPoll(inst.id);
       }
+      if (inst.trae_auth?.status === 'pending') {
+        scheduleTraePoll(inst.id);
+      }
     }
   } catch (e) {
     error.value = errorMessage(e);
@@ -830,6 +841,7 @@ function openEdit(inst: Instance) {
     workBuddyAutoCheckin: inst.workbuddy_auto_checkin,
     workBuddyAutoTravel: inst.workbuddy_auto_travel,
     miniMaxCodeAutoCheckin: inst.minimax_code_auto_checkin,
+    traeAutoCheckin: inst.trae_auto_checkin,
     maxFails: String(inst.max_fails),
     cooldownSecs: String(inst.cooldown_secs),
     timeoutSecs: String(inst.timeout_secs),
@@ -973,7 +985,7 @@ async function save() {
     error.value = '请填写接入点名称';
     return;
   }
-  if (f.id === null && !f.apiKey.trim() && !isWorkBuddyPreset.value) {
+  if (f.id === null && !f.apiKey.trim() && !isWorkBuddyPreset.value && !isTraePreset.value) {
     error.value = '请填写上游 API Key';
     return;
   }
@@ -1018,7 +1030,7 @@ async function save() {
     }
     payload.endpoints = endpoints;
   }
-  if (!isWorkBuddyPreset.value && (f.id === null || f.apiKey.trim())) {
+  if (!isWorkBuddyPreset.value && !isTraePreset.value && (f.id === null || f.apiKey.trim())) {
     payload.api_key = f.apiKey.trim();
   }
   if (isWorkBuddyPreset.value) {
@@ -1027,6 +1039,9 @@ async function save() {
   }
   if (isMiniMaxCodePreset.value) {
     payload.minimax_code_auto_checkin = f.miniMaxCodeAutoCheckin;
+  }
+  if (isTraePreset.value) {
+    payload.trae_auto_checkin = f.traeAutoCheckin;
   }
 
   const quotaAccessKeyId = f.quotaAccessKeyId.trim();
@@ -1140,6 +1155,151 @@ function isWorkBuddyInstance(inst: Instance): boolean {
 
 function isMiniMaxCodeInstance(inst: Instance): boolean {
   return inst.preset === 'minimax-code' || inst.preset === 'minimax-code-global';
+}
+
+function isTraeInstance(inst: Instance): boolean {
+  return inst.preset === 'trae-cn';
+}
+
+function stopTraePoll(id: number): void {
+  const timer = traePollTimers.get(id);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    traePollTimers.delete(id);
+  }
+}
+
+function scheduleTraePoll(id: number): void {
+  stopTraePoll(id);
+  const timer = window.setTimeout(() => {
+    void pollTraeStatus(id);
+  }, 1500);
+  traePollTimers.set(id, timer);
+}
+
+async function pollTraeStatus(id: number): Promise<void> {
+  try {
+    const view = await api<Instance['trae_auth']>(`/instances/${id}/trae/auth`);
+    const inst = instances.value.find((item) => item.id === id);
+    if (inst && view) {
+      inst.trae_auth = view;
+    }
+    if (view?.status === 'pending') {
+      scheduleTraePoll(id);
+      return;
+    }
+    await load();
+  } catch {
+    stopTraePoll(id);
+  }
+}
+
+function traeStatusLabel(status?: string, count?: number): string {
+  if (status === 'pending') return '等待授权';
+  if (status === 'expired') return '已过期';
+  if (status === 'error') return '异常';
+  if (status === 'signed_in' || (count ?? 0) > 0) return `已连接 ${count ?? 0} 个账号`;
+  return '未登录';
+}
+
+function traeStatusClass(status?: string, count?: number): string {
+  if (status === 'pending') return 'warn';
+  if (status === 'expired' || status === 'error') return 'bad';
+  if (status === 'signed_in' || (count ?? 0) > 0) return 'ok';
+  return 'neutral';
+}
+
+function formatTraeExpiry(unix?: number): string {
+  if (!unix || unix <= 0) return '';
+  return new Date(unix * 1000).toLocaleString();
+}
+
+function traeAccountKey(acct: { uid?: string; device_id?: string }): string {
+  return acct.uid || acct.device_id || '';
+}
+
+async function loginTrae(inst: Instance) {
+  error.value = '';
+  traeLoggingIn.value[inst.id] = true;
+  try {
+    const res = await api<{ status: string; auth_url?: string }>(
+      `/instances/${inst.id}/trae/login`,
+      { method: 'POST' },
+    );
+    if (res.auth_url) {
+      window.open(res.auth_url, '_blank', 'noopener,noreferrer');
+      showToast('已打开 Trae CN 登录页面，授权后将加入账号池');
+    } else {
+      showToast('已发起 Trae CN 登录');
+    }
+    await load();
+    scheduleTraePoll(inst.id);
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    traeLoggingIn.value[inst.id] = false;
+  }
+}
+
+async function checkinTrae(inst: Instance, accountKey?: string) {
+  error.value = '';
+  traeChecking.value[inst.id] = true;
+  try {
+    const res = await api<{
+      outcome?: string;
+      credit?: number;
+      message?: string;
+      results?: { outcome: string; credit?: number; message?: string }[];
+    }>(`/instances/${inst.id}/trae/checkin`, {
+      method: 'POST',
+      body: JSON.stringify(accountKey ? { uid: accountKey } : {}),
+    });
+    await load();
+    if (res.results && res.results.length > 0) {
+      const claimed = res.results.filter((r) => r.outcome === 'claimed').length;
+      const done = res.results.filter((r) => r.outcome === 'done').length;
+      showToast(`Trae CN 签到完成：新增 ${claimed}，已签 ${done}，共 ${res.results.length} 个账号`);
+    } else if (res.outcome === 'claimed') {
+      showToast(`Trae CN 签到成功，获得 ${res.credit ?? 0} 积分`);
+    } else if (res.outcome === 'done') {
+      showToast('Trae CN 今日已签到');
+    } else {
+      showToast(res.message || 'Trae CN 今日暂不可签到');
+    }
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    traeChecking.value[inst.id] = false;
+  }
+}
+
+async function refreshTraeAccount(inst: Instance, accountKey: string) {
+  error.value = '';
+  try {
+    await api(`/instances/${inst.id}/trae/refresh`, {
+      method: 'POST',
+      body: JSON.stringify({ uid: accountKey }),
+    });
+    showToast('已刷新 Trae CN 账号令牌');
+    await load();
+  } catch (e) {
+    error.value = errorMessage(e);
+  }
+}
+
+async function removeTraeAccount(inst: Instance, accountKey: string, label: string) {
+  if (!confirmAction(`确定从账号池中移除「${label}」吗？`)) return;
+  error.value = '';
+  try {
+    await api(`/instances/${inst.id}/trae/accounts/remove`, {
+      method: 'POST',
+      body: JSON.stringify({ uid: accountKey }),
+    });
+    showToast('已移除账号');
+    await load();
+  } catch (e) {
+    error.value = errorMessage(e);
+  }
 }
 
 /** 手动触发 MiniMax Code 每日签到。 */
@@ -2075,6 +2235,10 @@ onUnmounted(() => {
     window.clearTimeout(timer);
   }
   wbPollTimers.clear();
+  for (const timer of traePollTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  traePollTimers.clear();
   for (const timer of wbDeviceTokenPollTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -2201,6 +2365,26 @@ onUnmounted(() => {
             <span>{{ mmChecking[inst.id] ? '签到中…' : '签到' }}</span>
           </button>
           <button
+            v-if="isTraeInstance(inst)"
+            type="button"
+            class="ghost sm"
+            :disabled="Boolean(traeLoggingIn[inst.id])"
+            @click="loginTrae(inst)"
+          >
+            <AppIcon name="external" :size="13" />
+            <span>{{ traeLoggingIn[inst.id] ? '拉起中…' : '添加账号' }}</span>
+          </button>
+          <button
+            v-if="isTraeInstance(inst) && (inst.trae_auth?.accounts?.length ?? 0) > 0"
+            type="button"
+            class="ghost sm"
+            :disabled="Boolean(traeChecking[inst.id])"
+            @click="checkinTrae(inst)"
+          >
+            <AppIcon name="check" :size="13" />
+            <span>{{ traeChecking[inst.id] ? '签到中…' : '全部签到' }}</span>
+          </button>
+          <button
             type="button"
             class="ghost sm"
             :disabled="Boolean(testingIds[inst.id])"
@@ -2217,6 +2401,102 @@ onUnmounted(() => {
             <AppIcon name="trash" :size="13" />
             <span>删除</span>
           </button>
+        </div>
+      </div>
+
+      <div v-if="isTraeInstance(inst)" class="quota-box">
+        <div class="row space-between">
+          <span class="quota-title">Trae CN 账号池</span>
+          <span
+            class="badge"
+            :class="traeStatusClass(inst.trae_auth?.status, inst.trae_auth?.accounts?.length)"
+          >
+            {{ traeStatusLabel(inst.trae_auth?.status, inst.trae_auth?.accounts?.length) }}
+          </span>
+        </div>
+        <div v-if="inst.trae_auth?.status === 'pending'" class="field-hint">
+          请在浏览器中完成 Trae CN 授权；授权成功后会自动加入账号池。
+          <a
+            v-if="inst.trae_auth.auth_url"
+            :href="inst.trae_auth.auth_url"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            重新打开授权页面
+          </a>
+        </div>
+        <div
+          v-if="(inst.trae_auth?.accounts?.length ?? 0) > 0"
+          class="stack"
+          style="gap: 6px; margin-top: 4px"
+        >
+          <div
+            v-for="acct in inst.trae_auth?.accounts ?? []"
+            :key="traeAccountKey(acct)"
+            class="row space-between"
+            style="gap: 8px; flex-wrap: wrap; font-size: 12px"
+          >
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <span class="badge" :class="traeStatusClass(acct.status, acct.has_token ? 1 : 0)">
+                {{ acct.status === 'expired' ? '已过期' : acct.has_token ? '有效' : '无令牌' }}
+              </span>
+              <strong>{{ acct.name || acct.uid || 'Trae 账号' }}</strong>
+              <span v-if="acct.uid" class="muted">
+                <code>{{ acct.uid }}</code>
+              </span>
+              <span v-if="acct.device_id" class="muted">
+                设备 <code>{{ acct.device_id }}</code>
+              </span>
+              <span v-if="acct.expires_at" class="muted">
+                至 {{ formatTraeExpiry(acct.expires_at) }}
+              </span>
+              <span v-if="acct.last_checkin_date" class="muted">
+                签到 {{ acct.last_checkin_date }}
+                <template v-if="acct.last_checkin_outcome === 'claimed'">
+                  (+{{ acct.last_checkin_credit ?? 0 }})
+                </template>
+                <template v-else-if="acct.last_checkin_outcome === 'done'">(已签)</template>
+                <template v-else-if="acct.last_checkin_outcome === 'ineligible'">(跳过)</template>
+              </span>
+              <span v-if="acct.last_error" class="status-bad">{{ acct.last_error }}</span>
+            </div>
+            <div class="row" style="gap: 4px">
+              <button
+                type="button"
+                class="ghost sm"
+                @click="refreshTraeAccount(inst, traeAccountKey(acct))"
+              >
+                刷新
+              </button>
+              <button
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(traeChecking[inst.id])"
+                @click="checkinTrae(inst, traeAccountKey(acct))"
+              >
+                签到
+              </button>
+              <button
+                type="button"
+                class="ghost danger sm"
+                @click="
+                  removeTraeAccount(
+                    inst,
+                    traeAccountKey(acct),
+                    acct.name || acct.uid || acct.device_id || 'Trae 账号',
+                  )
+                "
+              >
+                移除
+              </button>
+            </div>
+          </div>
+        </div>
+        <div v-else-if="inst.trae_auth?.status !== 'pending'" class="field-hint">
+          暂无账号，点击右上角「添加账号」完成浏览器 OAuth 授权。
+        </div>
+        <div v-if="inst.trae_auth?.last_error" class="status-bad" style="font-size: 12px">
+          {{ inst.trae_auth.last_error }}
         </div>
       </div>
 
@@ -2880,7 +3160,7 @@ onUnmounted(() => {
             <input id="instance-name" v-model="editing.name" placeholder="例如 minimax" />
           </div>
 
-          <div v-if="!isWorkBuddyPreset" class="field">
+          <div v-if="!isWorkBuddyPreset && !isTraePreset" class="field">
             <label for="instance-api-key">
               上游 API Key
               <span v-if="editing.id !== null && editing.keyHint" class="muted">
@@ -2906,6 +3186,13 @@ onUnmounted(() => {
                 </button>
               </span>
             </div>
+          </div>
+          <div v-else-if="isTraePreset" class="field">
+            <span class="field-caption">Trae CN 账号池</span>
+            <p class="field-hint">
+              无需配置上游 API Key。保存后在接入点卡片上点击「添加账号」完成浏览器 OAuth
+              授权，可接入多个 Trae CN 账号并自动轮询与续签。
+            </p>
           </div>
           <div v-else class="field">
             <span class="field-caption">WorkBuddy 账号</span>
@@ -2946,6 +3233,23 @@ onUnmounted(() => {
             <p class="field-hint">
               开启后，网关每天使用该接入点的 MiniMax Code
               账号自动签到一次（后台定时执行，已签当天则跳过）。
+            </p>
+          </div>
+        </div>
+
+        <div v-if="isTraePreset" class="checkbox-card">
+          <input
+            id="instance-trae-auto-checkin"
+            v-model="editing.traeAutoCheckin"
+            type="checkbox"
+          />
+          <div class="stack mm-auto-checkin-content">
+            <label for="instance-trae-auto-checkin" class="mm-auto-checkin-label">
+              每日自动签到
+            </label>
+            <p class="field-hint">
+              开启后，网关每天使用该接入点的 Trae CN
+              账号自动签到一次（后台定时执行，已签或当天不可签则跳过）。
             </p>
           </div>
         </div>
@@ -3140,7 +3444,10 @@ onUnmounted(() => {
                   class="ghost sm"
                   :disabled="
                     candidatesLoading ||
-                    (!isWorkBuddyPreset && editing.id === null && !editing.apiKey.trim())
+                    (!isWorkBuddyPreset &&
+                      !isTraePreset &&
+                      editing.id === null &&
+                      !editing.apiKey.trim())
                   "
                   @click="queryCandidates"
                 >
@@ -3157,10 +3464,21 @@ onUnmounted(() => {
                 </button>
               </div>
               <span
-                v-if="editing.id === null && !editing.apiKey.trim() && !isWorkBuddyPreset"
+                v-if="
+                  editing.id === null &&
+                  !editing.apiKey.trim() &&
+                  !isWorkBuddyPreset &&
+                  !isTraePreset
+                "
                 class="field-hint"
               >
                 请先填写上方 API Key
+              </span>
+              <span v-else-if="isTraePreset && editing.id === null" class="field-hint">
+                保存接入点并添加 Trae CN 账号后可拉取上游模型
+              </span>
+              <span v-else-if="isTraePreset && editing.id !== null" class="field-hint">
+                使用 Trae CN 账号池令牌拉取上游模型
               </span>
               <span v-else-if="isWorkBuddyPreset && editing.id === null" class="field-hint">
                 保存接入点并登录 WorkBuddy 账号后可拉取上游模型
@@ -3375,7 +3693,7 @@ onUnmounted(() => {
           <button type="button" class="ghost" @click="closeModal">取消</button>
           <div class="row">
             <button
-              v-if="!isWorkBuddyPreset"
+              v-if="!isWorkBuddyPreset && !isTraePreset"
               type="button"
               class="ghost"
               :disabled="draftTesting"

@@ -77,7 +77,10 @@ func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) 
 	}
 	for i, d := range sorted {
 		dayNo, err := d.DayNo.Int64()
-		if err != nil || dayNo != int64(i+1) {
+		if err != nil {
+			return CheckinResult{}, fmt.Errorf("check-in status: invalid day_no: %w", err)
+		}
+		if dayNo != int64(i+1) {
 			return CheckinResult{}, fmt.Errorf("check-in status: malformed panel")
 		}
 	}

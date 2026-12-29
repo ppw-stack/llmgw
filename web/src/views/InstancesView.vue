@@ -19,6 +19,7 @@ import type {
   QuotaReport,
   QuotaReports,
   QuotaWindow,
+  WorkBuddyAccountView,
   WorkBuddyAuthView,
   WorkBuddyCheckinStatus,
   WorkBuddyCreditsInfo,
@@ -111,10 +112,17 @@ const testErrors = ref<Record<number, string>>({});
 /** MiniMax Code 手动签到进行中：按接入点 id 索引。 */
 const mmChecking = ref<Record<number, boolean>>({});
 
-/** WorkBuddy 登录：发起中 / 刷新与退出进行中 / 错误 / 轮询定时器。 */
+/** WorkBuddy 登录：发起中 / 刷新与退出进行中 / 错误 / 轮询定时器 / 账号级代理编辑。 */
 const wbStarting = ref<Record<number, boolean>>({});
 const wbBusy = ref<Record<number, boolean>>({});
 const wbErrors = ref<Record<number, string>>({});
+const wbLoginProxy = ref<Record<number, string>>({});
+const wbProxyEditor = ref<{
+  instanceId: number;
+  uid: string;
+  value: string;
+  hasAuth: boolean;
+} | null>(null);
 const wbPollTimers = new Map<number, number>();
 
 /** 弹窗草稿连通性测试状态。 */
@@ -1179,8 +1187,10 @@ async function startWorkBuddyLogin(inst: Instance): Promise<void> {
   wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
   wbStarting.value = { ...wbStarting.value, [inst.id]: true };
   try {
+    const proxyUrl = (wbLoginProxy.value[inst.id] ?? '').trim();
     const res = await api<WorkBuddyLoginResponse>(`/instances/${inst.id}/workbuddy/login`, {
       method: 'POST',
+      body: JSON.stringify({ proxy_url: proxyUrl }),
     });
     const current = instances.value.find((item) => item.id === inst.id)?.workbuddy_auth;
     patchInstanceAuth(inst.id, {
@@ -1188,15 +1198,83 @@ async function startWorkBuddyLogin(inst: Instance): Promise<void> {
       accounts: current?.accounts ?? [],
       logins: [
         ...(current?.logins ?? []),
-        { login_id: res.login_id, auth_url: res.auth_url, status: 'pending' },
+        {
+          login_id: res.login_id,
+          auth_url: res.auth_url,
+          status: 'pending',
+          ...(res.proxy_url ? { proxy_url: res.proxy_url } : {}),
+          ...(res.proxy_has_auth ? { proxy_has_auth: res.proxy_has_auth } : {}),
+        },
       ],
     });
+    wbLoginProxy.value = omitKey(wbLoginProxy.value, inst.id);
     scheduleWorkBuddyPoll(inst.id);
   } catch (e) {
     wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
   } finally {
     wbStarting.value = omitKey(wbStarting.value, inst.id);
   }
+}
+
+function openWorkBuddyAccountProxy(inst: Instance, account: WorkBuddyAccountView): void {
+  wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
+  wbProxyEditor.value = {
+    instanceId: inst.id,
+    uid: account.uid,
+    value: account.proxy_has_auth ? '' : (account.proxy_url ?? ''),
+    hasAuth: Boolean(account.proxy_has_auth),
+  };
+}
+
+function closeWorkBuddyAccountProxy(): void {
+  wbProxyEditor.value = null;
+}
+
+async function saveWorkBuddyAccountProxy(inst: Instance, clear = false): Promise<void> {
+  const editor = wbProxyEditor.value;
+  if (!editor) {
+    return;
+  }
+  if (editor.instanceId !== inst.id) {
+    return;
+  }
+  if (!clear && editor.hasAuth && editor.value.trim() === '') {
+    wbErrors.value = {
+      ...wbErrors.value,
+      [inst.id]: '当前已配置含密码代理；如需保留原配置请取消，如需清空请点击「清除」',
+    };
+    return;
+  }
+  wbErrors.value = { ...wbErrors.value, [inst.id]: '' };
+  wbBusy.value = { ...wbBusy.value, [inst.id]: true };
+  try {
+    const proxyUrl = clear ? '' : editor.value.trim();
+    const view = await api<WorkBuddyAuthView>(
+      `/instances/${inst.id}/workbuddy/accounts/${encodeURIComponent(editor.uid)}/proxy`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ proxy_url: proxyUrl }),
+      },
+    );
+    patchInstanceAuth(inst.id, view);
+    wbProxyEditor.value = null;
+    showToast(proxyUrl ? `已更新账号 ${editor.uid} 代理` : `已清除账号 ${editor.uid} 独立代理`);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbBusy.value = omitKey(wbBusy.value, inst.id);
+  }
+}
+
+function workBuddyDeadTitle(account: WorkBuddyAccountView): string {
+  const parts: string[] = [];
+  if (account.session_dead_reason) {
+    parts.push(account.session_dead_reason);
+  }
+  if (account.session_dead_at) {
+    parts.push(`检测于 ${formatTime(account.session_dead_at)}`);
+  }
+  return parts.join(' · ') || '登录会话已被上游吊销，请重新登录';
 }
 
 async function cancelWorkBuddyLogin(inst: Instance, loginId: string): Promise<void> {
@@ -1607,71 +1685,159 @@ onUnmounted(() => {
         <div
           v-for="account in inst.workbuddy_auth?.accounts ?? []"
           :key="account.uid"
-          class="row space-between"
-          style="gap: 8px; flex-wrap: wrap; align-items: center"
+          class="stack"
+          style="gap: 6px"
         >
-          <span class="small">
-            <code>{{ account.nickname || account.uid }}</code>
-            <span v-if="account.nickname && account.uid" class="muted">（{{ account.uid }}）</span>
-            <span v-if="account.device_id" class="muted">
-              · 指纹 <code>{{ shortDeviceID(account.device_id) }}</code>
-            </span>
-            <template v-if="account.checkin_status">
-              <span v-if="!account.checkin_status.active" class="muted">· 签到活动未开启</span>
-              <template v-else>
-                <span class="muted">· 连签 {{ account.checkin_status.streak_days }} 天</span>
-                <span class="badge" :class="account.checkin_status.today_checked_in ? 'ok' : 'off'">
-                  {{ account.checkin_status.today_checked_in ? '今日已签' : '今日未签' }}
-                </span>
-                <span v-if="account.checkin_status.today_credit > 0" class="muted">
-                  今日 +{{ account.checkin_status.today_credit }}
-                </span>
-                <span v-else-if="account.checkin_status.daily_credit > 0" class="muted">
-                  每日 +{{ account.checkin_status.daily_credit }}
-                </span>
-                <span class="muted" :title="workBuddyCheckinTitle(account.checkin_status)">
-                  · 累计 {{ account.checkin_status.cumulative_days }} 天
-                </span>
+          <div class="row space-between" style="gap: 8px; flex-wrap: wrap; align-items: center">
+            <span class="small">
+              <code>{{ account.nickname || account.uid }}</code>
+              <span v-if="account.nickname && account.uid" class="muted"
+                >（{{ account.uid }}）</span
+              >
+              <span v-if="account.device_id" class="muted">
+                · 指纹 <code>{{ shortDeviceID(account.device_id) }}</code>
+              </span>
+              <span v-if="account.proxy_url" class="badge"> 代理 {{ account.proxy_url }} </span>
+              <template v-if="account.checkin_status">
+                <span v-if="!account.checkin_status.active" class="muted">· 签到活动未开启</span>
+                <template v-else>
+                  <span class="muted">· 连签 {{ account.checkin_status.streak_days }} 天</span>
+                  <span
+                    class="badge"
+                    :class="account.checkin_status.today_checked_in ? 'ok' : 'off'"
+                  >
+                    {{ account.checkin_status.today_checked_in ? '今日已签' : '今日未签' }}
+                  </span>
+                  <span v-if="account.checkin_status.today_credit > 0" class="muted">
+                    今日 +{{ account.checkin_status.today_credit }}
+                  </span>
+                  <span v-else-if="account.checkin_status.daily_credit > 0" class="muted">
+                    每日 +{{ account.checkin_status.daily_credit }}
+                  </span>
+                  <span class="muted" :title="workBuddyCheckinTitle(account.checkin_status)">
+                    · 累计 {{ account.checkin_status.cumulative_days }} 天
+                  </span>
+                </template>
               </template>
-            </template>
-            <span v-else-if="account.last_checkin_date" class="muted">
-              · 已签到 {{ account.last_checkin_date }}
+              <span v-else-if="account.last_checkin_date" class="muted">
+                · 已签到 {{ account.last_checkin_date }}
+              </span>
+              <span
+                v-if="account.credits"
+                class="badge"
+                :class="account.credits.unlimited ? 'ok' : 'accent'"
+                :title="workBuddyCreditsTitle(account.credits)"
+              >
+                {{ formatWorkBuddyCredits(account.credits) }}
+              </span>
+              <span
+                v-if="account.travel_status"
+                class="badge"
+                :class="
+                  account.travel_status.state === 'traveling'
+                    ? 'accent'
+                    : account.travel_status.state === 'arrived'
+                      ? 'ok'
+                      : 'off'
+                "
+                :title="workBuddyTravelTitle(account.travel_status)"
+              >
+                {{ workBuddyTravelLabel(account.travel_status) }}
+              </span>
+              <span
+                v-if="account.session_dead"
+                class="badge danger"
+                :title="workBuddyDeadTitle(account)"
+              >
+                会话已失效（需重登）
+              </span>
+              <span v-else-if="account.expired" class="badge danger">令牌已过期</span>
+              <span v-else-if="account.expires_at" class="muted">
+                · 有效至 {{ formatTime(account.expires_at) }}
+              </span>
             </span>
-            <span
-              v-if="account.credits"
-              class="badge"
-              :class="account.credits.unlimited ? 'ok' : 'accent'"
-              :title="workBuddyCreditsTitle(account.credits)"
-            >
-              {{ formatWorkBuddyCredits(account.credits) }}
-            </span>
-            <span
-              v-if="account.travel_status"
-              class="badge"
-              :class="
-                account.travel_status.state === 'traveling'
-                  ? 'accent'
-                  : account.travel_status.state === 'arrived'
-                    ? 'ok'
-                    : 'off'
+            <div class="row" style="gap: 6px">
+              <button
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="openWorkBuddyAccountProxy(inst, account)"
+              >
+                <span>代理</span>
+              </button>
+              <button
+                type="button"
+                class="ghost danger sm"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="logoutWorkBuddyAccount(inst, account.uid)"
+              >
+                <AppIcon name="logout" :size="13" />
+                <span>退出该账号</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="
+              wbProxyEditor &&
+              wbProxyEditor.instanceId === inst.id &&
+              wbProxyEditor.uid === account.uid
+            "
+            class="row"
+            style="gap: 8px; flex-wrap: wrap; align-items: center"
+          >
+            <label :for="`wb-proxy-${inst.id}-${account.uid}`" class="small muted">独立代理</label>
+            <input
+              :id="`wb-proxy-${inst.id}-${account.uid}`"
+              v-model="wbProxyEditor.value"
+              type="text"
+              style="flex: 1; min-width: 220px"
+              :placeholder="
+                wbProxyEditor.hasAuth
+                  ? '已配置含密码代理；输入新地址覆盖或点「清除」'
+                  : 'http://mihomo:7901 或 socks5://...（留空继承接入点代理）'
               "
-              :title="workBuddyTravelTitle(account.travel_status)"
+            />
+            <button
+              type="button"
+              class="primary sm"
+              :disabled="Boolean(wbBusy[inst.id])"
+              @click="saveWorkBuddyAccountProxy(inst, false)"
             >
-              {{ workBuddyTravelLabel(account.travel_status) }}
-            </span>
-            <span v-if="account.expired" class="badge danger">令牌已过期</span>
-            <span v-else-if="account.expires_at" class="muted">
-              · 有效至 {{ formatTime(account.expires_at) }}
-            </span>
-          </span>
+              <span>保存代理</span>
+            </button>
+            <button
+              v-if="account.proxy_url"
+              type="button"
+              class="ghost sm"
+              :disabled="Boolean(wbBusy[inst.id])"
+              @click="saveWorkBuddyAccountProxy(inst, true)"
+            >
+              <span>清除</span>
+            </button>
+            <button type="button" class="ghost sm" @click="closeWorkBuddyAccountProxy">
+              <span>取消</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+          <label :for="`wb-login-proxy-${inst.id}`" class="small muted">新登录代理（可选）</label>
+          <input
+            :id="`wb-login-proxy-${inst.id}`"
+            v-model="wbLoginProxy[inst.id]"
+            type="text"
+            style="flex: 1; min-width: 220px"
+            placeholder="http://mihomo:7901（留空则继承接入点代理）"
+          />
           <button
             type="button"
-            class="ghost danger sm"
-            :disabled="Boolean(wbBusy[inst.id])"
-            @click="logoutWorkBuddyAccount(inst, account.uid)"
+            class="ghost sm"
+            :disabled="Boolean(wbStarting[inst.id])"
+            @click="startWorkBuddyLogin(inst)"
           >
-            <AppIcon name="logout" :size="13" />
-            <span>退出该账号</span>
+            <AppIcon name="lock" :size="13" />
+            <span>{{ wbStarting[inst.id] ? '发起中…' : '按此代理发起登录' }}</span>
           </button>
         </div>
 
@@ -1725,6 +1891,7 @@ onUnmounted(() => {
                 <AppIcon name="external" :size="13" />
                 <span>打开 WorkBuddy 登录页</span>
               </a>
+              <span v-if="login.proxy_url" class="badge">代理 {{ login.proxy_url }}</span>
               <span v-if="login.expires_at" class="small muted">
                 有效期至 {{ formatTime(login.expires_at) }}
               </span>

@@ -557,6 +557,10 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 						UID:             auth.Account.UID,
 						EnterpriseID:    auth.Account.EnterpriseID,
 						Domain:          auth.Domain,
+						DeviceID:        auth.DeviceID,
+						DeviceName:      auth.DeviceName,
+						ProxyURL:        auth.ProxyURL,
+						SessionDead:     auth.SessionDead,
 						CreditsExpireAt: creditsExpire,
 					})
 				}

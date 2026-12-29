@@ -288,7 +288,11 @@ func TestWorkBuddyPreset(t *testing.T) {
 	if !p.StripClientHeaders {
 		t.Error("workbuddy preset must strip third-party client fingerprint headers")
 	}
+	if !p.ConversationHeaders {
+		t.Error("workbuddy preset must inject conversation trace headers")
+	}
 	for k, want := range map[string]string{
+		"Accept":              "text/event-stream",
 		"User-Agent":          WorkBuddyChatUserAgent,
 		"X-IDE-Type":          "WorkBuddy",
 		"X-IDE-Name":          "WorkBuddy",
@@ -297,6 +301,10 @@ func TestWorkBuddyPreset(t *testing.T) {
 		"X-Private-Data":      "true",
 		"X-Requested-With":    "XMLHttpRequest",
 		"X-Codebuddy-Request": "1",
+		"X-Agent-Intent":      "craft",
+		"X-Agent-Purpose":     "conversation",
+		"X-Agent-Type":        "main",
+		"X-Custom-Channel-Id": "unknown",
 	} {
 		if got := p.Headers[k]; got != want {
 			t.Errorf("workbuddy header %q = %q, want %q", k, got, want)
@@ -319,8 +327,8 @@ func TestWorkBuddyPreset(t *testing.T) {
 		if optedIn[other.ID] {
 			continue
 		}
-		if len(other.Headers) > 0 || other.StripClientHeaders {
-			t.Errorf("preset %q unexpectedly sets fixed headers/strip policy", other.ID)
+		if len(other.Headers) > 0 || other.StripClientHeaders || other.ConversationHeaders {
+			t.Errorf("preset %q unexpectedly sets fixed headers/strip/conversation policy", other.ID)
 		}
 	}
 }

@@ -107,6 +107,11 @@ type Preset struct {
 	// Accept-Language, etc.) before applying Headers so third-party harness
 	// identities are never leaked upstream.
 	StripClientHeaders bool `json:"-"`
+	// ConversationHeaders injects stable per-conversation X-Conversation-ID
+	// and per-request X-Conversation-Request-ID / X-Conversation-Message-ID /
+	// X-Request-ID / X-Root-Request-ID headers expected by desktop gateways
+	// such as WorkBuddy.
+	ConversationHeaders bool `json:"-"`
 }
 
 var all = []Preset{
@@ -288,16 +293,18 @@ var all = []Preset{
 	// X-Enterprise-Id, X-Domain) are injected per account when logged in via
 	// the account pool, or forwarded from the caller for manual keys.
 	{
-		ID:                 "workbuddy",
-		Family:             "workbuddy",
-		FamilyName:         "WorkBuddy",
-		DefaultName:        "workbuddy",
-		DocsURL:            "https://www.workbuddy.cn/docs/workbuddy/Overview",
-		OpenAIBaseURL:      "https://www.workbuddy.cn/v2",
-		StreamOnly:         true,
-		NoResponses:        true,
-		StripClientHeaders: true,
+		ID:                  "workbuddy",
+		Family:              "workbuddy",
+		FamilyName:          "WorkBuddy",
+		DefaultName:         "workbuddy",
+		DocsURL:             "https://www.workbuddy.cn/docs/workbuddy/Overview",
+		OpenAIBaseURL:       "https://www.workbuddy.cn/v2",
+		StreamOnly:          true,
+		NoResponses:         true,
+		StripClientHeaders:  true,
+		ConversationHeaders: true,
 		Headers: map[string]string{
+			"Accept":              "text/event-stream",
 			"User-Agent":          WorkBuddyChatUserAgent,
 			"X-IDE-Type":          "WorkBuddy",
 			"X-IDE-Name":          "WorkBuddy",
@@ -306,6 +313,10 @@ var all = []Preset{
 			"X-Private-Data":      "true",
 			"X-Requested-With":    "XMLHttpRequest",
 			"X-Codebuddy-Request": "1",
+			"X-Agent-Intent":      "craft",
+			"X-Agent-Purpose":     "conversation",
+			"X-Agent-Type":        "main",
+			"X-Custom-Channel-Id": "unknown",
 		},
 		Models: []string{
 			"deepseek-v4.1-flash",

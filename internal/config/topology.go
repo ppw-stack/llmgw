@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -57,7 +58,8 @@ func (c QuotaCredential) Empty() bool {
 }
 
 // AccountCredential is one per-account credential of a multi-account upstream:
-// the access token plus the account identity used to fill upstream headers.
+// the access token plus the account identity, device fingerprint, optional
+// per-account outbound proxy, and session health.
 type AccountCredential struct {
 	// Token is the bearer token used for this account's upstream requests.
 	Token string
@@ -67,9 +69,33 @@ type AccountCredential struct {
 	EnterpriseID string
 	// Domain is the upstream account domain sent in identity headers.
 	Domain string
+	// DeviceID is the per-account device UUID sent in X-Device-Id /
+	// X-Channel-Device-Id when present.
+	DeviceID string
+	// DeviceName is the per-account device name sent in X-Device-Name when
+	// present.
+	DeviceName string
+	// ProxyURL is the optional per-account outbound proxy URL. When empty, the
+	// account inherits the instance-level ProxyURL.
+	ProxyURL string
+	// ParsedProxy is the parsed ProxyURL prepared when building a router
+	// snapshot.
+	ParsedProxy *url.URL `yaml:"-" json:"-"`
+	// SessionDead marks an account whose session was revoked upstream and must
+	// not be routed until it is refreshed or re-logged in.
+	SessionDead bool
 	// CreditsExpireAt is the earliest expiry among this account's remaining
 	// credit packages. Zero means unknown/no expiring package.
 	CreditsExpireAt time.Time
+}
+
+// EffectiveProxy returns the account-specific proxy URL when configured, or
+// falls back to the instance-level proxy URL.
+func (c AccountCredential) EffectiveProxy(fallback *url.URL) *url.URL {
+	if c.ParsedProxy != nil {
+		return c.ParsedProxy
+	}
+	return fallback
 }
 
 // Instance is a physical upstream: one account plus the protocol entrances it
@@ -201,11 +227,11 @@ type EffectiveInstance struct {
 	// the transport knows when to aggregate streams or translate /responses.
 	StreamOnly  bool
 	NoResponses bool
-	// Headers and StripClientHeaders mirror the built-in preset's fixed
-	// User-Agent and product header policy so third-party caller headers are
-	// not leaked to strict vendor gateways.
-	Headers            map[string]string
-	StripClientHeaders bool
+	// Headers, StripClientHeaders and ConversationHeaders mirror the built-in
+	// preset's fixed User-Agent, product and conversation header policies.
+	Headers             map[string]string
+	StripClientHeaders  bool
+	ConversationHeaders bool
 }
 
 // EffectiveEndpoint is one protocol entrance of an instance.
@@ -433,6 +459,13 @@ func NormalizeInstance(in *Instance) error {
 		return err
 	}
 	in.ProxyURL = proxyURL
+	for i := range in.Accounts {
+		acctProxy, perr := NormalizeProxyURL(in.Name, "accounts[].proxy_url", in.Accounts[i].ProxyURL)
+		if perr != nil {
+			return perr
+		}
+		in.Accounts[i].ProxyURL = acctProxy
+	}
 	return in.normalizeMagpieWeb()
 }
 
@@ -639,6 +672,7 @@ func (c *Config) Effective() (Effective, error) {
 			eff.NoResponses = pr.NoResponses
 			eff.Headers = pr.Headers
 			eff.StripClientHeaders = pr.StripClientHeaders
+			eff.ConversationHeaders = pr.ConversationHeaders
 			if len(endpoints) == 0 {
 				// A preset instance that was not expanded yet still routes.
 				endpoints = presetEndpoints(pr)

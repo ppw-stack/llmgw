@@ -828,3 +828,51 @@ func TestListModels(t *testing.T) {
 		t.Fatalf("models = %+v", models)
 	}
 }
+
+func TestFingerprintContextInjectsControlHeaders(t *testing.T) {
+	t.Parallel()
+	var gotDeviceID, gotChannelDeviceID, gotDeviceName string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotDeviceID = r.Header.Get("X-Device-Id")
+		gotChannelDeviceID = r.Header.Get("X-Channel-Device-Id")
+		gotDeviceName = r.Header.Get("X-Device-Name")
+		_, _ = io.WriteString(w, `{"code":0,"data":{"models":[{"id":"hy4.1-flash"}]}}`)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL+"/v2", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := Fingerprint{DeviceID: "dev-uuid-123", DeviceName: "DESKTOP MYPC"}
+	ctx := WithFingerprint(context.Background(), fp)
+	if _, err := client.ListModels(ctx, "at-1", "u-1", "www.workbuddy.cn"); err != nil {
+		t.Fatal(err)
+	}
+	if gotDeviceID != "dev-uuid-123" || gotChannelDeviceID != "dev-uuid-123" {
+		t.Fatalf("device id headers = %q / %q", gotDeviceID, gotChannelDeviceID)
+	}
+	if gotDeviceName != "DESKTOP%20MYPC" {
+		t.Fatalf("device name header = %q, want DESKTOP%%20MYPC", gotDeviceName)
+	}
+}
+
+func TestIsUnauthorized(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"http 401", &APIError{Status: http.StatusUnauthorized, Msg: "401 Authorization Required"}, true},
+		{"code 12153", &APIError{Status: http.StatusOK, Code: RefreshRevokedCode, HasCode: true, Msg: "refresh token revoked"}, true},
+		{"invalid_grant msg", &APIError{Status: http.StatusBadRequest, Msg: "invalid_grant: token revoked"}, true},
+		{"http 500", &APIError{Status: http.StatusInternalServerError, Msg: "internal error"}, false},
+		{"http 400", &APIError{Status: http.StatusBadRequest, Msg: "request illegal"}, false},
+	}
+	for _, tc := range cases {
+		if got := IsUnauthorized(tc.err); got != tc.want {
+			t.Errorf("%s: IsUnauthorized = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

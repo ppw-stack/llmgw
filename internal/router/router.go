@@ -72,6 +72,9 @@ type Target struct {
 	// StripClientHeaders strips client SDK and browser fingerprint headers
 	// before applying Headers.
 	StripClientHeaders bool
+	// ConversationHeaders injects stable per-conversation and per-request
+	// trace headers expected by desktop gateways such as WorkBuddy.
+	ConversationHeaders bool
 }
 
 // ModelInfo is one model visible on a protocol endpoint together with the
@@ -177,6 +180,19 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 	instances := make(map[string]config.EffectiveInstance, len(eff.Instances))
 	proxyURLs := make(map[string]*url.URL, len(eff.Instances))
 	for _, inst := range eff.Instances {
+		if len(inst.Accounts) > 0 {
+			accts := append([]config.AccountCredential(nil), inst.Accounts...)
+			for i := range accts {
+				if accts[i].ProxyURL != "" {
+					parsed, err := url.Parse(accts[i].ProxyURL)
+					if err != nil {
+						return nil, fmt.Errorf("instance %q: invalid account proxy_url: %w", inst.Name, err)
+					}
+					accts[i].ParsedProxy = parsed
+				}
+			}
+			inst.Accounts = accts
+		}
 		instances[inst.Name] = inst
 		if inst.ProxyURL != "" {
 			parsed, err := url.Parse(inst.ProxyURL)
@@ -215,30 +231,31 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 				}
 				k := Key{Protocol: ingressProto, Model: m.Name}
 				idx[k] = append(idx[k], Target{
-					Instance:           inst.Name,
-					Model:              m.Name,
-					Priority:           cand.Priority,
-					Endpoint:           ep.Protocol,
-					Protocol:           ep.Protocol,
-					BaseURL:            ep.BaseURL,
-					Version:            version,
-					UpstreamModel:      cand.Upstream,
-					Key:                inst.APIKey,
-					Keys:               append([]string(nil), inst.APIKeys...),
-					Accounts:           append([]config.AccountCredential(nil), inst.Accounts...),
-					Timeout:            timeout,
-					MaxFails:           inst.MaxFails,
-					Cooldown:           time.Duration(inst.CooldownSecs) * time.Second,
-					Windows:            cand.Windows,
-					AllowPrivate:       inst.AllowPrivateUpstream,
-					SessionHeader:      inst.SessionHeader,
-					FailoverStatuses:   append([]int(nil), inst.FailoverStatuses...),
-					ProxyURL:           proxyURLs[inst.Name],
-					Translated:         translated,
-					StreamOnly:         inst.StreamOnly,
-					NoResponses:        inst.NoResponses,
-					Headers:            maps.Clone(inst.Headers),
-					StripClientHeaders: inst.StripClientHeaders,
+					Instance:            inst.Name,
+					Model:               m.Name,
+					Priority:            cand.Priority,
+					Endpoint:            ep.Protocol,
+					Protocol:            ep.Protocol,
+					BaseURL:             ep.BaseURL,
+					Version:             version,
+					UpstreamModel:       cand.Upstream,
+					Key:                 inst.APIKey,
+					Keys:                append([]string(nil), inst.APIKeys...),
+					Accounts:            append([]config.AccountCredential(nil), inst.Accounts...),
+					Timeout:             timeout,
+					MaxFails:            inst.MaxFails,
+					Cooldown:            time.Duration(inst.CooldownSecs) * time.Second,
+					Windows:             cand.Windows,
+					AllowPrivate:        inst.AllowPrivateUpstream,
+					SessionHeader:       inst.SessionHeader,
+					FailoverStatuses:    append([]int(nil), inst.FailoverStatuses...),
+					ProxyURL:            proxyURLs[inst.Name],
+					Translated:          translated,
+					StreamOnly:          inst.StreamOnly,
+					NoResponses:         inst.NoResponses,
+					Headers:             maps.Clone(inst.Headers),
+					StripClientHeaders:  inst.StripClientHeaders,
+					ConversationHeaders: inst.ConversationHeaders,
 				})
 				if models[ingressProto] == nil {
 					models[ingressProto] = map[string]struct{}{}

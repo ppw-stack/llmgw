@@ -282,6 +282,8 @@ export interface Instance {
   workbuddy_auto_checkin: boolean;
   /** workbuddy 预设接入点是否开启自动派猫猫旅行 */
   workbuddy_auto_travel: boolean;
+  /** minimax-code 预设接入点的 OAuth 登录状态 */
+  minimax_code_auth?: MiniMaxCodeAuthView;
   /** minimax-code 预设接入点是否开启每日自动签到 */
   minimax_code_auto_checkin: boolean;
   /** minimax-code 最近一次成功签到的日期（Asia/Shanghai） */
@@ -341,6 +343,51 @@ export interface InstancePayload {
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;
+}
+
+/** MiniMax Code 进行中的设备授权登录尝试 */
+export interface MiniMaxCodeLoginView {
+  id: string;
+  status: 'pending' | 'error';
+  verification_url?: string;
+  user_code?: string;
+  proxy_url?: string;
+  expires_at?: string;
+  error?: string;
+}
+
+/** MiniMax Code 账号池中的单个账号 */
+export interface MiniMaxCodeAccountView {
+  id: string;
+  user_id?: string;
+  name?: string;
+  email?: string;
+  plan_tier?: string;
+  has_token_plan?: boolean;
+  expires_at?: string;
+  logged_in_at?: string;
+  last_checkin_date?: string;
+  session_dead?: boolean;
+  error?: string;
+  proxy_url?: string;
+  credits?: {
+    Balance: string;
+    UsedPct: number;
+    Used: number;
+    Total: number;
+    RunsOutAt?: string;
+    Free?: boolean;
+  };
+  credits_updated_at?: string;
+}
+
+/** MiniMax Code 预设接入点的 OAuth 多账号池状态 */
+export interface MiniMaxCodeAuthView {
+  status: 'logged_out' | 'pending' | 'logged_in' | 'expired';
+  accounts: MiniMaxCodeAccountView[];
+  logins?: MiniMaxCodeLoginView[];
+  error?: string;
+  has_legacy_key?: boolean;
 }
 
 /** magpie 管理页面的读形式：地址可见，Key 只回显脱敏提示 */

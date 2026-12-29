@@ -12,6 +12,7 @@ import type {
   InstancePreset,
   InstanceTestPayload,
   InstanceTestResponse,
+  MiniMaxCodeAuthView,
   Model,
   PresetModelCandidate,
   PresetModelCandidates,
@@ -108,6 +109,9 @@ const testErrors = ref<Record<number, string>>({});
 
 /** MiniMax Code 手动签到进行中：按接入点 id 索引。 */
 const mmChecking = ref<Record<number, boolean>>({});
+/** MiniMax Code OAuth 登录操作进行中：按接入点 id 索引。 */
+const mmAuthBusy = ref<Record<number, boolean>>({});
+const mmPollTimers = new Map<number, number>();
 
 /** WorkBuddy 登录：发起中 / 刷新与退出进行中 / 错误 / 轮询定时器 / 账号级代理编辑。 */
 const wbStarting = ref<Record<number, boolean>>({});
@@ -765,6 +769,9 @@ async function load() {
       if (inst.workbuddy_auth?.status === 'pending') {
         scheduleWorkBuddyPoll(inst.id);
       }
+      if (inst.minimax_code_auth?.status === 'pending') {
+        scheduleMiniMaxCodePoll(inst.id);
+      }
     }
   } catch (e) {
     error.value = errorMessage(e);
@@ -953,7 +960,7 @@ async function save() {
     error.value = '请填写接入点名称';
     return;
   }
-  if (f.id === null && !f.apiKey.trim() && !isWorkBuddyPreset.value) {
+  if (f.id === null && !f.apiKey.trim() && !isWorkBuddyPreset.value && !isMiniMaxCodePreset.value) {
     error.value = '请填写上游 API Key';
     return;
   }
@@ -998,7 +1005,11 @@ async function save() {
     }
     payload.endpoints = endpoints;
   }
-  if (!isWorkBuddyPreset.value && (f.id === null || f.apiKey.trim())) {
+  if (
+    !isWorkBuddyPreset.value &&
+    !isMiniMaxCodePreset.value &&
+    (f.id === null || f.apiKey.trim())
+  ) {
     payload.api_key = f.apiKey.trim();
   }
   if (isWorkBuddyPreset.value) {
@@ -1123,6 +1134,173 @@ async function checkinMiniMaxCode(inst: Instance) {
     error.value = errorMessage(e);
   } finally {
     mmChecking.value[inst.id] = false;
+  }
+}
+
+function patchMiniMaxCodeAuth(id: number, auth: MiniMaxCodeAuthView): void {
+  const inst = instances.value.find((item) => item.id === id);
+  if (inst) {
+    inst.minimax_code_auth = auth;
+  }
+}
+
+function mmStatusLabel(status?: MiniMaxCodeAuthView['status']): string {
+  switch (status) {
+    case 'logged_in':
+      return '已登录';
+    case 'pending':
+      return '等待授权';
+    case 'expired':
+      return '已过期';
+    default:
+      return '未登录';
+  }
+}
+
+function mmStatusClass(status?: MiniMaxCodeAuthView['status']): string {
+  switch (status) {
+    case 'logged_in':
+      return 'ok';
+    case 'pending':
+      return 'warn';
+    case 'expired':
+      return 'danger';
+    default:
+      return 'neutral';
+  }
+}
+
+function stopMiniMaxCodePoll(id: number): void {
+  const timer = mmPollTimers.get(id);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    mmPollTimers.delete(id);
+  }
+}
+
+function scheduleMiniMaxCodePoll(id: number): void {
+  stopMiniMaxCodePoll(id);
+  const timer = window.setTimeout(async () => {
+    mmPollTimers.delete(id);
+    try {
+      const prevCount =
+        instances.value.find((item) => item.id === id)?.minimax_code_auth?.accounts.length ?? 0;
+      const list = await api<Instance[]>('/instances');
+      instances.value = list;
+      const updated = list.find((item) => item.id === id);
+      const nextCount = updated?.minimax_code_auth?.accounts.length ?? 0;
+      if (nextCount > prevCount && updated) {
+        showToast(`MiniMax Code「${updated.name}」新增授权账号成功`);
+      }
+      if (updated?.minimax_code_auth?.logins?.some((l) => l.status === 'pending')) {
+        scheduleMiniMaxCodePoll(id);
+      }
+    } catch {
+      scheduleMiniMaxCodePoll(id);
+    }
+  }, 2500);
+  mmPollTimers.set(id, timer);
+}
+
+async function startMiniMaxCodeLogin(inst: Instance): Promise<void> {
+  error.value = '';
+  mmAuthBusy.value[inst.id] = true;
+  try {
+    const auth = await api<MiniMaxCodeAuthView>(`/instances/${inst.id}/minimax-code/login`, {
+      method: 'POST',
+    });
+    patchMiniMaxCodeAuth(inst.id, auth);
+    if (auth.logins?.some((l) => l.status === 'pending')) {
+      scheduleMiniMaxCodePoll(inst.id);
+    }
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    mmAuthBusy.value[inst.id] = false;
+  }
+}
+
+async function cancelMiniMaxCodeLogin(inst: Instance, loginId: string): Promise<void> {
+  error.value = '';
+  mmAuthBusy.value[inst.id] = true;
+  try {
+    const auth = await api<MiniMaxCodeAuthView>(
+      `/instances/${inst.id}/minimax-code/login/${encodeURIComponent(loginId)}`,
+      { method: 'DELETE' },
+    );
+    patchMiniMaxCodeAuth(inst.id, auth);
+    if (!auth.logins?.some((l) => l.status === 'pending')) {
+      stopMiniMaxCodePoll(inst.id);
+    }
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    mmAuthBusy.value[inst.id] = false;
+  }
+}
+
+async function refreshMiniMaxCodeAccount(inst: Instance, accountId: string): Promise<void> {
+  error.value = '';
+  mmAuthBusy.value[inst.id] = true;
+  try {
+    const auth = await api<MiniMaxCodeAuthView>(
+      `/instances/${inst.id}/minimax-code/accounts/${encodeURIComponent(accountId)}/refresh`,
+      { method: 'POST' },
+    );
+    patchMiniMaxCodeAuth(inst.id, auth);
+    showToast(`已刷新账号「${accountId}」的令牌与积分`);
+  } catch (e) {
+    error.value = errorMessage(e);
+    await load();
+  } finally {
+    mmAuthBusy.value[inst.id] = false;
+  }
+}
+
+async function checkinMiniMaxCodeAccount(inst: Instance, accountId: string): Promise<void> {
+  error.value = '';
+  mmChecking.value[inst.id] = true;
+  try {
+    const res = await api<{ outcome: string; credit: number; streak: number; message?: string }>(
+      `/instances/${inst.id}/minimax-code/accounts/${encodeURIComponent(accountId)}/checkin`,
+      { method: 'POST' },
+    );
+    await load();
+    if (res.outcome === 'claimed') {
+      showToast(`MiniMax Code 签到成功，获得 ${res.credit} 积分`);
+    } else if (res.outcome === 'done') {
+      showToast('该账号今日已签到');
+    } else {
+      showToast(res.message || '该账号今日暂不可签到');
+    }
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    mmChecking.value[inst.id] = false;
+  }
+}
+
+async function removeMiniMaxCodeAccount(
+  inst: Instance,
+  accountId: string,
+  label: string,
+): Promise<void> {
+  if (!confirmAction(`确定移除 MiniMax Code 账号「${label}」吗？`)) {
+    return;
+  }
+  error.value = '';
+  mmAuthBusy.value[inst.id] = true;
+  try {
+    const auth = await api<MiniMaxCodeAuthView>(
+      `/instances/${inst.id}/minimax-code/accounts/${encodeURIComponent(accountId)}`,
+      { method: 'DELETE' },
+    );
+    patchMiniMaxCodeAuth(inst.id, auth);
+    showToast(`已移除账号「${label}」`);
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    mmAuthBusy.value[inst.id] = false;
   }
 }
 
@@ -2035,6 +2213,10 @@ onUnmounted(() => {
     window.clearTimeout(timer);
   }
   wbPollTimers.clear();
+  for (const timer of mmPollTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  mmPollTimers.clear();
   for (const timer of wbDeviceTokenPollTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -2154,6 +2336,24 @@ onUnmounted(() => {
             v-if="isMiniMaxCodeInstance(inst)"
             type="button"
             class="ghost sm"
+            :disabled="Boolean(mmAuthBusy[inst.id])"
+            @click="startMiniMaxCodeLogin(inst)"
+          >
+            <AppIcon name="lock" :size="13" />
+            <span>
+              {{
+                mmAuthBusy[inst.id]
+                  ? '发起中…'
+                  : (inst.minimax_code_auth?.accounts.length ?? 0) > 0
+                    ? '再登录账号'
+                    : '登录 MiniMax Code'
+              }}
+            </span>
+          </button>
+          <button
+            v-if="isMiniMaxCodeInstance(inst)"
+            type="button"
+            class="ghost sm"
             :disabled="Boolean(mmChecking[inst.id])"
             @click="checkinMiniMaxCode(inst)"
           >
@@ -2178,6 +2378,157 @@ onUnmounted(() => {
             <span>删除</span>
           </button>
         </div>
+      </div>
+
+      <div v-if="isMiniMaxCodeInstance(inst)" class="quota-box">
+        <div class="row space-between">
+          <span class="quota-title">
+            MiniMax Code 账号池
+            <span v-if="inst.minimax_code_auth?.accounts.length" class="muted small">
+              （{{ inst.minimax_code_auth.accounts.length }} 个账号）
+            </span>
+          </span>
+          <span class="badge" :class="mmStatusClass(inst.minimax_code_auth?.status)">
+            {{ mmStatusLabel(inst.minimax_code_auth?.status) }}
+          </span>
+        </div>
+
+        <div
+          v-for="acct in inst.minimax_code_auth?.accounts ?? []"
+          :key="acct.id"
+          class="stack"
+          style="gap: 4px; padding-top: 6px; border-top: 1px solid var(--border)"
+        >
+          <div class="row space-between" style="gap: 8px; flex-wrap: wrap; align-items: center">
+            <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
+              <strong class="small">{{
+                acct.name || acct.email || acct.user_id || acct.id
+              }}</strong>
+              <span v-if="acct.plan_tier" class="badge neutral">{{ acct.plan_tier }}</span>
+              <span v-else-if="acct.has_token_plan === false" class="badge neutral">Free</span>
+              <span class="badge" :class="acct.session_dead ? 'danger' : 'ok'">
+                {{ acct.session_dead ? '已过期' : '已登录' }}
+              </span>
+              <span v-if="acct.expires_at" class="small muted">
+                有效期至 {{ formatTime(acct.expires_at) }}
+              </span>
+              <span v-if="acct.last_checkin_date" class="small muted">
+                · 已签到 {{ acct.last_checkin_date }}
+              </span>
+              <span v-if="acct.proxy_url" class="small muted">
+                · 代理 <code>{{ acct.proxy_url }}</code>
+              </span>
+            </div>
+            <div class="row" style="gap: 6px">
+              <button
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(mmChecking[inst.id])"
+                @click="checkinMiniMaxCodeAccount(inst, acct.id)"
+              >
+                <span>签到</span>
+              </button>
+              <button
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(mmAuthBusy[inst.id])"
+                @click="refreshMiniMaxCodeAccount(inst, acct.id)"
+              >
+                <span>刷新</span>
+              </button>
+              <button
+                type="button"
+                class="ghost danger sm"
+                :disabled="Boolean(mmAuthBusy[inst.id])"
+                @click="
+                  removeMiniMaxCodeAccount(
+                    inst,
+                    acct.id,
+                    acct.name || acct.email || acct.user_id || acct.id,
+                  )
+                "
+              >
+                <span>退出</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="acct.credits" class="quota-row">
+            <span class="quota-label">积分</span>
+            <span class="quota-track">
+              <span
+                class="quota-fill"
+                :class="quotaLevel(acct.credits.UsedPct)"
+                :style="{ width: quotaWidth(acct.credits.UsedPct) }"
+              />
+            </span>
+            <span class="quota-value">
+              余额 {{ acct.credits.Balance }}
+              <span class="muted">
+                · 已用 {{ acct.credits.Used }}/{{ acct.credits.Total }} （{{
+                  quotaPercent(acct.credits.UsedPct)
+                }}）
+              </span>
+            </span>
+          </div>
+
+          <p v-if="acct.error" class="small status-bad">{{ acct.error }}</p>
+        </div>
+
+        <template v-if="inst.minimax_code_auth?.logins?.length">
+          <div
+            v-for="login in inst.minimax_code_auth.logins"
+            :key="login.id"
+            class="stack"
+            style="gap: 6px; padding-top: 6px; border-top: 1px solid var(--border)"
+          >
+            <template v-if="login.status === 'pending'">
+              <p class="small">
+                请在浏览器打开 MiniMax 官方授权页面并确认以下授权码，完成后自动加入账号池：
+              </p>
+              <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                <a
+                  v-if="login.verification_url"
+                  :href="login.verification_url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn sm"
+                >
+                  打开 MiniMax 授权页
+                </a>
+                <span v-if="login.user_code" class="row" style="gap: 4px">
+                  <code style="font-size: 14px; font-weight: 600; letter-spacing: 0.08em">
+                    {{ login.user_code }}
+                  </code>
+                  <CopyButton :text="login.user_code" label="复制授权码" />
+                </span>
+                <button
+                  type="button"
+                  class="ghost danger sm"
+                  :disabled="Boolean(mmAuthBusy[inst.id])"
+                  @click="cancelMiniMaxCodeLogin(inst, login.id)"
+                >
+                  <span>取消登录</span>
+                </button>
+              </div>
+            </template>
+            <p v-else class="small status-bad">{{ login.error || '登录失败' }}</p>
+          </div>
+        </template>
+
+        <p
+          v-else-if="
+            !(inst.minimax_code_auth?.accounts.length ?? 0) &&
+            inst.minimax_code_auth?.has_legacy_key
+          "
+          class="small muted"
+        >
+          当前仍使用旧版手动 Token；建议点击右上角「登录 MiniMax Code」切换为官方授权登录。
+        </p>
+
+        <p v-if="inst.minimax_code_auth?.error" class="small status-bad">
+          {{ inst.minimax_code_auth.error }}
+        </p>
       </div>
 
       <div v-if="isWorkBuddyInstance(inst)" class="quota-box">
@@ -2701,7 +3052,11 @@ onUnmounted(() => {
       </div>
 
       <div
-        v-if="quotaWindows(inst).length || quotaCredits(inst) || quotaMessage(inst)"
+        v-if="
+          quotaWindows(inst).length ||
+          (quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)) ||
+          quotaMessage(inst)
+        "
         class="quota-box"
       >
         <span class="quota-title">套餐额度</span>
@@ -2720,7 +3075,10 @@ onUnmounted(() => {
             <span class="muted">· {{ quotaCountdown(w.resets_at) }}</span>
           </span>
         </div>
-        <div v-if="quotaCredits(inst)" class="quota-row">
+        <div
+          v-if="quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)"
+          class="quota-row"
+        >
           <span class="quota-label">积分</span>
           <span class="quota-track">
             <span
@@ -2840,7 +3198,7 @@ onUnmounted(() => {
             <input id="instance-name" v-model="editing.name" placeholder="例如 minimax" />
           </div>
 
-          <div v-if="!isWorkBuddyPreset" class="field">
+          <div v-if="!isWorkBuddyPreset && !isMiniMaxCodePreset" class="field">
             <label for="instance-api-key">
               上游 API Key
               <span v-if="editing.id !== null && editing.keyHint" class="muted">
@@ -2866,6 +3224,13 @@ onUnmounted(() => {
                 </button>
               </span>
             </div>
+          </div>
+          <div v-else-if="isMiniMaxCodePreset" class="field">
+            <span class="field-caption">MiniMax Code 账号</span>
+            <p class="field-hint">
+              无需填写 API Key。保存后在接入点卡片上点击「登录 MiniMax
+              Code」使用官方设备授权登录，网关会自动保存并续期令牌。
+            </p>
           </div>
           <div v-else class="field">
             <span class="field-caption">WorkBuddy 账号</span>

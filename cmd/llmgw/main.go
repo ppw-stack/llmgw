@@ -170,6 +170,7 @@ func main() {
 		defer close(workBuddyDone)
 		srv.StartWorkBuddyRefresh(ctx)
 	}()
+	go srv.StartMiniMaxCodeRefresh(ctx)
 	deviceTokensDone := make(chan struct{})
 	go func() {
 		defer close(deviceTokensDone)

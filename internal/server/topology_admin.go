@@ -125,6 +125,8 @@ type instanceView struct {
 	WorkBuddyAutoCheckin bool `json:"workbuddy_auto_checkin"`
 	// WorkBuddyAutoTravel reports whether automatic Buddy travel is enabled.
 	WorkBuddyAutoTravel bool `json:"workbuddy_auto_travel"`
+	// MiniMaxCode is the OAuth login state of a minimax-code preset instance.
+	MiniMaxCode *miniMaxCodeAuthView `json:"minimax_code_auth,omitempty"`
 	// MiniMaxCodeAutoCheckin reports whether daily MiniMax Code check-in is enabled.
 	MiniMaxCodeAutoCheckin bool `json:"minimax_code_auto_checkin"`
 	// MiniMaxCodeLastCheckinDate is the last successful check-in day.
@@ -245,13 +247,13 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 		s.adminWorkBuddy(w, r, id, instanceID, rawID[idx+len("/workbuddy/"):])
 		return
 	}
-	if strings.HasSuffix(rawID, "/minimax-code/checkin") {
-		instanceID, ok := parseID(strings.TrimSuffix(rawID, "/minimax-code/checkin"))
+	if idx := strings.Index(rawID, "/minimax-code/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
 		if !ok {
 			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
 			return
 		}
-		s.adminMiniMaxCodeCheckin(w, r, id, instanceID)
+		s.adminMiniMaxCode(w, r, id, instanceID, rawID[idx+len("/minimax-code/"):])
 		return
 	}
 	instanceID, ok := parseID(rawID)
@@ -409,6 +411,12 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		// WorkBuddy has no static API key; its model list uses the stored
 		// account-pool token instead of the usual /models query.
 		s.adminWorkBuddyPresetModels(w, r, existing, pr)
+		return
+	}
+	if isMiniMaxCodePreset(pr.ID) {
+		// MiniMax Code exposes its live model config at /mavis/api/v1/models
+		// using the OAuth access token (or unauthenticated fallback).
+		s.adminMiniMaxCodePresetModels(w, r, existing, pr)
 		return
 	}
 	if usingStoredKey {
@@ -630,6 +638,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 	if rec.Preset == "workbuddy" {
 		view.WorkBuddy = s.workBuddyAuthView(rec)
 	}
+	if isMiniMaxCodePreset(rec.Preset) {
+		view.MiniMaxCode = s.miniMaxCodeAuthView(rec)
+	}
 	if s.forwarder != nil {
 		st := s.forwarder.BreakerStatus(rec.Name)
 		view.Breaker = &st
@@ -690,7 +701,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && !isMiniMaxCodePreset(instance.Preset) {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
@@ -974,6 +985,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		EncryptedWorkBuddyDeviceToken: existing.EncryptedWorkBuddyDeviceToken,
 		WorkBuddyAutoCheckin:          autoCheckin,
 		WorkBuddyAutoTravel:           autoTravel,
+		EncryptedMiniMaxCodeAuth:      existing.EncryptedMiniMaxCodeAuth,
 		MiniMaxCodeAutoCheckin:        mmAutoCheckin,
 		MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
 	}); err != nil {
@@ -1039,6 +1051,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64) {
 	s.workbuddy.cancelInstanceAttempts(instanceID)
+	s.miniMaxCode.cancelInstance(instanceID)
 	if err := s.store.DeleteInstance(instanceID); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {

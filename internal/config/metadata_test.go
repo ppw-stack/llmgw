@@ -53,16 +53,16 @@ func TestEffectiveMetadataFallsBackToPreset(t *testing.T) {
 	cfg := Config{
 		Instances: []Instance{
 			{
-				Name:   "go",
-				Preset: "opencode-go",
-				Models: []string{"glm-5.3"},
+				Name:   "wb",
+				Preset: "workbuddy",
+				Models: []string{"glm-5.3-flash"},
 			},
 		},
 		Models: []Model{
 			{
-				Name: "glm-5.3",
+				Name: "glm-5.3-flash",
 				Instances: []ModelInstance{
-					{Name: "go", Upstream: "glm-5.3"},
+					{Name: "wb", Upstream: "glm-5.3-flash"},
 				},
 			},
 		},
@@ -88,20 +88,20 @@ func TestEffectiveMetadataKeepsExplicitValues(t *testing.T) {
 	cfg := Config{
 		Instances: []Instance{
 			{
-				Name:   "go",
-				Preset: "opencode-go",
-				Models: []string{"glm-5.3"},
+				Name:   "wb",
+				Preset: "workbuddy",
+				Models: []string{"glm-5.3-flash"},
 			},
 		},
 		Models: []Model{
 			{
-				Name: "glm-5.3",
+				Name: "glm-5.3-flash",
 				Metadata: modelmeta.Metadata{
 					ContextLength: 32000,
 					Capabilities:  []string{"tools"},
 				},
 				Instances: []ModelInstance{
-					{Name: "go", Upstream: "glm-5.3"},
+					{Name: "wb", Upstream: "glm-5.3-flash"},
 				},
 			},
 		},

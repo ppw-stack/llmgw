@@ -46,176 +46,81 @@ func TestCatalogIsConsistent(t *testing.T) {
 	}
 }
 
-func TestMiniMaxVariants(t *testing.T) {
-	t.Parallel()
-	global, ok := Lookup("minimax-mplan-global")
-	if !ok || global.OpenAIBaseURL != "https://api.minimax.io/v1" {
-		t.Fatalf("global preset = %+v", global)
-	}
-	cn, ok := Lookup("minimax-mplan-cn")
-	if !ok {
-		t.Fatal("missing minimax-mplan-cn preset")
-	}
-	if cn.OpenAIBaseURL != "https://api.minimax.cn/v1" ||
-		cn.AnthropicBaseURL != "https://api.minimax.cn/anthropic" {
-		t.Fatalf("cn preset urls = %+v", cn)
-	}
-	if cn.DefaultName != "minimax-cn" || cn.VariantName != "国内" {
-		t.Fatalf("cn preset = %+v", cn)
-	}
-	if len(cn.Models) == 0 || cn.Models[0] != "MiniMax-M3.1-Flash" {
-		t.Fatalf("cn preset models = %v", cn.Models)
-	}
-}
-
-// TestMiniMaxCodePreset verifies the built-in MiniMax Code presets expose the
-// expected endpoints, labels, and default models for both regions.
+// TestMiniMaxCodePreset verifies the built-in MiniMax Code preset exposes the
+// expected endpoints, label, and default models.
 func TestMiniMaxCodePreset(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		id        string
-		name      string
-		variant   string
-		openai    string
-		anthropic string
-		platform  string
-	}{
-		{
-			id:        "minimax-code",
-			name:      "minimax-code",
-			variant:   "国内",
-			openai:    "https://agent.minimax.cn/mavis/api/v1/llm/v1",
-			anthropic: "https://agent.minimax.cn/mavis/api/v1/llm",
-			platform:  "https://www.minimaxi.com",
-		},
-		{
-			id:        "minimax-code-global",
-			name:      "minimax-code-global",
-			variant:   "国际",
-			openai:    "https://agent.minimax.io/mavis/api/v1/llm/v1",
-			anthropic: "https://agent.minimax.io/mavis/api/v1/llm",
-			platform:  "https://platform.minimax.io",
-		},
-	}
 	wantModels := []string{
 		"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",
 		"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "DeepSeek-Flash",
 	}
-	for _, tc := range cases {
-		p, ok := Lookup(tc.id)
-		if !ok {
-			t.Fatalf("missing %q preset", tc.id)
+	p, ok := Lookup("minimax-code")
+	if !ok {
+		t.Fatal("missing minimax-code preset")
+	}
+	if p.Label() != "MiniMax Code" || p.DefaultName != "minimax-code" {
+		t.Fatalf("minimax-code label/name = %q / %q", p.Label(), p.DefaultName)
+	}
+	// The gateway appends /chat/completions to the OpenAI base and
+	// /v1/messages to the Anthropic base, so the OpenAI base is the /v1
+	// path and the Anthropic base is one segment above it.
+	if p.OpenAIBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
+		t.Fatalf("minimax-code openai base url = %q", p.OpenAIBaseURL)
+	}
+	if p.AnthropicBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
+		t.Fatalf("minimax-code anthropic base url = %q", p.AnthropicBaseURL)
+	}
+	if p.SessionHeader != "X-Mavis-Session-Id" {
+		t.Fatalf("minimax-code session header = %q", p.SessionHeader)
+	}
+	for k, want := range map[string]string{
+		"User-Agent":       "MiniMaxAgent",
+		"X-Mavis-Agent-Id": "main",
+		"accept-encoding":  "identity",
+	} {
+		if got := p.Headers[k]; got != want {
+			t.Errorf("minimax-code header %q = %q, want %q", k, got, want)
 		}
-		if p.Label() != "MiniMax Code（"+tc.variant+"）" || p.DefaultName != tc.name {
-			t.Fatalf("%s label/name = %q / %q", tc.id, p.Label(), p.DefaultName)
-		}
-		// The gateway appends /chat/completions to the OpenAI base and
-		// /v1/messages to the Anthropic base, so the OpenAI base is the /v1
-		// path and the Anthropic base is one segment above it.
-		if p.OpenAIBaseURL != tc.openai {
-			t.Fatalf("%s openai base url = %q", tc.id, p.OpenAIBaseURL)
-		}
-		if p.AnthropicBaseURL != tc.anthropic {
-			t.Fatalf("%s anthropic base url = %q", tc.id, p.AnthropicBaseURL)
-		}
-		if p.SessionHeader != "X-Mavis-Session-Id" {
-			t.Fatalf("%s session header = %q", tc.id, p.SessionHeader)
-		}
-		for k, want := range map[string]string{
-			"User-Agent":       "MiniMaxAgent",
-			"X-Mavis-Agent-Id": "main",
-			"accept-encoding":  "identity",
-		} {
-			if got := p.Headers[k]; got != want {
-				t.Errorf("%s header %q = %q, want %q", tc.id, k, got, want)
+	}
+	if !p.StripClientHeaders {
+		t.Error("minimax-code must strip third-party client fingerprint headers")
+	}
+	for _, want := range wantModels {
+		found := false
+		for _, model := range p.Models {
+			if model == want {
+				found = true
+				break
 			}
 		}
-		if !p.StripClientHeaders {
-			t.Errorf("%s must strip third-party client fingerprint headers", tc.id)
+		if !found {
+			t.Errorf("minimax-code preset is missing model %q", want)
 		}
-		for _, want := range wantModels {
-			found := false
-			for _, model := range p.Models {
-				if model == want {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Errorf("%s preset is missing model %q", tc.id, want)
-			}
-		}
-		// MiniMax Code reports its plan windows and credits through its own
-		// signed account API; the quota URL is the M Plan console host that
-		// identifies the site.
-		if p.Quota == nil {
-			t.Fatalf("%s preset has no quota declaration", tc.id)
-		}
-		if p.Quota.Kind != "minimax-code" || p.Quota.URL != tc.platform {
-			t.Fatalf("%s quota = %+v", tc.id, p.Quota)
-		}
+	}
+	// MiniMax Code reports its plan windows and credits through its own
+	// signed account API; the quota URL is the M Plan console host that
+	// identifies the site.
+	if p.Quota == nil {
+		t.Fatal("minimax-code preset has no quota declaration")
+	}
+	if p.Quota.Kind != "minimax-code" || p.Quota.URL != "https://www.minimaxi.com" {
+		t.Fatalf("minimax-code quota = %+v", p.Quota)
 	}
 }
 
 func TestLookupReturnsCopy(t *testing.T) {
 	t.Parallel()
-	p, ok := Lookup("minimax-mplan-global")
+	p, ok := Lookup("minimax-code")
 	if !ok {
-		t.Fatal("expected the MiniMax preset to exist")
+		t.Fatal("expected the minimax-code preset to exist")
 	}
 	p.Models[0] = "mutated"
-	again, _ := Lookup("minimax-mplan-global")
+	again, _ := Lookup("minimax-code")
 	if again.Models[0] == "mutated" {
 		t.Fatal("Lookup must not expose the catalog's slice")
 	}
 	if _, ok := Lookup("nope"); ok {
 		t.Fatal("unknown preset must not be found")
-	}
-}
-
-func TestOpenCodeGoPreset(t *testing.T) {
-	t.Parallel()
-	p, ok := Lookup("opencode-go")
-	if !ok {
-		t.Fatal("missing opencode-go preset")
-	}
-	// The gateway appends /chat/completions to the OpenAI base and
-	// /v1/messages to the Anthropic one.
-	if p.OpenAIBaseURL != "https://opencode.ai/inference/go/openai/v1" {
-		t.Fatalf("openai base url = %q", p.OpenAIBaseURL)
-	}
-	if p.AnthropicBaseURL != "https://opencode.ai/inference/go/anthropic" {
-		t.Fatalf("anthropic base url = %q", p.AnthropicBaseURL)
-	}
-	if p.Label() != "OpenCode Go" {
-		t.Fatalf("label = %q", p.Label())
-	}
-	if len(p.Models) == 0 {
-		t.Fatal("no default models")
-	}
-}
-
-func TestArkCodingPlanPreset(t *testing.T) {
-	t.Parallel()
-	p, ok := Lookup("ark-coding-plan-cn")
-	if !ok {
-		t.Fatal("missing ark-coding-plan-cn preset")
-	}
-	// The Coding Plan bases are the ones that draw from the subscription.
-	if p.OpenAIBaseURL != "https://ark.cn-beijing.volces.com/api/coding/v3" {
-		t.Fatalf("openai base url = %q", p.OpenAIBaseURL)
-	}
-	if p.AnthropicBaseURL != "https://ark.cn-beijing.volces.com/api/coding" {
-		t.Fatalf("anthropic base url = %q", p.AnthropicBaseURL)
-	}
-	if p.Label() != "火山方舟（Coding Plan）" {
-		t.Fatalf("label = %q", p.Label())
-	}
-	if p.DefaultName != "ark-coding" {
-		t.Fatalf("default name = %q", p.DefaultName)
-	}
-	if len(p.Models) == 0 {
-		t.Fatal("no default models")
 	}
 }
 
@@ -333,8 +238,8 @@ func TestWorkBuddyPreset(t *testing.T) {
 		t.Fatalf("workbuddy preset headers were mutated: %q", again.Headers["User-Agent"])
 	}
 	// Other presets stay untouched until opted in explicitly. WorkBuddy and
-	// the two MiniMax Code presets are the ones that pin fixed headers.
-	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true, "minimax-code-global": true}
+	// MiniMax Code are the ones that pin fixed headers.
+	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true}
 	for _, other := range All() {
 		if optedIn[other.ID] {
 			continue
@@ -347,63 +252,42 @@ func TestWorkBuddyPreset(t *testing.T) {
 
 func TestLabelsOmitEmptyVariant(t *testing.T) {
 	t.Parallel()
-	global, _ := Lookup("minimax-mplan-global")
-	if global.Label() != "MiniMax 编码套餐（国际）" {
-		t.Fatalf("label = %q", global.Label())
+	p, _ := Lookup("minimax-code")
+	if p.Label() != "MiniMax Code" {
+		t.Fatalf("label = %q", p.Label())
 	}
-	goPreset, _ := Lookup("opencode-go")
-	if strings.Contains(goPreset.Label(), "（）") {
-		t.Fatalf("empty variant must not add parentheses: %q", goPreset.Label())
+	if strings.Contains(p.Label(), "（）") {
+		t.Fatalf("empty variant must not add parentheses: %q", p.Label())
 	}
 }
 
 func TestQuotaDeclarations(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		id   string
-		kind string
-		url  string
-	}{
-		{"opencode-go", "opencode-go", "https://opencode.ai/zen/go/v1/usage"},
-		{"minimax-mplan-cn", "minimax", "https://api.minimax.cn/v1/token_plan/remains"},
-		{"minimax-mplan-global", "minimax", "https://www.minimax.io/v1/token_plan/remains"},
+	p, ok := Lookup("minimax-code")
+	if !ok {
+		t.Fatal("missing preset minimax-code")
 	}
-	for _, tc := range cases {
-		p, ok := Lookup(tc.id)
-		if !ok {
-			t.Fatalf("missing preset %q", tc.id)
-		}
-		if p.Quota == nil {
-			t.Fatalf("preset %q has no quota declaration", tc.id)
-		}
-		if p.Quota.Kind != tc.kind || p.Quota.URL != tc.url {
-			t.Fatalf("preset %q quota = %+v", tc.id, p.Quota)
-		}
-		u, err := url.Parse(p.Quota.URL)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			t.Fatalf("preset %q: invalid quota url %q", tc.id, p.Quota.URL)
-		}
+	if p.Quota == nil {
+		t.Fatal("preset minimax-code has no quota declaration")
 	}
-	// Ark publishes the plan windows on its account control plane, which
-	// needs a signed request instead of a plain URL.
-	ark, _ := Lookup("ark-coding-plan-cn")
-	if ark.Quota == nil {
-		t.Fatal("the ark preset has no quota declaration")
+	if p.Quota.Kind != "minimax-code" || p.Quota.URL != "https://www.minimaxi.com" {
+		t.Fatalf("preset minimax-code quota = %+v", p.Quota)
 	}
-	if ark.Quota.Kind != "ark" || ark.Quota.URL != "" {
-		t.Fatalf("ark quota = %+v", ark.Quota)
+	u, err := url.Parse(p.Quota.URL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		t.Fatalf("preset minimax-code: invalid quota url %q", p.Quota.URL)
 	}
 }
 
 func TestLookupReturnsCopyOfQuota(t *testing.T) {
 	t.Parallel()
-	p, ok := Lookup("opencode-go")
+	p, ok := Lookup("minimax-code")
 	if !ok || p.Quota == nil {
-		t.Fatal("expected the opencode-go preset with a quota declaration")
+		t.Fatal("expected the minimax-code preset with a quota declaration")
 	}
 	p.Quota.URL = "https://evil.test/usage"
-	again, _ := Lookup("opencode-go")
-	if again.Quota == nil || again.Quota.URL != "https://opencode.ai/zen/go/v1/usage" {
+	again, _ := Lookup("minimax-code")
+	if again.Quota == nil || again.Quota.URL != "https://www.minimaxi.com" {
 		t.Fatalf("the catalog was mutated: %+v", again.Quota)
 	}
 }

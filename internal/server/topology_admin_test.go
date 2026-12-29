@@ -303,11 +303,11 @@ func TestPresetInstanceCRUD(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if len(presets) == 0 || presets[0].ID != "minimax-mplan-global" {
+	if len(presets) == 0 || presets[0].ID != "minimax-code" {
 		t.Fatalf("presets = %+v", presets)
 	}
-	if presets[0].OpenAIBaseURL != "https://api.minimax.io/v1" ||
-		presets[0].AnthropicBaseURL != "https://api.minimax.io/anthropic" {
+	if presets[0].OpenAIBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" ||
+		presets[0].AnthropicBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("preset urls = %+v", presets[0])
 	}
 
@@ -316,29 +316,24 @@ func TestPresetInstanceCRUD(t *testing.T) {
 	for i, p := range presets {
 		byID[p.ID] = i
 	}
-	for _, id := range []string{"opencode-go", "ark-coding-plan-cn"} {
-		i, ok := byID[id]
-		if !ok {
+	for _, id := range []string{"magpie", "workbuddy"} {
+		if _, ok := byID[id]; !ok {
 			t.Fatalf("preset %q missing from the catalog: %+v", id, presets)
-		}
-		if presets[i].OpenAIBaseURL == "" || presets[i].AnthropicBaseURL == "" ||
-			len(presets[i].Models) == 0 {
-			t.Fatalf("preset %q is incomplete: %+v", id, presets[i])
 		}
 	}
 
 	// Create with only a key: the endpoints come from the preset.
 	presetKey := testAPIKey("TEST_PRESET_API_KEY", "9999")
 	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
-		`{"name":"minimax","preset":"minimax-mplan-global","api_key":"`+presetKey+`",
-		  "models":["MiniMax-M3.1-Flash"]}`)
+		`{"name":"minimax","preset":"minimax-code","api_key":"`+presetKey+`",
+		  "models":["MiniMax-M4"]}`)
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		t.Fatalf("create preset = %d %s", resp.StatusCode, body)
 	}
 	created := decodeInstance(t, resp)
-	if created.Source != "builtin" || created.Preset != "minimax-mplan-global" {
+	if created.Source != "builtin" || created.Preset != "minimax-code" {
 		t.Fatalf("created = %+v", created)
 	}
 	if created.PresetName == "" || created.DocsURL == "" {
@@ -347,8 +342,8 @@ func TestPresetInstanceCRUD(t *testing.T) {
 	if len(created.Endpoints) != 2 {
 		t.Fatalf("resolved endpoints = %+v", created.Endpoints)
 	}
-	if created.Endpoints[0].BaseURL != "https://api.minimax.io/v1" ||
-		created.Endpoints[1].BaseURL != "https://api.minimax.io/anthropic" {
+	if created.Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" ||
+		created.Endpoints[1].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("resolved endpoints = %+v", created.Endpoints)
 	}
 
@@ -363,8 +358,8 @@ func TestPresetInstanceCRUD(t *testing.T) {
 
 	// A preset instance may not carry custom endpoints.
 	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
-		`{"name":"bad","preset":"minimax-mplan-global","api_key":"k",
-		  "models":["MiniMax-M3.1-Flash"],
+		`{"name":"bad","preset":"minimax-code","api_key":"k",
+		  "models":["MiniMax-M4"],
 		  "endpoints":[{"protocol":"openai","base_url":"https://example.com/v1"}]}`)
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -379,22 +374,22 @@ func TestPresetWithoutVariantNamesThePreset(t *testing.T) {
 	t.Parallel()
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 
-	apiKey := testAPIKey("TEST_OPENCODE_API_KEY", "8888")
+	apiKey := testAPIKey("TEST_MINIMAX_API_KEY", "8888")
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
-		`{"name":"opencode-go","preset":"opencode-go","api_key":"`+apiKey+`",
-		  "models":["glm-5.3"]}`)
+		`{"name":"minimax-code","preset":"minimax-code","api_key":"`+apiKey+`",
+		  "models":["MiniMax-M4"]}`)
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		t.Fatalf("create preset = %d %s", resp.StatusCode, body)
 	}
 	created := decodeInstance(t, resp)
-	if created.PresetName != "OpenCode Go" {
+	if created.PresetName != "MiniMax Code" {
 		t.Fatalf("preset name = %q", created.PresetName)
 	}
 	if len(created.Endpoints) != 2 ||
-		created.Endpoints[0].BaseURL != "https://opencode.ai/inference/go/openai/v1" ||
-		created.Endpoints[1].BaseURL != "https://opencode.ai/inference/go/anthropic" {
+		created.Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" ||
+		created.Endpoints[1].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("resolved endpoints = %+v", created.Endpoints)
 	}
 }
@@ -506,7 +501,7 @@ func TestPresetModelsQuery(t *testing.T) {
 	]}`, apiKey)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		fmt.Sprintf(`{"preset":"opencode-go","api_key":%q}`, apiKey))
+		fmt.Sprintf(`{"preset":"minimax-code","api_key":%q}`, apiKey))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
@@ -537,7 +532,7 @@ func TestPresetModelsReusesSavedInstanceKey(t *testing.T) {
 	]}`, apiKey)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
-		fmt.Sprintf(`{"name":"saved-opencode","preset":"opencode-go","api_key":%q,"models":["glm-5.3"]}`, apiKey))
+		fmt.Sprintf(`{"name":"saved-minimax","preset":"minimax-code","api_key":%q,"models":["MiniMax-M4"]}`, apiKey))
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
@@ -616,18 +611,22 @@ func TestPresetModelsStoredKeyUsesSavedEndpoints(t *testing.T) {
 
 func TestPresetModelsWarnsAboutPlanScope(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	apiKey := testAPIKey("TEST_ARK_API_KEY", "ark")
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie")
 	usePresetModelsServer(t, http.StatusOK,
-		`{"data":[{"id":"doubao-seed-2-1-pro-260915","api_supported":{"chat/completions":true}}]}`, apiKey)
+		`{"data":[{"id":"deepseek/deepseek-chat"}]}`, apiKey)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		fmt.Sprintf(`{"preset":"ark-coding-plan-cn","api_key":%q}`, apiKey))
+		fmt.Sprintf(`{"preset":"magpie","api_key":%q,"allow_private_upstream":true}`, apiKey))
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d %s", resp.StatusCode, body)
+	}
 	var view presetModelsView
 	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(view.Warning, "Coding Plan") {
+	if !strings.Contains(view.Warning, "magpie") {
 		t.Fatalf("warning = %q", view.Warning)
 	}
 }
@@ -638,7 +637,7 @@ func TestPresetModelsFailureFallsBack(t *testing.T) {
 	usePresetModelsServer(t, http.StatusUnauthorized, `{"error":"invalid key"}`, apiKey)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		fmt.Sprintf(`{"preset":"opencode-go","api_key":%q}`, apiKey))
+		fmt.Sprintf(`{"preset":"minimax-code","api_key":%q}`, apiKey))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)

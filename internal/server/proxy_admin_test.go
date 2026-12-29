@@ -158,7 +158,7 @@ func TestPresetModelsUsesSubmittedProxy(t *testing.T) {
 	t.Cleanup(func() { presetModelsEndpoint = origEndpoint })
 
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	body := `{"preset":"minimax-mplan-cn","api_key":"sk-test-placeholder","proxy_url":"` + proxySrv.URL + `"}`
+	body := `{"preset":"minimax-code","api_key":"sk-test-placeholder","proxy_url":"` + proxySrv.URL + `"}`
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)

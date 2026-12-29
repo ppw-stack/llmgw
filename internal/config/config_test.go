@@ -140,13 +140,13 @@ server:
 database:
   path: "/tmp/x.db"
 instances:
-  - name: ark
-    preset: ark-coding-plan-cn
-    api_key: "ark-test"
+  - name: mm
+    preset: minimax-code
+    api_key: "mm-test"
     quota_credential:
       access_key_id: "${LLMGW_TEST_VOLC_AK}"
       secret_access_key: "${LLMGW_TEST_VOLC_SK}"
-    models: [ark-code-latest]
+    models: [MiniMax-M4]
 `
 	t.Setenv("LLMGW_TEST_VOLC_AK", "AKLT-test")
 	t.Setenv("LLMGW_TEST_VOLC_SK", "sk-test")
@@ -171,7 +171,7 @@ database:
   path: "/tmp/x.db"
 providers:
   - name: minimax
-    preset: minimax-mplan-global
+    preset: minimax-code
     api_key: "${LLMGW_TEST_MINIMAX_KEY}"
 `
 	t.Setenv("LLMGW_TEST_MINIMAX_KEY", "sk-cp-test")
@@ -188,8 +188,17 @@ providers:
 	if len(cfg.Instances[0].Endpoints) != 2 {
 		t.Fatalf("preset endpoints = %v", cfg.Instances[0].Endpoints)
 	}
-	if len(cfg.Models) != 1 || cfg.Models[0].Name != "MiniMax-M3.1-Flash" {
+	if len(cfg.Models) == 0 {
 		t.Fatalf("preset default models missing: %v", cfg.Models)
+	}
+	var foundM4 bool
+	for _, m := range cfg.Models {
+		if m.Name == "MiniMax-M4" {
+			foundM4 = true
+		}
+	}
+	if !foundM4 {
+		t.Fatalf("preset default models missing MiniMax-M4: %v", cfg.Models)
 	}
 	eff, err := cfg.Effective()
 	if err != nil {
@@ -198,7 +207,7 @@ providers:
 	if len(eff.Instances) != 1 || len(eff.Instances[0].Endpoints) != 2 {
 		t.Fatalf("effective = %+v", eff)
 	}
-	if eff.Instances[0].Endpoints[0].BaseURL != "https://api.minimax.io/v1" {
+	if eff.Instances[0].Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
 		t.Fatalf("effective url = %+v", eff.Instances[0].Endpoints[0])
 	}
 }
@@ -211,7 +220,7 @@ database:
   path: "/tmp/x.db"
 providers:
   - name: minimax
-    preset: minimax-mplan-global
+    preset: minimax-code
     openai_base_url: https://example.com/v1
 `
 	_, err := Load(writeConfig(t, body))
@@ -626,13 +635,13 @@ database:
   path: "/tmp/x.db"
 instances:
   - name: mm
-    preset: minimax-mplan-cn
+    preset: minimax-code
     api_key: "k"
-    models: [MiniMax-M3.1-Flash]
+    models: [MiniMax-M4]
 models:
-  - name: MiniMax-M3.1-Flash
+  - name: MiniMax-M4
     instances:
-      - {name: mm, upstream: MiniMax-M3.1-Flash}
+      - {name: mm, upstream: MiniMax-M4}
 `
 	cfg, err := Load(writeConfig(t, body))
 	if err != nil {
@@ -641,7 +650,7 @@ models:
 	if len(cfg.Instances[0].Endpoints) != 2 {
 		t.Fatalf("preset endpoints = %v", cfg.Instances[0].Endpoints)
 	}
-	if cfg.Instances[0].Endpoints[0].BaseURL != "https://api.minimax.cn/v1" {
+	if cfg.Instances[0].Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
 		t.Fatalf("preset url = %+v", cfg.Instances[0].Endpoints[0])
 	}
 }
@@ -683,15 +692,15 @@ database:
   path: "/tmp/x.db"
 instances:
   - name: mm
-    preset: minimax-mplan-cn
+    preset: minimax-code
     api_key: "k"
     endpoints:
       - {protocol: openai, base_url: "https://example.com/v1"}
-    models: [MiniMax-M3.1-Flash]
+    models: [MiniMax-M4]
 models:
-  - name: MiniMax-M3.1-Flash
+  - name: MiniMax-M4
     instances:
-      - {name: mm, upstream: MiniMax-M3.1-Flash}
+      - {name: mm, upstream: MiniMax-M4}
 `
 	_, err := Load(writeConfig(t, body))
 	if err == nil || !strings.Contains(err.Error(), "supplies its own endpoints") {
@@ -702,11 +711,8 @@ models:
 func TestPresetModelsEndpoint(t *testing.T) {
 	t.Parallel()
 	cases := map[string]string{
-		"minimax-mplan-global": "https://api.minimax.io/v1/models",
-		"minimax-mplan-cn":     "https://api.minimax.cn/v1/models",
-		"opencode-go":          "https://opencode.ai/inference/go/openai/v1/models",
-		"ark-coding-plan-cn":   "https://ark.cn-beijing.volces.com/api/coding/v3/models",
-		"workbuddy":            "https://www.workbuddy.cn/v2/models",
+		"minimax-code": "https://agent.minimax.cn/mavis/api/v1/llm/v1/models",
+		"workbuddy":    "https://www.workbuddy.cn/v2/models",
 	}
 	for id, want := range cases {
 		got, protocol, err := PresetModelsEndpoint(id)
@@ -918,27 +924,27 @@ models:
 	}
 }
 
-// TestPresetSuppliesSessionHeader: OpenCode Go requires the header on every
+// TestPresetSuppliesSessionHeader: MiniMax Code requires the header on every
 // call, so the preset ships the name instead of every deployment typing it.
 func TestPresetSuppliesSessionHeader(t *testing.T) {
 	t.Parallel()
 	body := `
 instances:
-  - name: go
-    preset: opencode-go
+  - name: mm
+    preset: minimax-code
     api_key: "k"
-    models: [glm-5.3-flash]
+    models: [MiniMax-M4]
 models:
-  - name: glm-5.3-flash
+  - name: MiniMax-M4
     instances:
-      - {name: go, upstream: glm-5.3-flash}
+      - {name: mm, upstream: MiniMax-M4}
 `
 	cfg, err := Load(writeConfig(t, minimalServer+body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Instances[0].SessionHeader != "x-opencode-session" {
-		t.Fatalf("session header = %q, want x-opencode-session", cfg.Instances[0].SessionHeader)
+	if cfg.Instances[0].SessionHeader != "X-Mavis-Session-Id" {
+		t.Fatalf("session header = %q, want X-Mavis-Session-Id", cfg.Instances[0].SessionHeader)
 	}
 }
 

@@ -531,10 +531,6 @@ func presetModelsFallbackWarning(pr preset.Preset, queryFailed bool) string {
 // for the subscription the preset represents.
 func presetModelsWarning(pr preset.Preset) string {
 	switch pr.Family {
-	case "minimax-mplan":
-		return "上游模型列表可能包含已下线模型；请以实际调用为准"
-	case "ark":
-		return "上游返回的是账号可见模型，不保证在 Coding Plan 套餐内；请以实际调用为准"
 	case "magpie":
 		return "模型列表由 magpie 当前配置的供应商决定；请以实际调用为准"
 	default:
@@ -667,7 +663,7 @@ func (s *Server) adminResetInstanceBreaker(w http.ResponseWriter, r *http.Reques
 }
 
 func isMiniMaxCodePreset(presetID string) bool {
-	return presetID == "minimax-code" || presetID == "minimax-code-global"
+	return presetID == "minimax-code"
 }
 
 // resolveMiniMaxCodeAutoCheckin applies the requested auto check-in toggle

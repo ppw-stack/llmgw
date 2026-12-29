@@ -35,12 +35,6 @@ func checkinQuery() url.Values {
 	}
 }
 
-// Global-site check-in refusals.
-const (
-	globalCheckinPaidCode        = "1406011050"
-	globalCheckinUnavailableCode = "1406010471"
-)
-
 // Checkin reads the daily check-in panel and claims today.
 func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) (CheckinResult, error) {
 	if strings.TrimSpace(userID) == "" {
@@ -52,12 +46,6 @@ func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) 
 	}
 	panel, err := c.checkinCall(ctx, site, access, userID, checkinStatusPath, nil)
 	if err != nil {
-		if site.ID == "minimax-code-global" && hasCode(err, globalCheckinUnavailableCode) {
-			return CheckinResult{Outcome: "ineligible", Message: "该账号当前不可用签到积分（1406010471）"}, nil
-		}
-		if site.ID == "minimax-code-global" && hasCode(err, globalCheckinPaidCode) {
-			return CheckinResult{Outcome: "ineligible", Message: "国际站每日签到需要有效的付费套餐（1406011050）"}, nil
-		}
 		return CheckinResult{}, fmt.Errorf("minimax code check-in status: %w", err)
 	}
 	days := panel.Data.Days

@@ -15,7 +15,7 @@
 | 按 `(协议, 模型)` 查表路由，得到候选链 | 规则引擎、权重轮询 |
 | 同一模型挂多个上游，主实例失败自动切换 | 跨实例限流、预算 |
 | 上游接入点熔断（连续失败后跳过） | 主动健康检查 |
-| 内置端点（MiniMax 编码套餐国内 / 国际、MiniMax Code 国内 / 国际、OpenCode Go、火山方舟 Coding Plan、WorkBuddy、Magpie 自托管）/ 自定义接入点 | RPM/TPM/预算、模型白名单 |
+| 内置端点（MiniMax Code、WorkBuddy、Magpie 自托管）/ 自定义接入点 | RPM/TPM/预算、模型白名单 |
 | 上游 401/403 原样透传 | 4xx 自动重试 |
 | 请求日志、token 统计 | 多租户、计费、在线支付 |
 | 配置热更新 | MCP、RAG、护栏 |
@@ -77,32 +77,16 @@ curl localhost:8080/openai/v1/chat/completions \
 ```yaml
 instances:
   # 内置端点：端点地址由程序内置，随版本升级自动更新
-  - name: minimax-cn
-    preset: minimax-mplan-cn          # 国内：api.minimax.cn
+  - name: minimax-code
+    preset: minimax-code              # agent.minimax.cn
     api_key: "${MINIMAX_KEY}"
-    models: [MiniMax-M3.1-Flash]      # 必填：这个账号能服务哪些上游模型名
-  # - name: minimax
-  #   preset: minimax-mplan-global    # 国际：api.minimax.io
+    models: [MiniMax-M4]              # 必填：这个账号能服务哪些上游模型名
 
   # 同一个上游的第二个账号，作为主实例的备份
-  - name: minimax-cn-backup
-    preset: minimax-mplan-cn
+  - name: minimax-code-backup
+    preset: minimax-code
     api_key: "${MINIMAX_KEY_BACKUP}"
-    models: [MiniMax-M3.1-Flash]
-
-  # OpenCode Go 订阅：opencode.ai/inference/go
-  # 上游强制要求请求带 x-opencode-session，缺失直接返回 400 MissingSessionID；
-  # 网关原样透传客户端请求头，Claude Code / Codex / ZCode / Pi 等自带会话头的客户端可直接用。
-  - name: opencode-go
-    preset: opencode-go
-    api_key: "${OPENCODE_GO_KEY}"
-    models: [glm-5.3, kimi-k3]
-
-  # 火山方舟 Coding Plan：必须用 /api/coding 系列的地址才会扣套餐额度
-  - name: ark-coding
-    preset: ark-coding-plan-cn
-    api_key: "${ARK_API_KEY}"
-    models: [ark-code-latest, doubao-seed-2.1-pro]
+    models: [MiniMax-M4]
 
   # WorkBuddy 产品网关：只有 OpenAI 聊天入口（/v2/chat/completions）。
   # api_key 填 WorkBuddy 桌面端登录态的 access token；调用方按需透传
@@ -136,19 +120,19 @@ instances:
 
 models:
   # 单接入点单模型
-  - name: MiniMax-M3.1-Flash
+  - name: MiniMax-M4
     instances:
-      - name: minimax-cn
-        upstream: MiniMax-M3.1-Flash
+      - name: minimax-code
+        upstream: MiniMax-M4
 
   # 主备：主实例失败后自动切到备份
-  - name: MiniMax-M3.1-Flash[1m]
+  - name: MiniMax-M4[1m]
     instances:
-      - name: minimax-cn
-        upstream: MiniMax-M3.1-Flash
+      - name: minimax-code
+        upstream: MiniMax-M4
         priority: 0
-      - name: minimax-cn-backup
-        upstream: MiniMax-M3.1-Flash
+      - name: minimax-code-backup
+        upstream: MiniMax-M4
         priority: 1
 
   # 别名：对外叫 claude-sonnet-4-5，发给 glm 的是 glm-4.6
@@ -198,13 +182,10 @@ models:
 - 判定按 `schedule.timezone`；进程运行中跨过时段边界自动生效，无需重启或重载。
 - 改配置后 1 秒内自动生效，在途流式请求不受影响。
 - 上游超时全局默认 120s，单个接入点只能调低；代理使用进程的 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量。
-- 内置端点的文档：MiniMax 编码套餐国内 <https://platform.minimaxi.com/docs/m-plan/other-tools>、国际 <https://platform.minimax.io/docs/m-plan/other-tools>。两边 Key 不通用，按套餐归属选择 `minimax-mplan-cn` / `minimax-mplan-global`。
-- 内置端点 `minimax-code` / `minimax-code-global`（MiniMax Code 国内/国际）：走 `agent.minimax.cn` / `agent.minimax.io` 下的 `mavis` 网关，与 MiniMax 编码套餐（`api.minimax.*`）不是同一入口。认证用 MiniMax Code 账号的 OAuth access token（设备登录签发），不是 M Plan API Key，国内与国际站点的 token 不通用。网关在 OpenAI 协议上请求 `<base>/chat/completions`、Anthropic 协议上请求 `<base>/v1/messages`，所以预设的 OpenAI Base URL 以 `/v1` 结尾、Anthropic Base URL 少一段 `/v1`。预设固定注入 MiniMax Code 客户端要求的头（`User-Agent: MiniMaxAgent`、`X-Mavis-Agent-Id: main`、`accept-encoding: identity`），剥离第三方客户端指纹头，并按 `X-Mavis-Session-Id` 做会话粘性（客户端带了原样透传，没带时按对话前缀派生稳定值）。这两个预设声明了 `minimax-code` 额度接口：网关用该接入点的 OAuth access token 调用 MiniMax Code 的签名账号 API，读取 M Plan 的 5 小时 / 每周窗口与积分账本，额度报告里 `windows` 之外还会附带 `credits` 积分余额；积分是套餐上限之后的补充额度，不参与路由降级。控制台卡片支持手动「签到」，也可开启 `minimax_code_auto_checkin` 让网关每天自动签到一次（按 Asia/Shanghai 日期，当天已签则跳过）。建议模型名为 MiniMax Code 的编程模型（`MiniMax-M4`、`MiniMax-M3.1-Flash-Preview`、`MiniMax-M3`、`MiniMax-M2.7`、`MiniMax-M2.7-highspeed`、`DeepSeek-Flash`）。
-- 内置端点 `opencode-go`（OpenCode Go 订阅，<https://opencode.ai/docs/console/go/>）：上游强制要求每个请求带 `x-opencode-session`，缺失直接返回 `400 MissingSessionID`。网关原样透传客户端请求头，所以 Claude Code / Codex / ZCode / Pi / Hermes 这类自带会话头的客户端可直接使用；裸 SDK 客户端需要自己带上这个头（值必须是**同一对话内稳定**的字符串）。
-- 内置端点 `ark-coding-plan-cn`（火山方舟 Coding Plan，<https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview>）：只有 `/api/coding` 系列的地址才扣套餐额度，用 `/api/v3` 不扣额度而是另外计费；额度也只在编程 / Agent 类工具里生效。
+- 内置端点 `minimax-code`（MiniMax Code 国内）：走 `agent.minimax.cn` 下的 `mavis` 网关。认证用 MiniMax Code 账号的 OAuth access token（设备登录签发）。网关在 OpenAI 协议上请求 `<base>/chat/completions`、Anthropic 协议上请求 `<base>/v1/messages`，所以预设的 OpenAI Base URL 以 `/v1` 结尾、Anthropic Base URL 少一段 `/v1`。预设固定注入 MiniMax Code 客户端要求的头（`User-Agent: MiniMaxAgent`、`X-Mavis-Agent-Id: main`、`accept-encoding: identity`），剥离第三方客户端指纹头，并按 `X-Mavis-Session-Id` 做会话粘性（客户端带了原样透传，没带时按对话前缀派生稳定值）。该预设声明了 `minimax-code` 额度接口：网关用该接入点的 OAuth access token 调用 MiniMax Code 的签名账号 API，读取 M Plan 的 5 小时 / 每周窗口与积分账本，额度报告里 `windows` 之外还会附带 `credits` 积分余额；积分是套餐上限之后的补充额度，不参与路由降级。控制台卡片支持手动「签到」，也可开启 `minimax_code_auto_checkin` 让网关每天自动签到一次（按 Asia/Shanghai 日期，当天已签则跳过）。建议模型名为 MiniMax Code 的编程模型（`MiniMax-M4`、`MiniMax-M3.1-Flash-Preview`、`MiniMax-M3`、`MiniMax-M2.7`、`MiniMax-M2.7-highspeed`、`DeepSeek-Flash`）。
 - 内置端点 `workbuddy`（WorkBuddy 产品网关，<https://www.workbuddy.cn/docs/workbuddy/Overview>）：只有 OpenAI 协议入口，聊天路径是 `https://www.workbuddy.cn/v2/chat/completions`（预设的 OpenAI Base URL 为 `https://www.workbuddy.cn/v2`），**上游只接受流式请求**（`stream: true`，非流式返回业务码 `11101`）。可以留空 `api_key`，在控制台卡片上点击「登录 WorkBuddy」完成浏览器登录，网关会保存并自动续期令牌（也可直接把桌面端登录态的 Bearer access token 填进 `api_key`）；**同一个接入点支持同时登录多个 WorkBuddy 账号**，登录后请求在账号池内轮询，单账号 401/402/403/429/5xx 时自动换下一个账号。每个账号单独生成设备指纹（`ww_device_nonce` + `X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name`）并随账号保存，转发时按选中账号注入 `X-User-Id` / `X-Domain` / `X-Enterprise-Id` / `X-Tenant-Id`，避免多账号被关联或身份头错配。模型名使用 WorkBuddy 官方模型 ID（如 `hy4.1-flash`、`deepseek-v4.1-flash`、`glm-5.3-flash`、`kimi-k3.1-pro`）。编辑接入点时模型与官方倍率合并在同一个可点击列表里，并可通过「每日自动签到」开关让网关每天为账号池中的每个账号自动签到，也可通过「自动派猫猫旅行」开关让网关在猫猫空闲时自动派出并在返航后领取积分奖励；卡片会展示每个账号的剩余/总积分（`credits`，含最近过期时间 `earliest_expiry` 与明细 `expiring_packages`）、连续签到天数/签到积分/累计天数/里程碑/档位（`checkin_status`）以及猫猫旅行状态（`travel_status`）。请求会优先路由到积分即将过期的账号，并在同一会话内保持账号粘性（按会话头/对话前缀绑定 30 分钟，保住 prompt 缓存），余额耗尽、过期或失败后才切换并回退其它账号。
 - 内置端点 `magpie`（Magpie 自托管聚合网关，<https://github.com/yetone/magpie>）：默认地址 `127.0.0.1:3425`，但地址随部署位置变化，控制台允许改成内网/公网地址；模型名由 magpie 当前配置的供应商决定（通常是 `provider/model` 或 `group/<name>`），需从 `/v1/models` 拉取。指向本机或内网时必须显式打开 `allow_private_upstream`。
-- 套餐额度：OpenCode Go 与 MiniMax 编码套餐的接入点会在卡片上显示 5 小时 / 每周（MiniMax 无月度窗口）的已用百分比与重置倒计时；火山方舟 Coding Plan 显示 5 小时 / 每周 / 每月，但它的套餐额度只在账号管控面上，需要在接入点上额外填一组火山引擎 **Access Key ID + Secret Access Key**（推理用的 API Key 读不到额度）。
+- 套餐额度：`minimax-code` 接入点会在卡片上显示 5 小时 / 每周窗口的已用百分比、重置倒计时与积分余额。
 - Magpie 管理页面：`magpie` 预设接入点可以配置 `magpie_web`（管理页面地址与 `MAGPIE_WEB_KEY`），配置后卡片上出现「打开 Magpie」按钮，页面由网关反向代理后在控制台内打开；Key 只保存在网关，**不需要把 magpie 的管理端口对外公开**。magpie 的账号额度也可以通过只读接口 `GET /admin/api/magpie/quotas` 读取。
 
 ## 管理 API

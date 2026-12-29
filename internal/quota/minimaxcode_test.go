@@ -22,7 +22,7 @@ func encodeJSON(t *testing.T, w http.ResponseWriter, body any) {
 
 func TestFetchMiniMaxCode(t *testing.T) {
 	t.Parallel()
-	now := int64(1795417200000)
+	now := time.UnixMilli(1795417200000)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -42,10 +42,10 @@ func TestFetchMiniMaxCode(t *testing.T) {
 					"model_name":                         "general",
 					"current_interval_status":            1,
 					"current_interval_remaining_percent": 68,
-					"current_interval_end_time":          now,
+					"current_interval_end_time":          now.UnixMilli(),
 					"current_weekly_status":              1,
 					"current_weekly_remaining_percent":   88,
-					"current_weekly_end_time":            now,
+					"current_weekly_end_time":            now.UnixMilli(),
 				}},
 				"base_resp": map[string]any{"status_code": 0},
 			})
@@ -53,7 +53,7 @@ func TestFetchMiniMaxCode(t *testing.T) {
 			encodeJSON(t, w, map[string]any{
 				"details": []map[string]any{{
 					"credit_type": 1, "granted_amount": "100", "remaining_amount": "40",
-					"expire_at_ms": time.Now().UnixMilli() + 86400000,
+					"expire_at_ms": time.Now().Add(24 * time.Hour).UnixMilli(),
 				}},
 				"total_count": 1,
 			})
@@ -64,7 +64,10 @@ func TestFetchMiniMaxCode(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	base, _ := url.Parse(srv.URL)
+	base, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
 	client := &Client{
 		HTTP: srv.Client(),
 		ResolveURL: func(raw string) string {
@@ -78,10 +81,12 @@ func TestFetchMiniMaxCode(t *testing.T) {
 		},
 	}
 
-	windows, credits, err := client.Fetch(context.Background(),
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	windows, credits, err := client.Fetch(ctx,
 		preset.QuotaSpec{Kind: KindMiniMaxCode, URL: "https://www.minimaxi.com"}, testQuotaKey(), Credential{})
 	if err != nil {
-		t.Fatalf("fetch: %v", err)
+		t.Fatalf("fetch (ctx error: %v): %v", ctx.Err(), err)
 	}
 	if len(windows) != 2 {
 		t.Fatalf("windows = %+v", windows)

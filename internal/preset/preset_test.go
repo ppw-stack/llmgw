@@ -68,6 +68,8 @@ func TestMiniMaxVariants(t *testing.T) {
 	}
 }
 
+// TestMiniMaxCodePreset verifies the built-in MiniMax Code presets expose the
+// expected endpoints, labels, and default models for both regions.
 func TestMiniMaxCodePreset(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

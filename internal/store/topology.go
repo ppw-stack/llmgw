@@ -185,7 +185,11 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 	rec.WorkBuddyAutoTravel = autoTravel != 0
 	rec.MiniMaxCodeAutoCheckin = mmAutoCheckin != 0
 	if lastCheckin != "" {
-		rec.MiniMaxCodeLastCheckinDate, _ = time.ParseInLocation(checkinDayLayout, lastCheckin, chinaLocation())
+		parsedDay, err := time.ParseInLocation(checkinDayLayout, lastCheckin, chinaLocation())
+		if err != nil {
+			return InstanceRecord{}, fmt.Errorf("invalid MiniMax Code check-in date %q: %w", lastCheckin, err)
+		}
+		rec.MiniMaxCodeLastCheckinDate = parsedDay
 	}
 	if endpoints != "" {
 		if err := json.Unmarshal([]byte(endpoints), &rec.Endpoints); err != nil {

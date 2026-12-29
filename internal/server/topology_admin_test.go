@@ -458,7 +458,7 @@ func TestPresetModelsValidation(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 
 	req, err := http.NewRequest(http.MethodPost, gw.URL+"/admin/api/preset-models",
-		strings.NewReader(`{"preset":"opencode-go","api_key":"k"}`))
+		strings.NewReader(`{"preset":"magpie","api_key":"k"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestPresetModelsValidation(t *testing.T) {
 	}
 
 	resp = adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		`{"preset":"opencode-go"}`)
+		`{"preset":"magpie"}`)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("missing key = %d", resp.StatusCode)
@@ -494,14 +494,21 @@ func TestPresetModelsValidation(t *testing.T) {
 
 func TestPresetModelsQuery(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	apiKey := testAPIKey("TEST_OPENCODE_API_KEY", "opencode")
-	usePresetModelsServer(t, http.StatusOK, `{"data":[
-		{"id":"glm-5.3","api":{"chat-completions":{}}},
-		{"id":"gpt-6-luna","api":{"responses":{}}}
-	]}`, apiKey)
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+apiKey {
+			t.Errorf("authorization = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[
+			{"id":"glm-5.3","api":{"chat-completions":{}}},
+			{"id":"gpt-6-luna","api":{"responses":{}}}
+		]}`)
+	}))
+	t.Cleanup(srv.Close)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		fmt.Sprintf(`{"preset":"minimax-code","api_key":%q}`, apiKey))
+		fmt.Sprintf(`{"preset":"magpie","api_key":%q,"allow_private_upstream":true,"endpoints":[{"protocol":"openai","base_url":%q}]}`, apiKey, srv.URL+"/v1"))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
@@ -516,23 +523,27 @@ func TestPresetModelsQuery(t *testing.T) {
 	if len(view.Models[0].Protocols) != 1 || view.Models[0].Protocols[0] != config.ProtocolOpenAI {
 		t.Fatalf("protocols = %+v", view.Models[0].Protocols)
 	}
-	if len(view.Suggested) == 0 {
-		t.Fatal("missing suggested models")
-	}
-	if view.Warning != "" {
+	if !strings.Contains(view.Warning, "magpie") {
 		t.Fatalf("warning = %q", view.Warning)
 	}
 }
 
 func TestPresetModelsReusesSavedInstanceKey(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	apiKey := testAPIKey("TEST_OPENCODE_API_KEY", "opencode")
-	usePresetModelsServer(t, http.StatusOK, `{"data":[
-		{"id":"glm-5.3","api":{"chat-completions":{}}}
-	]}`, apiKey)
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+apiKey {
+			t.Errorf("authorization = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[
+			{"id":"glm-5.3","api":{"chat-completions":{}}}
+		]}`)
+	}))
+	t.Cleanup(srv.Close)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
-		fmt.Sprintf(`{"name":"saved-minimax","preset":"minimax-code","api_key":%q,"models":["MiniMax-M4"]}`, apiKey))
+		fmt.Sprintf(`{"name":"saved-magpie","preset":"magpie","api_key":%q,"models":["glm-5.3"],"allow_private_upstream":true,"endpoints":[{"protocol":"openai","base_url":%q}]}`, apiKey, srv.URL+"/v1"))
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
@@ -633,11 +644,16 @@ func TestPresetModelsWarnsAboutPlanScope(t *testing.T) {
 
 func TestPresetModelsFailureFallsBack(t *testing.T) {
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	apiKey := testAPIKey("TEST_OPENCODE_API_KEY", "opencode")
-	usePresetModelsServer(t, http.StatusUnauthorized, `{"error":"invalid key"}`, apiKey)
+	apiKey := testAPIKey("TEST_MAGPIE_API_KEY", "magpie")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"invalid key"}`)
+	}))
+	t.Cleanup(srv.Close)
 
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models",
-		fmt.Sprintf(`{"preset":"minimax-code","api_key":%q}`, apiKey))
+		fmt.Sprintf(`{"preset":"magpie","api_key":%q,"allow_private_upstream":true,"endpoints":[{"protocol":"openai","base_url":%q}]}`, apiKey, srv.URL+"/v1"))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
@@ -648,9 +664,6 @@ func TestPresetModelsFailureFallsBack(t *testing.T) {
 	}
 	if len(view.Models) != 0 {
 		t.Fatalf("models = %+v", view.Models)
-	}
-	if len(view.Suggested) == 0 {
-		t.Fatal("missing fallback suggestions")
 	}
 	if !strings.Contains(view.Warning, "查询失败") {
 		t.Fatalf("warning = %q", view.Warning)

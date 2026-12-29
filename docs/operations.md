@@ -160,8 +160,27 @@ models:
   OpenAI base 为 `https://www.workbuddy.cn/v2`；`api_key` 填 WorkBuddy 桌面端登录态的
   access token（或通过控制台多账号扫码登录），调用方按需透传 `X-User-Id` / `X-Enterprise-Id` /
   `X-Domain` 等账号身份头。网关发往 `workbuddy` 的请求会自动剥离第三方客户端指纹头（如客户端
-  `User-Agent`、`X-Stainless-*`、`Sec-Fetch-*`、`Origin`/`Referer`），并固定注入官方桌面端
-  `User-Agent` 与 `X-IDE-*` / `X-Product` 等产品头，避免触发上游客户端校验拦截。
+  `User-Agent`、`X-Stainless-*`、`Sec-Fetch-*`、`Origin`/`Referer`）及冲突设备头
+  （`X-Machine-ID`、`X-Session-ID`、下游伪造的 `X-Device-Token*`），固定注入官方 5.13.x 桌面端
+  `User-Agent`、`X-IDE-*`、`X-Client-Version` / `X-Client-Platform` / `X-Client-Product` 与
+  `X-Product` 头，并按实例与账号自动注入腾讯图灵盾风控头 `X-Device-Token`（覆盖登录、轮询、刷新、
+  签到、猫猫旅行、积分查询与聊天全链路）。
+- **WorkBuddy 风控令牌（`X-Device-Token`）获取方式**（不提交闭源二进制到代码仓库，零手工挂载卷）：
+  1. **远程真机推票（推荐，适合 Linux / Docker 部署）**：
+     Linux 宿主机没有官方原生 Turing SDK，且 Wine 虚拟环境签出的令牌会被上游 12-29 设备交叉校验秒杀（`401 / 12153`）。推荐保持网关运行在轻量 Alpine 镜像中，在控制台 WorkBuddy「风控令牌」弹窗生成专用**推票密钥**（`wbt_...`，权限仅限向该接入点推送令牌），然后在常开的 **macOS 或 Windows 真机** 上运行内置子命令：
+     ```bash
+     llmgw workbuddy-pusher \
+       --url http://<网关地址>:8080 \
+       --instance 1 \
+       --token wbt_...
+     ```
+     支持 `--token-file`（或环境变量 `LLMGW_URL` / `LLMGW_INSTANCE` / `LLMGW_PUSH_TOKEN_FILE`）、`--uid`（单账号推送）、`--interval`（默认 `3m`）、`--ttl`（默认 `10m`）与 `--once`。首次运行会自动向腾讯与 Node.js 官方源下载、强校验 SHA-256 并缓存到本地 `~/.llmgw/turing-sdk-pusher`，推送时自动附带 `platform: "macos" | "windows"`，网关无需手动改配置即可自动对齐 `X-Client-Platform` 与 `x-stainless-*`。
+  2. **本机内置官方 SDK（网关直接跑在 macOS / Windows 真机时）**：在控制台点击「一键下载并启用官方 SDK」（或调用 `POST /admin/api/instances/{id}/workbuddy/device-token/bootstrap`）。
+     - **macOS（arm64 / x64）**：需系统 `clang`（Xcode Command Line Tools），自动编译 `CFRunLoop` 辅助模块；
+     - **Windows x64**：需系统 `7z`。
+  3. **外部 HTTP Feeder / 手动推送**：支持配置兼容 `turing-feeder` 的外部 HTTP Feeder URL（支持按账号绑定 `device_token_profile` 严格隔离，缺票不回退全局），或通过 `PUT .../workbuddy/device-token`（按号 `.../accounts/{uid}/device-token`）直接推送内存令牌。
+  3. **多账号提醒**：单个接入点可登录任意多个 WorkBuddy 账号，未配置专属 Profile 时自动共用实例风控令牌；
+     已因缺令牌触发风控被吊销的旧会话需在风控令牌就绪后重新扫码登录。
 - 指向 loopback / 内网 / 云元数据地址的端点默认被拒绝；自托管预设同样需要显式
   `allow_private_upstream: true`，后端不会因为选了 preset 就静默放行。
 - 模型名全局唯一，重复会**拒绝启动**。

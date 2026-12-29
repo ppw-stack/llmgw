@@ -26,6 +26,7 @@ import (
 	"github.com/pw/llmgw/internal/secret"
 	"github.com/pw/llmgw/internal/store"
 	"github.com/pw/llmgw/internal/transport"
+	"github.com/pw/llmgw/internal/workbuddy"
 )
 
 type Options struct {
@@ -54,6 +55,9 @@ type Options struct {
 	Quota *quota.Service
 	// Alert dispatches optional asynchronous webhook notifications.
 	Alert *alert.Notifier
+	// DataDir is the persistent directory used for managed auxiliary assets
+	// such as downloaded official WorkBuddy Turing SDK files.
+	DataDir string
 }
 
 type Server struct {
@@ -86,6 +90,7 @@ type Server struct {
 	magpieQuota  *magpieQuotaCache
 	magpieWeb    *magpieWebCache
 	workbuddy    *workBuddyManager
+	deviceTokens *workbuddy.DeviceTokenManager
 	alert        *alert.Notifier
 	// miniMaxCodeHTTP and miniMaxCodeResolveURL let tests point the MiniMax
 	// Code account API at a local server. Production leaves both nil.
@@ -142,6 +147,7 @@ func New(o Options) (*Server, error) {
 		magpieQuota:    newMagpieQuotaCache(),
 		magpieWeb:      newMagpieWebCache(),
 		workbuddy:      newWorkBuddyManager(),
+		deviceTokens:   workbuddy.NewDeviceTokenManager(o.DataDir, o.Log),
 		alert:          o.Alert,
 	}
 	s.SetMetricsToken(o.MetricsToken)
@@ -153,7 +159,9 @@ func New(o Options) (*Server, error) {
 	}
 	if s.forwarder != nil {
 		s.forwarder.SetAccountUnauthorizedHook(s.handleWorkBuddyAccountUnauthorized)
+		s.forwarder.SetDeviceTokenResolver(s.deviceTokens)
 	}
+	s.syncWorkBuddyDeviceTokens()
 	return s, nil
 }
 

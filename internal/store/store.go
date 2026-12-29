@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS instances (
     proxy_url_enc   TEXT    NOT NULL DEFAULT '',
     magpie_web_enc  TEXT    NOT NULL DEFAULT '',
     workbuddy_auth_enc TEXT NOT NULL DEFAULT '',
+    workbuddy_device_token_enc TEXT NOT NULL DEFAULT '',
     workbuddy_auto_checkin INTEGER NOT NULL DEFAULT 0,
     workbuddy_auto_travel INTEGER NOT NULL DEFAULT 0,
     minimax_code_auto_checkin INTEGER NOT NULL DEFAULT 0,
@@ -316,6 +317,10 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	if err := migrateInstanceWorkBuddyAuth(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance workbuddy auth: %w", err)
+	}
+	if err := migrateInstanceWorkBuddyDeviceToken(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance workbuddy device token: %w", err)
 	}
 	if err := migrateInstanceWorkBuddyAutoCheckin(ctx, db, log); err != nil {
 		db.Close()
@@ -795,6 +800,28 @@ func migrateInstanceWorkBuddyAuth(ctx context.Context, db *sql.DB, log *slog.Log
 		return fmt.Errorf("add instances workbuddy_auth_enc column: %w", err)
 	}
 	log.Info("added the workbuddy_auth_enc column to instances")
+	return nil
+}
+
+// migrateInstanceWorkBuddyDeviceToken adds the column that holds the encrypted
+// WorkBuddy X-Device-Token acquisition configuration. Additive and safe to
+// roll back because older code never selects the column.
+func migrateInstanceWorkBuddyDeviceToken(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["workbuddy_device_token_enc"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN workbuddy_device_token_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances workbuddy_device_token_enc column: %w", err)
+	}
+	log.Info("added the workbuddy_device_token_enc column to instances")
 	return nil
 }
 

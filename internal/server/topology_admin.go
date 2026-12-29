@@ -960,25 +960,26 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 
 	if err := s.store.UpdateInstance(instanceID, store.InstanceSpec{
-		Name:                       instance.Name,
-		Preset:                     instance.Preset,
-		EncryptedKey:               encrypted,
-		EncryptedQuotaCredential:   encryptedCredential,
-		Endpoints:                  instance.Endpoints,
-		Models:                     instance.Models,
-		MaxFails:                   instance.MaxFails,
-		CooldownSecs:               instance.CooldownSecs,
-		TimeoutSecs:                instance.TimeoutSecs,
-		AllowPrivateUpstream:       instance.AllowPrivateUpstream,
-		SessionHeader:              instance.SessionHeader,
-		FailoverStatuses:           instance.FailoverStatuses,
-		EncryptedProxyURL:          encryptedProxyURL,
-		EncryptedMagpieWeb:         encryptedMagpieWeb,
-		EncryptedWorkBuddyAuth:     existing.EncryptedWorkBuddyAuth,
-		WorkBuddyAutoCheckin:       autoCheckin,
-		WorkBuddyAutoTravel:        autoTravel,
-		MiniMaxCodeAutoCheckin:     mmAutoCheckin,
-		MiniMaxCodeLastCheckinDate: existing.MiniMaxCodeLastCheckinDate,
+		Name:                          instance.Name,
+		Preset:                        instance.Preset,
+		EncryptedKey:                  encrypted,
+		EncryptedQuotaCredential:      encryptedCredential,
+		Endpoints:                     instance.Endpoints,
+		Models:                        instance.Models,
+		MaxFails:                      instance.MaxFails,
+		CooldownSecs:                  instance.CooldownSecs,
+		TimeoutSecs:                   instance.TimeoutSecs,
+		AllowPrivateUpstream:          instance.AllowPrivateUpstream,
+		SessionHeader:                 instance.SessionHeader,
+		FailoverStatuses:              instance.FailoverStatuses,
+		EncryptedProxyURL:             encryptedProxyURL,
+		EncryptedMagpieWeb:            encryptedMagpieWeb,
+		EncryptedWorkBuddyAuth:        existing.EncryptedWorkBuddyAuth,
+		EncryptedWorkBuddyDeviceToken: existing.EncryptedWorkBuddyDeviceToken,
+		WorkBuddyAutoCheckin:          autoCheckin,
+		WorkBuddyAutoTravel:           autoTravel,
+		MiniMaxCodeAutoCheckin:        mmAutoCheckin,
+		MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -1014,25 +1015,26 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
 		InstanceSpec: store.InstanceSpec{
-			Name:                       instance.Name,
-			Preset:                     instance.Preset,
-			EncryptedKey:               encrypted,
-			EncryptedQuotaCredential:   encryptedCredential,
-			Endpoints:                  instance.Endpoints,
-			Models:                     instance.Models,
-			MaxFails:                   instance.MaxFails,
-			CooldownSecs:               instance.CooldownSecs,
-			TimeoutSecs:                instance.TimeoutSecs,
-			AllowPrivateUpstream:       instance.AllowPrivateUpstream,
-			SessionHeader:              instance.SessionHeader,
-			FailoverStatuses:           instance.FailoverStatuses,
-			EncryptedProxyURL:          encryptedProxyURL,
-			EncryptedMagpieWeb:         encryptedMagpieWeb,
-			EncryptedWorkBuddyAuth:     existing.EncryptedWorkBuddyAuth,
-			WorkBuddyAutoCheckin:       autoCheckin,
-			WorkBuddyAutoTravel:        autoTravel,
-			MiniMaxCodeAutoCheckin:     mmAutoCheckin,
-			MiniMaxCodeLastCheckinDate: existing.MiniMaxCodeLastCheckinDate,
+			Name:                          instance.Name,
+			Preset:                        instance.Preset,
+			EncryptedKey:                  encrypted,
+			EncryptedQuotaCredential:      encryptedCredential,
+			Endpoints:                     instance.Endpoints,
+			Models:                        instance.Models,
+			MaxFails:                      instance.MaxFails,
+			CooldownSecs:                  instance.CooldownSecs,
+			TimeoutSecs:                   instance.TimeoutSecs,
+			AllowPrivateUpstream:          instance.AllowPrivateUpstream,
+			SessionHeader:                 instance.SessionHeader,
+			FailoverStatuses:              instance.FailoverStatuses,
+			EncryptedProxyURL:             encryptedProxyURL,
+			EncryptedMagpieWeb:            encryptedMagpieWeb,
+			EncryptedWorkBuddyAuth:        existing.EncryptedWorkBuddyAuth,
+			EncryptedWorkBuddyDeviceToken: existing.EncryptedWorkBuddyDeviceToken,
+			WorkBuddyAutoCheckin:          autoCheckin,
+			WorkBuddyAutoTravel:           autoTravel,
+			MiniMaxCodeAutoCheckin:        mmAutoCheckin,
+			MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),
@@ -1445,7 +1447,11 @@ func (s *Server) reloadTopology() error {
 	cfg := *snap.Config
 	cfg.Instances = instances
 	cfg.Models = models
-	return s.router.Reload(&cfg)
+	if err := s.router.Reload(&cfg); err != nil {
+		return fmt.Errorf("reload router topology: %w", err)
+	}
+	s.syncWorkBuddyDeviceTokens()
+	return nil
 }
 
 func (s *Server) keyHint(enc string) string {

@@ -140,28 +140,29 @@ func (a *Account) UnmarshalJSON(data []byte) error {
 
 // StoredAuth is the encrypted-at-rest form of one logged-in WorkBuddy session.
 type StoredAuth struct {
-	AccessToken       string         `json:"access_token"`
-	RefreshToken      string         `json:"refresh_token,omitempty"`
-	TokenType         string         `json:"token_type,omitempty"`
-	Domain            string         `json:"domain,omitempty"`
-	ExpiresAt         time.Time      `json:"expires_at"`
-	RefreshExpiresAt  time.Time      `json:"refresh_expires_at"`
-	SessionState      string         `json:"session_state,omitempty"`
-	DeviceNonce       string         `json:"device_nonce,omitempty"`
-	DeviceID          string         `json:"device_id,omitempty"`
-	DeviceName        string         `json:"device_name,omitempty"`
-	ProxyURL          string         `json:"proxy_url,omitempty"`
-	SessionDead       bool           `json:"session_dead,omitempty"`
-	SessionDeadAt     string         `json:"session_dead_at,omitempty"`
-	SessionDeadReason string         `json:"session_dead_reason,omitempty"`
-	LastCheckinDate   string         `json:"last_checkin_date,omitempty"`
-	LastCheckinAt     string         `json:"last_checkin_at,omitempty"`
-	LastCheckinStatus string         `json:"last_checkin_status,omitempty"`
-	CheckinStatus     *CheckinStatus `json:"checkin_status,omitempty"`
-	TravelStatus      *TravelStatus  `json:"travel_status,omitempty"`
-	Credits           *CreditsInfo   `json:"credits,omitempty"`
-	Account           Account        `json:"account"`
-	UpdatedAt         time.Time      `json:"updated_at"`
+	AccessToken        string         `json:"access_token"`
+	RefreshToken       string         `json:"refresh_token,omitempty"`
+	TokenType          string         `json:"token_type,omitempty"`
+	Domain             string         `json:"domain,omitempty"`
+	ExpiresAt          time.Time      `json:"expires_at"`
+	RefreshExpiresAt   time.Time      `json:"refresh_expires_at"`
+	SessionState       string         `json:"session_state,omitempty"`
+	DeviceNonce        string         `json:"device_nonce,omitempty"`
+	DeviceID           string         `json:"device_id,omitempty"`
+	DeviceName         string         `json:"device_name,omitempty"`
+	DeviceTokenProfile string         `json:"device_token_profile,omitempty"`
+	ProxyURL           string         `json:"proxy_url,omitempty"`
+	SessionDead        bool           `json:"session_dead,omitempty"`
+	SessionDeadAt      string         `json:"session_dead_at,omitempty"`
+	SessionDeadReason  string         `json:"session_dead_reason,omitempty"`
+	LastCheckinDate    string         `json:"last_checkin_date,omitempty"`
+	LastCheckinAt      string         `json:"last_checkin_at,omitempty"`
+	LastCheckinStatus  string         `json:"last_checkin_status,omitempty"`
+	CheckinStatus      *CheckinStatus `json:"checkin_status,omitempty"`
+	TravelStatus       *TravelStatus  `json:"travel_status,omitempty"`
+	Credits            *CreditsInfo   `json:"credits,omitempty"`
+	Account            Account        `json:"account"`
+	UpdatedAt          time.Time      `json:"updated_at"`
 }
 
 // Fingerprint returns the stored per-account device identity.
@@ -476,6 +477,8 @@ func IsUnauthorized(err error) bool {
 }
 
 type fingerprintContextKey struct{}
+type deviceTokenContextKey struct{}
+type clientPlatformContextKey struct{}
 
 // WithFingerprint attaches one account's device fingerprint to ctx so
 // control-plane API calls carry its X-Device-Id / X-Channel-Device-Id /
@@ -494,6 +497,45 @@ func FingerprintFromContext(ctx context.Context) Fingerprint {
 	}
 	fp, _ := ctx.Value(fingerprintContextKey{}).(Fingerprint)
 	return fp
+}
+
+// WithDeviceToken attaches an X-Device-Token value to ctx so control-plane
+// WorkBuddy API calls (login, refresh, check-in, travel, credits, models)
+// send the risk-control token consistently.
+func WithDeviceToken(ctx context.Context, token string) context.Context {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, deviceTokenContextKey{}, tok)
+}
+
+// DeviceTokenFromContext returns the X-Device-Token attached to ctx, if any.
+func DeviceTokenFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tok, _ := ctx.Value(deviceTokenContextKey{}).(string)
+	return tok
+}
+
+// WithClientPlatform overrides X-Client-Platform for control-plane WorkBuddy
+// calls on ctx (for example "macos" when using the native macOS Turing SDK).
+func WithClientPlatform(ctx context.Context, platform string) context.Context {
+	p := strings.TrimSpace(platform)
+	if p == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientPlatformContextKey{}, p)
+}
+
+// ClientPlatformFromContext returns the X-Client-Platform override on ctx.
+func ClientPlatformFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	p, _ := ctx.Value(clientPlatformContextKey{}).(string)
+	return p
 }
 
 func (r *apiResponse) check() error {
@@ -523,21 +565,32 @@ func (c *Client) requestURL(ctx context.Context, method, target string, body any
 	if err != nil {
 		return nil, fmt.Errorf("build WorkBuddy request: %w", err)
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	for k, v := range preset.WorkBuddyControlHeaders() {
 		req.Header.Set(k, v)
 	}
+	if platform := ClientPlatformFromContext(ctx); platform != "" {
+		req.Header.Set("X-Client-Platform", platform)
+	}
 	req.Header.Set("X-Domain", domainOf(c.Endpoints.Origin))
-	req.Header.Set("X-Custom-Channel-Id", "unknown")
-	for k, v := range fingerprintHeaders(FingerprintFromContext(ctx)) {
-		req.Header.Set(k, v)
+	if reqID, rerr := randomHex16(); rerr == nil {
+		req.Header.Set("X-Request-ID", reqID)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	req.Header.Del("X-Machine-ID")
+	req.Header.Del("X-Session-ID")
+	req.Header.Del("X-Device-Token-Error")
+	if dt := DeviceTokenFromContext(ctx); dt != "" {
+		req.Header.Set("X-Device-Token", dt)
+	} else {
+		req.Header.Del("X-Device-Token")
+	}
+	NormalizeWireHeaderCase(req.Header)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request WorkBuddy %s: %w", target, err)
@@ -1290,16 +1343,56 @@ func (c *Client) StartAuthWithFingerprint(ctx context.Context, fp Fingerprint) (
 	if err != nil {
 		return nil, err
 	}
-	state.AuthURL = authURL
-	if fp.DeviceNonce != "" {
-		if u, perr := url.Parse(state.AuthURL); perr == nil {
-			q := u.Query()
-			q.Set("ww_device_nonce", fp.DeviceNonce)
-			u.RawQuery = q.Encode()
-			state.AuthURL = u.String()
-		}
+	decorated, err := decorateAuthURL(authURL, fp.DeviceNonce)
+	if err != nil {
+		return nil, err
 	}
+	state.AuthURL = decorated
 	return &state, nil
+}
+
+// decorateAuthURL appends the official WorkBuddy desktop 5.13.2 browser login
+// query parameters (version, loginSessionId, and ww_device_nonce when present)
+// while preserving any query parameters already returned by the server.
+func decorateAuthURL(rawURL, deviceNonce string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL, fmt.Errorf("parse auth URL: %w", err)
+	}
+	q := u.Query()
+	if q.Get("version") == "" {
+		q.Set("version", preset.WorkBuddyClientVersion)
+	}
+	if q.Get("loginSessionId") == "" {
+		sessionID, uuidErr := newUUIDv4()
+		if uuidErr != nil {
+			return "", fmt.Errorf("generate login session id: %w", uuidErr)
+		}
+		q.Set("loginSessionId", sessionID)
+	}
+	if deviceNonce != "" {
+		q.Set("ww_device_nonce", deviceNonce)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func newUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate uuid: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func randomHex16() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate request id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func fingerprintHeaders(fp Fingerprint) map[string]string {
@@ -1437,9 +1530,24 @@ func (c *Client) Account(ctx context.Context, accessToken string) (*Account, err
 
 // Refresh exchanges the refresh token for a fresh token pair.
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (*Token, error) {
+	return c.RefreshWithAccount(ctx, refreshToken, "", "")
+}
+
+// RefreshWithAccount exchanges the refresh token for a fresh token pair while
+// sending the official desktop refresh headers (Authorization + X-User-Id when
+// known alongside X-Refresh-Token).
+func (c *Client) RefreshWithAccount(ctx context.Context, refreshToken, accessToken, uid string) (*Token, error) {
 	headers := map[string]string{
 		"X-Refresh-Token":       refreshToken,
 		"X-Auth-Refresh-Source": "plugin",
+	}
+	if at := strings.TrimSpace(accessToken); at != "" {
+		headers["Authorization"] = "Bearer " + at
+	} else {
+		headers["X-No-Authorization"] = "true"
+	}
+	if u := strings.TrimSpace(uid); u != "" {
+		headers["X-User-Id"] = u
 	}
 	resp, err := c.request(ctx, http.MethodPost, "/auth/token/refresh", map[string]any{}, headers)
 	if err != nil {

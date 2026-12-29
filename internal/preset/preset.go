@@ -15,12 +15,28 @@ const (
 	// WorkBuddyClientVersion matches the official WorkBuddy desktop release
 	// whose gateway headers this preset mirrors.
 	WorkBuddyClientVersion = "5.13.2"
+	// WorkBuddyCLIVersion matches the bundled @genie/agent-cli version shipped
+	// inside WorkBuddy desktop 5.13.2.
+	WorkBuddyCLIVersion = "2.185.0"
+	// WorkBuddyOpenAISDKVersion matches the openai-node SDK version bundled
+	// inside WorkBuddy desktop 5.13.2's CLI runtime.
+	WorkBuddyOpenAISDKVersion = "7.39.0"
+	// WorkBuddyNodeVersion matches the Electron Node.js runtime version of
+	// WorkBuddy desktop 5.13.2.
+	WorkBuddyNodeVersion = "v22.21.1"
+	// WorkBuddyClientPlatform is the default desktop platform advertised in
+	// X-Client-Platform (matches desktop Windows fingerprints and win32-x64
+	// SDK; overridden to "macos" when running the native macOS SDK).
+	WorkBuddyClientPlatform = "windows"
+	// WorkBuddyClientProduct is the domestic product identifier sent in
+	// X-Client-Product by 5.11.x+ WorkBuddy desktop builds.
+	WorkBuddyClientProduct = "WorkBuddy"
 	// WorkBuddyUserAgent is the brand User-Agent sent to WorkBuddy control-plane
 	// APIs (login, check-in, travel, credits, model list).
 	WorkBuddyUserAgent = "WorkBuddy/" + WorkBuddyClientVersion
-	// WorkBuddyChatUserAgent mirrors buildVlmGatewayHeaders in WorkBuddy
-	// desktop for /v2/chat/completions requests.
-	WorkBuddyChatUserAgent = WorkBuddyUserAgent + " " + WorkBuddyUserAgent
+	// WorkBuddyChatUserAgent mirrors UserAgentHttpInterceptor in WorkBuddy
+	// desktop 5.13.2 for /v2/chat/completions requests.
+	WorkBuddyChatUserAgent = WorkBuddyUserAgent + " " + WorkBuddyUserAgent + " CLI/" + WorkBuddyCLIVersion
 )
 
 // WorkBuddyControlHeaders returns the fixed User-Agent and product headers
@@ -28,12 +44,15 @@ const (
 // and model discovery).
 func WorkBuddyControlHeaders() map[string]string {
 	return map[string]string{
-		"User-Agent":     WorkBuddyUserAgent,
-		"X-IDE-Type":     "WorkBuddy",
-		"X-IDE-Name":     "WorkBuddy",
-		"X-IDE-Version":  WorkBuddyClientVersion,
-		"X-Product":      "SaaS",
-		"X-Private-Data": "true",
+		"User-Agent":        WorkBuddyChatUserAgent,
+		"X-IDE-Type":        "WorkBuddy",
+		"X-IDE-Name":        "WorkBuddy",
+		"X-IDE-Version":     WorkBuddyClientVersion,
+		"X-Client-Version":  WorkBuddyClientVersion,
+		"X-Client-Platform": WorkBuddyClientPlatform,
+		"X-Client-Product":  WorkBuddyClientProduct,
+		"X-Product":         "SaaS",
+		"X-Private-Data":    "true",
 	}
 }
 
@@ -112,6 +131,10 @@ type Preset struct {
 	// X-Request-ID / X-Root-Request-ID headers expected by desktop gateways
 	// such as WorkBuddy.
 	ConversationHeaders bool `json:"-"`
+	// DeviceTokenHeaders enables X-Device-Token risk-control header injection
+	// (and strips conflicting X-Machine-ID / X-Session-ID / caller-supplied
+	// X-Device-Token headers) for presets such as WorkBuddy.
+	DeviceTokenHeaders bool `json:"-"`
 }
 
 var all = []Preset{
@@ -303,20 +326,31 @@ var all = []Preset{
 		NoResponses:         true,
 		StripClientHeaders:  true,
 		ConversationHeaders: true,
+		DeviceTokenHeaders:  true,
 		Headers: map[string]string{
-			"Accept":              "text/event-stream",
-			"User-Agent":          WorkBuddyChatUserAgent,
-			"X-IDE-Type":          "WorkBuddy",
-			"X-IDE-Name":          "WorkBuddy",
-			"X-IDE-Version":       WorkBuddyClientVersion,
-			"X-Product":           "SaaS",
-			"X-Private-Data":      "true",
-			"X-Requested-With":    "XMLHttpRequest",
-			"X-Codebuddy-Request": "1",
-			"X-Agent-Intent":      "craft",
-			"X-Agent-Purpose":     "conversation",
-			"X-Agent-Type":        "main",
-			"X-Custom-Channel-Id": "unknown",
+			"Accept":                      "application/json",
+			"User-Agent":                  WorkBuddyChatUserAgent,
+			"X-IDE-Type":                  "WorkBuddy",
+			"X-IDE-Name":                  "WorkBuddy",
+			"X-IDE-Version":               WorkBuddyClientVersion,
+			"X-Client-Version":            WorkBuddyClientVersion,
+			"X-Client-Platform":           WorkBuddyClientPlatform,
+			"X-Client-Product":            WorkBuddyClientProduct,
+			"X-Product":                   "SaaS",
+			"X-Private-Data":              "false",
+			"X-Agent-Intent":              "craft",
+			"X-Agent-Purpose":             "conversation",
+			"X-Agent-Type":                "main",
+			"X-Agent-Runtime":             "local-agent",
+			"X-Agent-Core":                "agent-cli",
+			"X-Feature-Module":            "local-task",
+			"X-Stainless-Lang":            "js",
+			"X-Stainless-Package-Version": WorkBuddyOpenAISDKVersion,
+			"X-Stainless-OS":              "Windows",
+			"X-Stainless-Arch":            "x64",
+			"X-Stainless-Runtime":         "node",
+			"X-Stainless-Runtime-Version": WorkBuddyNodeVersion,
+			"X-Stainless-Retry-Count":     "0",
 		},
 		Models: []string{
 			"deepseek-v4.1-flash",

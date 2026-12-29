@@ -6,7 +6,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +30,7 @@ import (
 	"github.com/pw/llmgw/internal/ingress"
 	"github.com/pw/llmgw/internal/netproxy"
 	"github.com/pw/llmgw/internal/observ"
+	"github.com/pw/llmgw/internal/preset"
 	"github.com/pw/llmgw/internal/protocol"
 	"github.com/pw/llmgw/internal/router"
 	"github.com/pw/llmgw/internal/store"
@@ -68,6 +72,9 @@ type Forwarder struct {
 	// onAccountUnauthorized is an optional hook called asynchronously when a
 	// multi-account credential receives HTTP 401 from upstream.
 	onAccountUnauthorized atomic.Pointer[func(ctx context.Context, instance, uid string)]
+	// deviceTokens optionally resolves per-instance / per-account
+	// X-Device-Token and X-Client-Platform headers on the hot path.
+	deviceTokens atomic.Pointer[workbuddy.DeviceTokenResolver]
 	// scopedClients holds per-(proxy, account) HTTP clients with dedicated
 	// Transports so Go's HTTP/2 ClientConnPool (which keys only by host:port)
 	// never multiplexes different proxies or different upstream accounts onto
@@ -99,6 +106,16 @@ func (f *Forwarder) SetAccountUnauthorizedHook(fn func(ctx context.Context, inst
 		return
 	}
 	f.onAccountUnauthorized.Store(&fn)
+}
+
+// SetDeviceTokenResolver attaches an optional non-blocking resolver used to
+// inject X-Device-Token and align X-Client-Platform on WorkBuddy requests.
+func (f *Forwarder) SetDeviceTokenResolver(r workbuddy.DeviceTokenResolver) {
+	if r == nil {
+		f.deviceTokens.Store(nil)
+		return
+	}
+	f.deviceTokens.Store(&r)
 }
 
 // BreakerStatus returns the live circuit-breaker snapshot of one instance.
@@ -1032,7 +1049,7 @@ type scopedClientEntry struct {
 // TLS/HTTP2 connection. The instance is part of the key because the UID alone
 // is only unique within one instance: accounts on different instances that
 // happen to share a UID must not share a Transport.
-func (f *Forwarder) clientFor(instance string, proxyURL *url.URL, cred config.AccountCredential) *http.Client {
+func (f *Forwarder) clientFor(instance string, proxyURL *url.URL, cred config.AccountCredential, useNodeTLS bool) *http.Client {
 	proxyKey := ""
 	if proxyURL != nil {
 		proxyKey = proxyURL.String()
@@ -1042,14 +1059,18 @@ func (f *Forwarder) clientFor(instance string, proxyURL *url.URL, cred config.Ac
 	// alone would silently share one transport (and one HTTP/2 connection)
 	// across distinct token-only accounts.
 	acctKey := accountIdentity(cred)
-	if proxyKey == "" && acctKey == "" {
+	if !useNodeTLS && proxyKey == "" && acctKey == "" {
 		return f.client
 	}
 	// Key on stable account identity only: the token rotates during refresh
 	// while the UID stays constant, so putting a token fingerprint in the key
 	// would mint a new Transport per refresh, drop reusable HTTP/2 connections
 	// and churn the LRU cache.
-	key := instance + "|" + proxyKey + "|" + acctKey
+	tlsMode := "std"
+	if useNodeTLS {
+		tlsMode = "nodetls"
+	}
+	key := instance + "|" + proxyKey + "|" + acctKey + "|" + tlsMode
 	now := time.Now()
 
 	f.scopedClientsMu.Lock()
@@ -1075,12 +1096,36 @@ func (f *Forwarder) clientFor(instance string, proxyURL *url.URL, cred config.Ac
 			delete(f.scopedClients, oldestKey)
 		}
 	}
-	client := f.newScopedClient(proxyURL)
+	client := f.newScopedClient(proxyURL, useNodeTLS)
 	f.scopedClients[key] = &scopedClientEntry{client: client, lastUsed: now}
 	return client
 }
 
-func (f *Forwarder) newScopedClient(proxyURL *url.URL) *http.Client {
+func (f *Forwarder) newScopedClient(proxyURL *url.URL, useNodeTLS bool) *http.Client {
+	var baseTLS *tls.Config
+	if baseTr, ok := f.client.Transport.(*http.Transport); ok && baseTr.TLSClientConfig != nil {
+		baseTLS = baseTr.TLSClientConfig.Clone()
+	}
+	if useNodeTLS {
+		proxyDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		tr := workbuddy.NewNodeTLSTransport(workbuddy.NodeTLSTransportOptions{
+			ProxyURL:   proxyURL,
+			DirectDial: f.dialContext,
+			ProxyDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return netproxy.DialProxySafe(ctx, proxyDialer, network, addr)
+			},
+			BaseTLSConfig:         baseTLS,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			ResponseHeaderTimeout: f.timeout,
+		})
+		return &http.Client{
+			Transport:     tr,
+			CheckRedirect: f.client.CheckRedirect,
+		}
+	}
 	proxyFn := http.ProxyFromEnvironment
 	if proxyURL != nil {
 		fixed := *proxyURL
@@ -1095,9 +1140,7 @@ func (f *Forwarder) newScopedClient(proxyURL *url.URL) *http.Client {
 		ForceAttemptHTTP2:     true,
 		ResponseHeaderTimeout: f.timeout,
 		DialContext:           f.dialContext,
-	}
-	if baseTr, ok := f.client.Transport.(*http.Transport); ok && baseTr.TLSClientConfig != nil {
-		tr.TLSClientConfig = baseTr.TLSClientConfig.Clone()
+		TLSClientConfig:       baseTLS,
 	}
 	return &http.Client{
 		Transport:     tr,
@@ -1120,12 +1163,23 @@ func (f *Forwarder) sendAccountRequest(
 	if proxyURL != nil {
 		reqCtx = netproxy.WithURL(reqCtx, proxyURL)
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create upstream account request: %w", err)
 	}
-	f.applyUpstreamHeaders(req, r, in, target, cred, crossProtocol)
-	return f.clientFor(target.Instance, proxyURL, cred).Do(req)
+	trace := f.applyUpstreamHeaders(req, r, in, target, cred, crossProtocol)
+	if target.DeviceTokenHeaders {
+		if strings.HasSuffix(req.URL.Path, "/chat/completions") {
+			payload = alignWorkBuddyChatPayload(payload, cred.UID, trace)
+		}
+		workbuddy.NormalizeWireHeaderCase(req.Header)
+	}
+	req.Body = io.NopCloser(bytes.NewReader(payload))
+	req.ContentLength = int64(len(payload))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}
+	return f.clientFor(target.Instance, proxyURL, cred, target.DeviceTokenHeaders).Do(req)
 }
 
 func (f *Forwarder) selectAccounts(
@@ -1325,6 +1379,13 @@ func stripClientFingerprintHeaders(h http.Header) {
 	}
 }
 
+type conversationTrace struct {
+	seed      string
+	convID    string
+	convReqID string
+	traceID   string
+}
+
 // applyUpstreamHeaders populates an outbound upstream request's headers for
 // both direct forwarding and cross-protocol / stream-aggregated forwarding.
 func (f *Forwarder) applyUpstreamHeaders(
@@ -1334,7 +1395,8 @@ func (f *Forwarder) applyUpstreamHeaders(
 	target router.Target,
 	cred config.AccountCredential,
 	crossProtocol bool,
-) {
+) conversationTrace {
+	var trace conversationTrace
 	copyRequestHeaders(req.Header, r.Header)
 	if crossProtocol {
 		// Strip protocol-specific headers that belong only to the ingress protocol.
@@ -1386,17 +1448,24 @@ func (f *Forwarder) applyUpstreamHeaders(
 		} else {
 			req.Header.Del("X-Domain")
 		}
-		if id := strings.TrimSpace(cred.DeviceID); id != "" {
-			req.Header.Set("X-Device-Id", id)
-			req.Header.Set("X-Channel-Device-Id", id)
-		} else {
-			req.Header.Del("X-Device-Id")
-			req.Header.Del("X-Channel-Device-Id")
-		}
-		if name := strings.TrimSpace(cred.DeviceName); name != "" {
-			req.Header.Set("X-Device-Name", workbuddy.EncodeDeviceNameHeader(name))
-		} else {
-			req.Header.Del("X-Device-Name")
+		if !target.DeviceTokenHeaders {
+			// Generic multi-account upstreams forward per-account device
+			// identity headers. WorkBuddy 5.13.x chat never sends X-Device-Id /
+			// X-Channel-Device-Id / X-Device-Name (it sends X-Device-Token
+			// instead; sending random DESKTOP-* names alongside a real
+			// X-Device-Token creates a direct fingerprint contradiction).
+			if id := strings.TrimSpace(cred.DeviceID); id != "" {
+				req.Header.Set("X-Device-Id", id)
+				req.Header.Set("X-Channel-Device-Id", id)
+			} else {
+				req.Header.Del("X-Device-Id")
+				req.Header.Del("X-Channel-Device-Id")
+			}
+			if name := strings.TrimSpace(cred.DeviceName); name != "" {
+				req.Header.Set("X-Device-Name", workbuddy.EncodeDeviceNameHeader(name))
+			} else {
+				req.Header.Del("X-Device-Name")
+			}
 		}
 	}
 	if target.ConversationHeaders {
@@ -1408,12 +1477,110 @@ func (f *Forwarder) applyUpstreamHeaders(
 		if seed == "" {
 			seed = "req:" + in.RequestID
 		}
-		req.Header.Set("X-Conversation-ID", deterministicUUIDv4("conv:"+seed))
-		req.Header.Set("X-Conversation-Request-ID", newUUIDv4())
-		req.Header.Set("X-Conversation-Message-ID", newUUIDv4())
-		reqID := newUUIDv4()
-		req.Header.Set("X-Request-ID", reqID)
-		req.Header.Set("X-Root-Request-ID", reqID)
+		convID := deterministicUUIDv7("conv:" + seed)
+		convReqID := randomHex(16)
+		msgID := randomHex(16)
+		rootReqID := deterministicHex("root:"+seed, 16)
+		traceID := deterministicHex("trace:"+seed, 16)
+		parentSpanID := deterministicHex("parent:"+seed, 8)
+		spanID := randomHex(8)
+		trace = conversationTrace{
+			seed:      seed,
+			convID:    convID,
+			convReqID: convReqID,
+			traceID:   traceID,
+		}
+
+		req.Header.Set("X-Conversation-ID", convID)
+		req.Header.Set("X-Conversation-Request-ID", convReqID)
+		req.Header.Set("X-Conversation-Message-ID", msgID)
+		req.Header.Set("X-Request-ID", msgID)
+		req.Header.Set("X-Root-Request-ID", rootReqID)
+		req.Header.Set("X-Trace-ID", traceID)
+		req.Header.Set("X-B3-TraceId", traceID)
+		req.Header.Set("X-B3-SpanId", spanID)
+		req.Header.Set("X-B3-ParentSpanId", parentSpanID)
+		req.Header.Set("X-B3-Sampled", "1")
+		req.Header.Set("b3", traceID+"-"+spanID+"-1-"+parentSpanID)
+		req.Header.Set("traceparent", "00-"+traceID+"-"+spanID+"-01")
+		req.Header.Set("baggage", "buddyId=,buddyName="+
+			",workbuddy.prompt_request_id="+traceID+
+			",workbuddy.client_send_time="+strconv.FormatInt(time.Now().UnixMilli(), 10)+
+			",codebuddy.session_id="+convID+
+			",workbuddy.client_platform=pc"+
+			",codebuddy.conversation_request_id="+convReqID+
+			",x-agent-intent=craft")
+	}
+	if target.DeviceTokenHeaders {
+		// Always strip caller-supplied risk-control or conflicting device
+		// headers so spoofed or third-party headers never reach upstream.
+		req.Header.Del("X-Device-Token")
+		req.Header.Del("X-Device-Token-Error")
+		req.Header.Del("X-Device-Id")
+		req.Header.Del("X-Channel-Device-Id")
+		req.Header.Del("X-Device-Name")
+		req.Header.Del("X-Machine-ID")
+		req.Header.Del("X-Session-ID")
+		req.Header.Del("X-Requested-With")
+		req.Header.Del("X-Codebuddy-Request")
+
+		// Always send X-Domain on WorkBuddy requests, falling back to the
+		// upstream target host (www.workbuddy.cn) if the stored auth lacked one.
+		if strings.TrimSpace(req.Header.Get("X-Domain")) == "" {
+			if host := strings.TrimSpace(req.URL.Hostname()); host != "" {
+				req.Header.Set("X-Domain", host)
+			}
+		}
+
+		// CN 5.13.2 personal accounts send X-Private-Data: false; enterprise
+		// accounts send true.
+		if cred.EnterpriseID != "" {
+			req.Header.Set("X-Private-Data", "true")
+		} else {
+			req.Header.Set("X-Private-Data", "false")
+		}
+		// CN 5.13.2 chat sends X-Auth-Method and X-Userinfo for logged-in accounts.
+		if cred.UID != "" {
+			req.Header.Set("X-Auth-Method", "bearer")
+			userinfo := map[string]string{
+				"uin":          cred.UID,
+				"token_source": "bearer",
+			}
+			if cred.EnterpriseID != "" {
+				userinfo["owner_uin"] = cred.EnterpriseID
+			}
+			raw, err := json.Marshal(userinfo)
+			if err != nil {
+				f.log.Error("marshal workbuddy userinfo failed",
+					"request_id", in.RequestID,
+					"method", req.Method,
+					"path", req.URL.Path,
+					"uid", cred.UID,
+					"err", err,
+				)
+			} else {
+				req.Header.Set("X-Userinfo", base64.StdEncoding.EncodeToString(raw))
+			}
+		} else {
+			req.Header.Del("X-Auth-Method")
+			req.Header.Del("X-Userinfo")
+		}
+		if box := f.deviceTokens.Load(); box != nil && *box != nil {
+			resolver := *box
+			if platform := resolver.ResolveClientPlatform(target.Instance); platform != "" {
+				req.Header.Set("X-Client-Platform", platform)
+				if platform == "macos" {
+					req.Header.Set("X-Stainless-OS", "MacOS")
+					req.Header.Set("X-Stainless-Arch", "arm64")
+				} else {
+					req.Header.Set("X-Stainless-OS", "Windows")
+					req.Header.Set("X-Stainless-Arch", "x64")
+				}
+			}
+			if tok, _ := resolver.ResolveDeviceToken(target.Instance, cred.UID, cred.DeviceTokenProfile); tok != "" {
+				req.Header.Set("X-Device-Token", tok)
+			}
+		}
 	}
 	if target.SessionHeader != "" {
 		value, err := sessionHeaderValue(r, in, target)
@@ -1428,28 +1595,190 @@ func (f *Forwarder) applyUpstreamHeaders(
 		}
 		req.Header.Set(target.SessionHeader, value)
 	}
+	return trace
+}
+
+// alignWorkBuddyChatPayload fills in WorkBuddy desktop 5.13.2's standard chat
+// body fields (cache_retention, reasoning_summary when reasoning is requested,
+// extra_vars.harnessMetadata, prompt_cache_key, and per-turn
+// conversationRequestId / traceId markers) without overwriting caller-provided
+// keys.
+func alignWorkBuddyChatPayload(payload []byte, uid string, trace conversationTrace) []byte {
+	if len(payload) == 0 {
+		return payload
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return payload
+	}
+	if _, has := obj["cache_retention"]; !has {
+		obj["cache_retention"] = "long"
+	}
+	if _, has := obj["reasoning_summary"]; !has && workBuddyReasoningRequested(obj) {
+		obj["reasoning_summary"] = "auto"
+	}
+	if _, has := obj["prompt_cache_key"]; !has && trace.seed != "" {
+		cacheSeed := "wb-cache:" + strings.TrimSpace(uid) + ":" + trace.seed
+		obj["prompt_cache_key"] = deterministicUUIDv4(cacheSeed)
+	}
+	if _, has := obj["extra_vars"]; !has {
+		ctxWinSeed := trace.seed
+		if ctxWinSeed == "" {
+			ctxWinSeed = trace.convReqID
+		}
+		metaRaw, err := json.Marshal(struct {
+			SchemaVersion   int    `json:"schemaVersion"`
+			HarnessVersion  string `json:"harnessVersion"`
+			StepIndex       int    `json:"stepIndex"`
+			ContextWindowID string `json:"contextWindowId"`
+			Agent           struct {
+				Depth int `json:"depth"`
+			} `json:"agent"`
+		}{
+			SchemaVersion:   1,
+			HarnessVersion:  preset.WorkBuddyCLIVersion,
+			StepIndex:       0,
+			ContextWindowID: deterministicUUIDv7("ctxwin:" + ctxWinSeed),
+		})
+		if err == nil {
+			obj["extra_vars"] = map[string]any{
+				"harnessMetadata": string(metaRaw),
+				"initiator":       workBuddyTrailingInitiator(obj),
+				"interactionType": "prompt",
+			}
+		}
+	}
+	if msgs, ok := obj["messages"].([]any); ok && len(msgs) > 0 {
+		if trace.traceID != "" {
+			for i, raw := range msgs {
+				m, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := m["role"].(string)
+				switch strings.ToLower(strings.TrimSpace(role)) {
+				case "assistant", "tool":
+					if v, _ := m["traceId"].(string); v == "" {
+						m["traceId"] = trace.traceID
+					}
+					if strings.EqualFold(strings.TrimSpace(role), "tool") {
+						if v, _ := m["agent"].(string); v == "" {
+							m["agent"] = "cli"
+						}
+					}
+					msgs[i] = m
+				}
+			}
+		}
+		if trace.convReqID != "" {
+			for i := len(msgs) - 1; i >= 0; i-- {
+				m, ok := msgs[i].(map[string]any)
+				if !ok {
+					continue
+				}
+				if role, _ := m["role"].(string); strings.EqualFold(strings.TrimSpace(role), "user") {
+					if v, _ := m["conversationRequestId"].(string); v == "" {
+						m["conversationRequestId"] = trace.convReqID
+						m["startsNewUserRequest"] = true
+						if a, _ := m["agent"].(string); a == "" {
+							m["agent"] = "cli"
+						}
+						msgs[i] = m
+					}
+					break
+				}
+			}
+		}
+		obj["messages"] = msgs
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return payload
+	}
+	return out
+}
+
+func workBuddyReasoningRequested(obj map[string]any) bool {
+	for _, k := range []string{"reasoning_effort", "reasoningEffort"} {
+		if _, ok := obj[k].(string); ok {
+			return true
+		}
+	}
+	if r, ok := obj["reasoning"].(map[string]any); ok {
+		if _, ok := r["effort"].(string); ok {
+			return true
+		}
+	}
+	if th, ok := obj["thinking"].(map[string]any); ok {
+		if typ, _ := th["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "enabled") {
+			return true
+		}
+	}
+	return false
+}
+
+func workBuddyTrailingInitiator(obj map[string]any) string {
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return "user"
+	}
+	last, ok := msgs[len(msgs)-1].(map[string]any)
+	if !ok {
+		return "user"
+	}
+	if role, _ := last["role"].(string); strings.EqualFold(strings.TrimSpace(role), "user") {
+		return "user"
+	}
+	return "agent"
 }
 
 func deterministicUUIDv4(seed string) string {
 	sum := sha256.Sum256([]byte(seed))
-	return formatUUIDv4(sum[:16])
-}
-
-func newUUIDv4() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		sum := sha256.Sum256([]byte(strconv.FormatInt(time.Now().UnixNano(), 10)))
-		return formatUUIDv4(sum[:16])
-	}
-	return formatUUIDv4(b[:])
-}
-
-func formatUUIDv4(raw []byte) string {
-	var b [16]byte
-	copy(b[:], raw)
+	copy(b[:], sum[:16])
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func deterministicUUIDv7(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	// Use a deterministic timestamp anchored in the recent epoch (2026+) derived
+	// from the seed so repeated turns of the same conversation share one valid
+	// UUIDv7 (matching WorkBuddy 5.13.x's 019.../01a... time-ordered IDs).
+	const baseMS uint64 = 1798000000000
+	offset := uint64(sum[16])<<16 | uint64(sum[17])<<8 | uint64(sum[18])
+	ts := baseMS + offset
+	b[0] = byte(ts >> 40)
+	b[1] = byte(ts >> 32)
+	b[2] = byte(ts >> 24)
+	b[3] = byte(ts >> 16)
+	b[4] = byte(ts >> 8)
+	b[5] = byte(ts)
+	b[6] = (b[6] & 0x0f) | 0x70
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func deterministicHex(seed string, nBytes int) string {
+	sum := sha256.Sum256([]byte(seed))
+	if nBytes > len(sum) {
+		nBytes = len(sum)
+	}
+	return hex.EncodeToString(sum[:nBytes])
+}
+
+func randomHex(nBytes int) string {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		sum := sha256.Sum256([]byte(strconv.FormatInt(time.Now().UnixNano(), 10)))
+		copy(buf, sum[:])
+	}
+	return hex.EncodeToString(buf)
 }
 
 func copyRequestHeaders(dst, src http.Header) {

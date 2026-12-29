@@ -75,6 +75,9 @@ type Target struct {
 	// ConversationHeaders injects stable per-conversation and per-request
 	// trace headers expected by desktop gateways such as WorkBuddy.
 	ConversationHeaders bool
+	// DeviceTokenHeaders enables X-Device-Token injection and conflicting
+	// device-header stripping on outbound requests.
+	DeviceTokenHeaders bool
 }
 
 // ModelInfo is one model visible on a protocol endpoint together with the
@@ -256,6 +259,7 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 					Headers:             maps.Clone(inst.Headers),
 					StripClientHeaders:  inst.StripClientHeaders,
 					ConversationHeaders: inst.ConversationHeaders,
+					DeviceTokenHeaders:  inst.DeviceTokenHeaders,
 				})
 				if models[ingressProto] == nil {
 					models[ingressProto] = map[string]struct{}{}

@@ -34,6 +34,10 @@ export interface WorkBuddyAccountView {
   expires_at?: string;
   refresh_expires_at?: string;
   device_id?: string;
+  device_token_profile?: string;
+  device_token_ready?: boolean;
+  device_token_stale?: boolean;
+  device_token_source?: string;
   proxy_url?: string;
   proxy_has_auth?: boolean;
   session_dead?: boolean;
@@ -59,11 +63,105 @@ export interface WorkBuddyLoginView {
   proxy_has_auth?: boolean;
 }
 
+/** WorkBuddy X-Device-Token 脱敏配置 */
+export interface WorkBuddyDeviceTokenConfigView {
+  sdk_enabled: boolean;
+  sdk_interval_secs: number;
+  client_platform?: string;
+  effective_platform: string;
+  feeder_url?: string;
+  feeder_has_key: boolean;
+  feeder_default_profile?: string;
+  feeder_interval_secs: number;
+  allow_private_feeder: boolean;
+  has_push_token: boolean;
+}
+
+/** 后台令牌供给器（内置 SDK 或 HTTP Feeder）运行状态 */
+export interface WorkBuddyDeviceTokenRunnerStatus {
+  enabled: boolean;
+  running?: boolean;
+  last_attempt_at?: string;
+  last_success_at?: string;
+  next_attempt_at?: string;
+  last_error?: string;
+}
+
+/** 已下载托管的官方 Turing SDK 元信息 */
+export interface WorkBuddyManagedSDKInfo {
+  installed: boolean;
+  platform?: string;
+  workbuddy_version?: string;
+  node_version?: string;
+  variant?: string;
+  installed_at?: string;
+  uses_wine?: boolean;
+  pump_compiled?: boolean;
+}
+
+/** 官方 SDK 下载与初始化状态 */
+export interface WorkBuddyBootstrapStatusView {
+  state:
+    | 'idle'
+    | 'downloading_sdk'
+    | 'extracting_sdk'
+    | 'downloading_node'
+    | 'initializing'
+    | 'ready'
+    | 'error';
+  message?: string;
+  error?: string;
+  updated_at?: string;
+  supported: boolean;
+  host_os: string;
+  host_arch: string;
+  missing_deps?: string[];
+  managed_sdk?: WorkBuddyManagedSDKInfo;
+}
+
+/** 单账号 X-Device-Token 脱敏状态 */
+export interface WorkBuddyAccountDeviceTokenStatus {
+  uid: string;
+  profile?: string;
+  ready: boolean;
+  stale?: boolean;
+  source: string;
+  isolated?: boolean;
+  token_prefix?: string;
+  token_len?: number;
+  updated_at?: string;
+  expires_at?: string;
+}
+
+/** 实例级 X-Device-Token 脱敏状态 */
+export interface WorkBuddyDeviceTokenStatusView {
+  mode: string;
+  source: string;
+  ready: boolean;
+  stale?: boolean;
+  token_prefix?: string;
+  token_len?: number;
+  updated_at?: string;
+  expires_at?: string;
+  pushed_accounts: number;
+  config: WorkBuddyDeviceTokenConfigView;
+  sdk?: WorkBuddyDeviceTokenRunnerStatus;
+  feeder?: WorkBuddyDeviceTokenRunnerStatus;
+  bootstrap: WorkBuddyBootstrapStatusView;
+  accounts?: WorkBuddyAccountDeviceTokenStatus[];
+}
+
+/** PUT /workbuddy/device-token/config 响应（仅在生成新推票密钥时返回一次明文） */
+export interface WorkBuddyDeviceTokenConfigResponse extends WorkBuddyDeviceTokenStatusView {
+  generated_push_token?: string;
+}
+
 /** workbuddy 预设接入点的登录状态 */
 export interface WorkBuddyAuthView {
   status: 'idle' | 'pending' | 'authenticated' | 'expired' | 'error';
   accounts: WorkBuddyAccountView[];
   logins?: WorkBuddyLoginView[];
+  device_token?: WorkBuddyDeviceTokenStatusView;
   error?: string;
 }
 

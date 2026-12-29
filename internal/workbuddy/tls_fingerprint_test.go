@@ -285,7 +285,10 @@ func TestNodeTLSTransportHTTPConnectProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseTr := upstream.Client().Transport.(*http.Transport)
+	baseTr, ok := upstream.Client().Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("upstream TLS server transport is not *http.Transport")
+	}
 	tr := NewNodeTLSTransport(NodeTLSTransportOptions{
 		ProxyURL:      proxyURL,
 		BaseTLSConfig: baseTr.TLSClientConfig,
@@ -416,7 +419,10 @@ func TestNodeTLSTransportSOCKS5Proxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseTr := upstream.Client().Transport.(*http.Transport)
+	baseTr, ok := upstream.Client().Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("upstream TLS server transport is not *http.Transport")
+	}
 	tr := NewNodeTLSTransport(NodeTLSTransportOptions{
 		ProxyURL:      proxyURL,
 		BaseTLSConfig: baseTr.TLSClientConfig,

@@ -658,7 +658,7 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 	default:
 		view.Status = "idle"
 	}
-	view.DeviceToken = s.workBuddyDeviceTokenStatus(rec)
+	view.DeviceToken = s.workBuddyDeviceTokenStatusFor(rec, accounts)
 	return view
 }
 

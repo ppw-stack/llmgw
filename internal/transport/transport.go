@@ -1599,7 +1599,9 @@ func alignWorkBuddyChatPayload(payload []byte, uid string, trace conversationTra
 		return payload
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(payload, &obj); err != nil || obj == nil {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil || obj == nil {
 		return payload
 	}
 	if _, has := obj["cache_retention"]; !has {

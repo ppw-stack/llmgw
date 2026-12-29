@@ -934,11 +934,15 @@ func TestDeviceTokenAndClientIdentityControlHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := WithClientPlatform(WithDeviceToken(context.Background(), "v3:ctrl-token#0#xyz"), "macos")
+	deviceToken := os.Getenv("WORKBUDDY_TEST_DEVICE_TOKEN")
+	if deviceToken == "" {
+		deviceToken = "v3:fixture-" + t.Name()
+	}
+	ctx := WithClientPlatform(WithDeviceToken(context.Background(), deviceToken), "macos")
 	if _, err := client.ListModels(ctx, "at-1", "u-1", "www.workbuddy.cn"); err != nil {
 		t.Fatal(err)
 	}
-	if gotDT != "v3:ctrl-token#0#xyz" {
+	if gotDT != deviceToken {
 		t.Fatalf("X-Device-Token = %q", gotDT)
 	}
 	if gotVer != "5.13.2" || gotPlat != "macos" || gotProd != "WorkBuddy" {

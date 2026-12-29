@@ -358,7 +358,7 @@ func (m *DeviceTokenManager) Bootstrap(ctx context.Context, force bool) (*Manage
 	pumpPath := filepath.Join(root, "pump.node")
 	pumpCompiled := false
 	isWinBinary := m.hostOS == "windows"
-	if compiled := compileDeviceTokenPumpTo(tmpDir, pumpPath, m.hostOS, m.hostArch, isWinBinary); compiled != "" {
+	if compiled := compileDeviceTokenPumpTo(ctx, tmpDir, pumpPath, m.hostOS, m.hostArch, isWinBinary); compiled != "" {
 		pumpCompiled = true
 	} else if m.hostOS == "darwin" {
 		err = errors.New("编译 macOS CFRunLoop 辅助模块失败，请确认本机 clang 可用")
@@ -473,7 +473,7 @@ func (m *DeviceTokenManager) fetchNodeExpectedSHA256(ctx context.Context, archiv
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("Node SHASUMS256.txt returned HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("node SHASUMS256.txt returned HTTP %d", resp.StatusCode)
 	}
 	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 1<<20))
 	for scanner.Scan() {

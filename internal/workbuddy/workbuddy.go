@@ -1343,32 +1343,38 @@ func (c *Client) StartAuthWithFingerprint(ctx context.Context, fp Fingerprint) (
 	if err != nil {
 		return nil, err
 	}
-	state.AuthURL = decorateAuthURL(authURL, fp.DeviceNonce)
+	decorated, err := decorateAuthURL(authURL, fp.DeviceNonce)
+	if err != nil {
+		return nil, err
+	}
+	state.AuthURL = decorated
 	return &state, nil
 }
 
 // decorateAuthURL appends the official WorkBuddy desktop 5.13.2 browser login
 // query parameters (version, loginSessionId, and ww_device_nonce when present)
 // while preserving any query parameters already returned by the server.
-func decorateAuthURL(rawURL, deviceNonce string) string {
+func decorateAuthURL(rawURL, deviceNonce string) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return rawURL
+		return rawURL, fmt.Errorf("parse auth URL: %w", err)
 	}
 	q := u.Query()
 	if q.Get("version") == "" {
 		q.Set("version", preset.WorkBuddyClientVersion)
 	}
 	if q.Get("loginSessionId") == "" {
-		if sessionID, uuidErr := newUUIDv4(); uuidErr == nil {
-			q.Set("loginSessionId", sessionID)
+		sessionID, uuidErr := newUUIDv4()
+		if uuidErr != nil {
+			return "", fmt.Errorf("generate login session id: %w", uuidErr)
 		}
+		q.Set("loginSessionId", sessionID)
 	}
 	if deviceNonce != "" {
 		q.Set("ww_device_nonce", deviceNonce)
 	}
 	u.RawQuery = q.Encode()
-	return u.String()
+	return u.String(), nil
 }
 
 func newUUIDv4() (string, error) {

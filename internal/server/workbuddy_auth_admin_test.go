@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1109,15 +1110,28 @@ func TestWorkBuddyDeviceTokenAdminEndpointsAndLoginHeader(t *testing.T) {
 	}
 	base := fmt.Sprintf("%s/admin/api/instances/%d/workbuddy", gw.URL, rec.ID)
 
+	feederKey := os.Getenv("WORKBUDDY_TEST_FEEDER_KEY")
+	if feederKey == "" {
+		feederKey = "fixture-feeder-key-" + t.Name()
+	}
+	rawTok := os.Getenv("WORKBUDDY_TEST_DEVICE_TOKEN")
+	if rawTok == "" {
+		rawTok = "v3:fixture-" + t.Name()
+	}
+	accountTok := os.Getenv("WORKBUDDY_TEST_DEVICE_TOKEN_ACCOUNT")
+	if accountTok == "" {
+		accountTok = "v3:fixture-account-" + t.Name()
+	}
+
 	// 1. Save encrypted config (Feeder API key must never be echoed back).
 	resp := adminRequest(t, http.MethodPut, base+"/device-token/config",
-		`{"sdk_enabled":false,"client_platform":"macos","feeder_url":"https://feeder.example.com","feeder_api_key":"top-secret-feeder-key","feeder_interval_secs":90,"allow_private_feeder":false}`)
+		fmt.Sprintf(`{"sdk_enabled":false,"client_platform":"macos","feeder_url":"https://feeder.example.com","feeder_api_key":%q,"feeder_interval_secs":90,"allow_private_feeder":false}`, feederKey))
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("put config = %d %s", resp.StatusCode, body)
 	}
-	if strings.Contains(string(body), "top-secret-feeder-key") {
+	if strings.Contains(string(body), feederKey) {
 		t.Fatalf("config response leaked feeder_api_key: %s", body)
 	}
 	var stView workbuddy.DeviceTokenStatusView
@@ -1133,12 +1147,11 @@ func TestWorkBuddyDeviceTokenAdminEndpointsAndLoginHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if storedRec.EncryptedWorkBuddyDeviceToken == "" || strings.Contains(storedRec.EncryptedWorkBuddyDeviceToken, "top-secret-feeder-key") {
+	if storedRec.EncryptedWorkBuddyDeviceToken == "" || strings.Contains(storedRec.EncryptedWorkBuddyDeviceToken, feederKey) {
 		t.Fatalf("device token config not encrypted at rest: %q", storedRec.EncryptedWorkBuddyDeviceToken)
 	}
 
 	// 2. Push global X-Device-Token and verify redacted response.
-	rawTok := "v3:admin-pushed-global-token#0#abcdef"
 	resp = adminRequest(t, http.MethodPut, base+"/device-token",
 		fmt.Sprintf(`{"token":%q,"ttl_seconds":600}`, rawTok))
 	body, _ = io.ReadAll(resp.Body)
@@ -1182,13 +1195,13 @@ func TestWorkBuddyDeviceTokenAdminEndpointsAndLoginHeader(t *testing.T) {
 		t.Fatalf("set profile = %d %s", resp.StatusCode, body)
 	}
 	resp = adminRequest(t, http.MethodPut, base+"/accounts/"+uid+"/device-token",
-		`{"token":"v3:per-account-secret#0#999","ttl_seconds":600}`)
+		fmt.Sprintf(`{"token":%q,"ttl_seconds":600}`, accountTok))
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("push account token = %d %s", resp.StatusCode, body)
 	}
-	if tok, src := srv.deviceTokens.ResolveDeviceToken("wb", uid, "prof-1"); tok != "v3:per-account-secret#0#999" || src != "push_account" {
+	if tok, src := srv.deviceTokens.ResolveDeviceToken("wb", uid, "prof-1"); tok != accountTok || src != "push_account" {
 		t.Fatalf("resolve per-account = (%q, %q)", tok, src)
 	}
 

@@ -366,7 +366,7 @@ func (m *DeviceTokenManager) execManagedSDK(ctx context.Context, req sdkExecRequ
 		if stderrFile != nil {
 			_ = stderrFile.Close()
 		}
-		return "", fmt.Errorf("Turing SDK subprocess timed out: %w", ctx.Err())
+		return "", fmt.Errorf("managed SDK subprocess timed out: %w", ctx.Err())
 	}
 	if stderrFile != nil {
 		_ = stderrFile.Close()
@@ -376,7 +376,7 @@ func (m *DeviceTokenManager) execManagedSDK(ctx context.Context, req sdkExecRequ
 		if parsed.OK {
 			if req.mode == "probe" {
 				if !parsed.Supported {
-					return "", errors.New("Turing SDK probe reported unsupported")
+					return "", errors.New("managed SDK probe reported unsupported")
 				}
 				return "ok", nil
 			}
@@ -390,11 +390,11 @@ func (m *DeviceTokenManager) execManagedSDK(ctx context.Context, req sdkExecRequ
 		stderrBytes, _ := os.ReadFile(stderrPath)
 		errMsg := conciseErrorText(string(stderrBytes), 200)
 		if errMsg != "" {
-			return "", fmt.Errorf("Turing SDK exited with error: %s", errMsg)
+			return "", fmt.Errorf("managed SDK exited with error: %s", errMsg)
 		}
-		return "", fmt.Errorf("Turing SDK exited with error: %w", waitErr)
+		return "", fmt.Errorf("managed SDK exited with error: %w", waitErr)
 	}
-	return "", errors.New("Turing SDK produced no output")
+	return "", errors.New("managed SDK produced no output")
 }
 
 func readSDKRunnerOutput(outPath string) (*sdkRunnerOutput, bool) {

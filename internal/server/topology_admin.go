@@ -1448,7 +1448,7 @@ func (s *Server) reloadTopology() error {
 	cfg.Instances = instances
 	cfg.Models = models
 	if err := s.router.Reload(&cfg); err != nil {
-		return err
+		return fmt.Errorf("reload router topology: %w", err)
 	}
 	s.syncWorkBuddyDeviceTokens()
 	return nil

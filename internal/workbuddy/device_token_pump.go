@@ -1,6 +1,7 @@
 package workbuddy
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,7 +118,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 // compileDeviceTokenPumpTo compiles the platform run-loop pump addon into
 // outPath. Returns outPath on success, or "" when no compiler is available
 // (on Windows/Wine the pump is optional; on macOS clang is required).
-func compileDeviceTokenPumpTo(tmpDir, outPath, hostOS, hostArch string, isWinBinary bool) string {
+func compileDeviceTokenPumpTo(ctx context.Context, tmpDir, outPath, hostOS, hostArch string, isWinBinary bool) string {
 	srcName := "cfpump.c"
 	src := deviceTokenCFPumpSource
 	if isWinBinary {
@@ -164,7 +165,7 @@ func compileDeviceTokenPumpTo(tmpDir, outPath, hostOS, hostArch string, isWinBin
 		if _, err := exec.LookPath(a.bin); err != nil {
 			continue
 		}
-		cmd := exec.Command(a.bin, a.args...)
+		cmd := exec.CommandContext(ctx, a.bin, a.args...)
 		if err := cmd.Run(); err != nil {
 			continue
 		}

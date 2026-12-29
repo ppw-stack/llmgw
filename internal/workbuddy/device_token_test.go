@@ -119,7 +119,10 @@ func TestDeviceTokenResolutionPriorityAndStrictIsolation(t *testing.T) {
 		{Account: Account{UID: "uid-1"}},
 		{Account: Account{UID: "uid-isolated"}, DeviceTokenProfile: "prof-a"},
 	})
-	rawJSON, _ := json.Marshal(view)
+	rawJSON, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal status view: %v", err)
+	}
 	for _, secret := range []string{"v3:sdk-default", "v3:push-global", "v3:push-acct", "v3:feeder-prof-a"} {
 		if strings.Contains(string(rawJSON), secret) {
 			t.Fatalf("Status view leaked raw token %q", secret)
@@ -265,12 +268,14 @@ func TestSDKBootstrapDownloadVerifyAndExtract(t *testing.T) {
 			if badHost.Load() {
 				dlURL = "https://evil.example/WorkBuddy.zip"
 			}
-			_ = json.NewEncoder(w).Encode(workBuddyUpdateFeed{
+			if err := json.NewEncoder(w).Encode(workBuddyUpdateFeed{
 				Version:        "5.13.2.46730741",
 				ProductVersion: "5.13.2.46730741",
 				URL:            dlURL,
 				SHA256Hash:     zipSHA,
-			})
+			}); err != nil {
+				t.Errorf("encode update feed: %v", err)
+			}
 		case r.URL.Path == "/cdn/WorkBuddy-darwin-arm64.zip":
 			if tamperZIP.Load() {
 				_, _ = w.Write([]byte("corrupted"))

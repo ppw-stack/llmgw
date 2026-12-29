@@ -224,7 +224,7 @@ func NewNodeTLSTransport(opts NodeTLSTransportOptions) *http.Transport {
 		defer cancel()
 		if err := uconn.HandshakeContext(hsCtx); err != nil {
 			_ = rawConn.Close()
-			return nil, fmt.Errorf("WorkBuddy uTLS handshake with %s: %w", host, err)
+			return nil, fmt.Errorf("workbuddy uTLS handshake with %s: %w", host, err)
 		}
 		return uconn, nil
 	}

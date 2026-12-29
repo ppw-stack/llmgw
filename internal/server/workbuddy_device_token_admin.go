@@ -24,18 +24,18 @@ type workBuddyDeviceTokenPushInput struct {
 }
 
 type workBuddyDeviceTokenConfigInput struct {
-	SDKEnabled           bool   `json:"sdk_enabled"`
-	SDKIntervalSecs      int    `json:"sdk_interval_secs"`
-	ClientPlatform       string `json:"client_platform"`
-	FeederURL            string `json:"feeder_url"`
-	FeederAPIKey         string `json:"feeder_api_key"`
-	ClearFeederAPIKey    bool   `json:"clear_feeder_api_key"`
-	FeederDefaultProfile string `json:"feeder_default_profile"`
-	FeederIntervalSecs   int    `json:"feeder_interval_secs"`
-	AllowPrivateFeeder   bool   `json:"allow_private_feeder"`
-	PushToken            string `json:"push_token"`
-	ClearPushToken       bool   `json:"clear_push_token"`
-	GeneratePushToken    bool   `json:"generate_push_token"`
+	SDKEnabled           *bool   `json:"sdk_enabled"`
+	SDKIntervalSecs      *int    `json:"sdk_interval_secs"`
+	ClientPlatform       *string `json:"client_platform"`
+	FeederURL            *string `json:"feeder_url"`
+	FeederAPIKey         string  `json:"feeder_api_key"`
+	ClearFeederAPIKey    bool    `json:"clear_feeder_api_key"`
+	FeederDefaultProfile *string `json:"feeder_default_profile"`
+	FeederIntervalSecs   *int    `json:"feeder_interval_secs"`
+	AllowPrivateFeeder   *bool   `json:"allow_private_feeder"`
+	PushToken            string  `json:"push_token"`
+	ClearPushToken       bool    `json:"clear_push_token"`
+	GeneratePushToken    bool    `json:"generate_push_token"`
 }
 
 type workBuddyDeviceTokenConfigResponse struct {
@@ -142,10 +142,17 @@ func (s *Server) syncWorkBuddyDeviceTokenInstance(rec store.InstanceRecord) {
 }
 
 func (s *Server) workBuddyDeviceTokenStatus(rec store.InstanceRecord) *workbuddy.DeviceTokenStatusView {
+	accounts, _ := s.decryptWorkBuddyAccounts(rec)
+	return s.workBuddyDeviceTokenStatusFor(rec, accounts)
+}
+
+// workBuddyDeviceTokenStatusFor builds the status view from accounts that were
+// already decrypted by the caller, avoiding a redundant AES-GCM decrypt per
+// instance view.
+func (s *Server) workBuddyDeviceTokenStatusFor(rec store.InstanceRecord, accounts []workbuddy.StoredAuth) *workbuddy.DeviceTokenStatusView {
 	if s.deviceTokens == nil || rec.Preset != "workbuddy" {
 		return nil
 	}
-	accounts, _ := s.decryptWorkBuddyAccounts(rec)
 	st := s.deviceTokens.Status(rec.Name, accounts)
 	return &st
 }
@@ -359,28 +366,45 @@ func (s *Server) adminWorkBuddyDeviceTokenConfig(w http.ResponseWriter, r *http.
 	case strings.TrimSpace(in.PushToken) != "":
 		pushToken = strings.TrimSpace(in.PushToken)
 	}
-	if in.SDKEnabled && !s.deviceTokens.BootstrapStatus().Supported {
+	// Start from the existing config and override only the fields present in
+	// the request, so omitted fields keep their current values instead of being
+	// reset to defaults.
+	next := existing
+	if in.SDKEnabled != nil {
+		next.SDKEnabled = *in.SDKEnabled
+	}
+	if in.SDKIntervalSecs != nil {
+		next.SDKIntervalSecs = *in.SDKIntervalSecs
+	}
+	if in.ClientPlatform != nil {
+		next.ClientPlatform = *in.ClientPlatform
+	}
+	if in.FeederURL != nil {
+		next.FeederURL = *in.FeederURL
+	}
+	next.FeederAPIKey = apiKey
+	if in.FeederDefaultProfile != nil {
+		next.FeederDefaultProfile = *in.FeederDefaultProfile
+	}
+	if in.FeederIntervalSecs != nil {
+		next.FeederIntervalSecs = *in.FeederIntervalSecs
+	}
+	if in.AllowPrivateFeeder != nil {
+		next.AllowPrivateFeeder = *in.AllowPrivateFeeder
+	}
+	next.PushToken = pushToken
+	if next.SDKEnabled && !s.deviceTokens.BootstrapStatus().Supported {
 		writeAdminError(w, http.StatusBadRequest,
 			"当前宿主机平台不支持本地内置 Turing SDK（Linux/Wine 令牌会触发 12153 吊销）；请在 macOS 或 Windows 真机上运行 llmgw workbuddy-pusher 远程推送，或配置外部 HTTP Feeder")
 		return
 	}
 
-	next, err := (workbuddy.DeviceTokenConfig{
-		SDKEnabled:           in.SDKEnabled,
-		SDKIntervalSecs:      in.SDKIntervalSecs,
-		ClientPlatform:       in.ClientPlatform,
-		FeederURL:            in.FeederURL,
-		FeederAPIKey:         apiKey,
-		FeederDefaultProfile: in.FeederDefaultProfile,
-		FeederIntervalSecs:   in.FeederIntervalSecs,
-		AllowPrivateFeeder:   in.AllowPrivateFeeder,
-		PushToken:            pushToken,
-	}).NormalizeAndValidate()
+	normalized, err := next.NormalizeAndValidate()
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.saveWorkBuddyDeviceTokenConfig(*rec, next); err != nil {
+	if err := s.saveWorkBuddyDeviceTokenConfig(*rec, normalized); err != nil {
 		s.log.Error("save WorkBuddy device token config", "instance", rec.Name, "err", err)
 		writeAdminError(w, http.StatusInternalServerError, "failed to save device token configuration")
 		return

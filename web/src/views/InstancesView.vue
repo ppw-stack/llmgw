@@ -157,6 +157,8 @@ const wbDeviceTokenModal = ref<{
 const wbDeviceTokenBusy = ref<Record<number, boolean>>({});
 const wbPollTimers = new Map<number, number>();
 const wbDeviceTokenPollTimers = new Map<number, number>();
+const wbDeviceTokenPollErrors = new Map<number, number>();
+const WB_DEVICE_TOKEN_POLL_MAX_ERRORS = 5;
 
 /** 弹窗草稿连通性测试状态。 */
 const draftTesting = ref(false);
@@ -1201,6 +1203,7 @@ function stopWorkBuddyDeviceTokenPoll(id: number): void {
     window.clearTimeout(timer);
     wbDeviceTokenPollTimers.delete(id);
   }
+  wbDeviceTokenPollErrors.delete(id);
 }
 
 function isBootstrapActive(state: string | undefined): boolean {
@@ -1213,7 +1216,10 @@ function isBootstrapActive(state: string | undefined): boolean {
 }
 
 function scheduleWorkBuddyDeviceTokenPoll(id: number): void {
-  stopWorkBuddyDeviceTokenPoll(id);
+  const prevTimer = wbDeviceTokenPollTimers.get(id);
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer);
+  }
   const timer = window.setTimeout(() => {
     void pollWorkBuddyDeviceTokenStatus(id);
   }, 2000);
@@ -1223,6 +1229,7 @@ function scheduleWorkBuddyDeviceTokenPoll(id: number): void {
 async function pollWorkBuddyDeviceTokenStatus(id: number): Promise<void> {
   try {
     const dt = await api<WorkBuddyDeviceTokenStatusView>(`/instances/${id}/workbuddy/device-token`);
+    wbDeviceTokenPollErrors.delete(id);
     patchInstanceDeviceToken(id, dt);
     if (
       isBootstrapActive(dt.bootstrap.state) ||
@@ -1233,7 +1240,18 @@ async function pollWorkBuddyDeviceTokenStatus(id: number): Promise<void> {
       stopWorkBuddyDeviceTokenPoll(id);
     }
   } catch {
-    stopWorkBuddyDeviceTokenPoll(id);
+    const inst = instances.value.find((item) => item.id === id);
+    const dt = inst?.workbuddy_auth?.device_token;
+    const stillActive =
+      isBootstrapActive(dt?.bootstrap.state) ||
+      Boolean(dt?.config.sdk_enabled && !dt.ready && dt.sdk?.running);
+    const count = (wbDeviceTokenPollErrors.get(id) ?? 0) + 1;
+    if (stillActive && count < WB_DEVICE_TOKEN_POLL_MAX_ERRORS) {
+      wbDeviceTokenPollErrors.set(id, count);
+      scheduleWorkBuddyDeviceTokenPoll(id);
+    } else {
+      stopWorkBuddyDeviceTokenPoll(id);
+    }
   }
 }
 
@@ -2061,6 +2079,7 @@ onUnmounted(() => {
     window.clearTimeout(timer);
   }
   wbDeviceTokenPollTimers.clear();
+  wbDeviceTokenPollErrors.clear();
   document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>

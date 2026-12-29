@@ -1549,7 +1549,10 @@ func (f *Forwarder) applyUpstreamHeaders(
 			if cred.EnterpriseID != "" {
 				userinfo["owner_uin"] = cred.EnterpriseID
 			}
-			if raw, err := json.Marshal(userinfo); err == nil {
+			raw, err := json.Marshal(userinfo)
+			if err != nil {
+				f.log.Error("marshal workbuddy userinfo failed", "uid", cred.UID, "err", err)
+			} else {
 				req.Header.Set("X-Userinfo", base64.StdEncoding.EncodeToString(raw))
 			}
 		} else {

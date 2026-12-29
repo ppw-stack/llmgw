@@ -191,7 +191,12 @@ func (m *DeviceTokenManager) sdkTick(ctx context.Context) {
 
 	for _, item := range due {
 		if ctx.Err() != nil {
-			return
+			m.mu.Lock()
+			if st := m.instances[item.name]; st != nil {
+				st.sdkRun.running = false
+			}
+			m.mu.Unlock()
+			continue
 		}
 		m.refreshInstanceSDK(ctx, item)
 	}

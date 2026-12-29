@@ -127,6 +127,7 @@ func (s *Server) syncWorkBuddyDeviceTokenInstance(rec store.InstanceRecord) {
 	accounts, err := s.decryptWorkBuddyAccounts(rec)
 	if err != nil {
 		s.log.Warn("decrypt WorkBuddy accounts for device token sync", "instance", rec.Name, "err", err)
+		return
 	}
 	profiles := make(map[string]string, len(accounts))
 	for _, acct := range accounts {
@@ -142,7 +143,10 @@ func (s *Server) syncWorkBuddyDeviceTokenInstance(rec store.InstanceRecord) {
 }
 
 func (s *Server) workBuddyDeviceTokenStatus(rec store.InstanceRecord) *workbuddy.DeviceTokenStatusView {
-	accounts, _ := s.decryptWorkBuddyAccounts(rec)
+	accounts, err := s.decryptWorkBuddyAccounts(rec)
+	if err != nil {
+		s.log.Warn("decrypt WorkBuddy accounts for device token status", "instance", rec.Name, "err", err)
+	}
 	return s.workBuddyDeviceTokenStatusFor(rec, accounts)
 }
 
@@ -341,7 +345,9 @@ func (s *Server) adminWorkBuddyDeviceTokenConfig(w http.ResponseWriter, r *http.
 	}
 	existing, err := s.decryptWorkBuddyDeviceTokenConfig(*rec)
 	if err != nil {
-		s.log.Warn("decrypt existing WorkBuddy device token config", "instance", rec.Name, "err", err)
+		s.log.Error("decrypt existing WorkBuddy device token config", "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "cannot read existing device token configuration")
+		return
 	}
 	apiKey := existing.FeederAPIKey
 	if in.ClearFeederAPIKey {
@@ -439,8 +445,10 @@ func (s *Server) adminWorkBuddyDeviceTokenBootstrap(w http.ResponseWriter, r *ht
 		lock.Lock()
 		latest, lerr := s.workBuddyInstanceRecord(instanceID)
 		if lerr == nil {
-			cfg, _ := s.decryptWorkBuddyDeviceTokenConfig(*latest)
-			if !cfg.SDKEnabled {
+			cfg, derr := s.decryptWorkBuddyDeviceTokenConfig(*latest)
+			if derr != nil {
+				s.log.Warn("decrypt WorkBuddy device token config during bootstrap", "instance", latest.Name, "err", derr)
+			} else if !cfg.SDKEnabled {
 				cfg.SDKEnabled = true
 				if serr := s.saveWorkBuddyDeviceTokenConfig(*latest, cfg); serr != nil {
 					s.log.Warn("enable SDK during bootstrap failed", "instance", latest.Name, "err", serr)

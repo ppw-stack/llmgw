@@ -377,7 +377,7 @@ type AccountDeviceTokenStatus struct {
 	Profile     string `json:"profile,omitempty"`
 	Ready       bool   `json:"ready"`
 	Stale       bool   `json:"stale,omitempty"`
-	Source      string `json:"source"` // push_account / feeder_profile / sdk_profile / push_global / sdk / feeder / none
+	Source      string `json:"source"` // push_account / feeder_profile / push_global / sdk / feeder / none
 	Isolated    bool   `json:"isolated,omitempty"`
 	TokenPrefix string `json:"token_prefix,omitempty"`
 	TokenLen    int    `json:"token_len,omitempty"`
@@ -731,7 +731,6 @@ func (m *DeviceTokenManager) ResolveClientPlatform(instanceName string) string {
 //  1. Per-account memory push (uid != "")
 //  2. Per-account dedicated profile (profile != ""; strict no-fallback to global)
 //     - HTTP Feeder profile cache (when FeederURL is configured)
-//     - Built-in Wine SDK per-profile cache (when SDKEnabled on Linux/Wine)
 //  3. Instance global memory push
 //  4. Instance built-in managed SDK default slot
 //  5. Instance default HTTP Feeder slot
@@ -889,7 +888,7 @@ func (m *DeviceTokenManager) accountStatusAt(instanceName, uid, profile string, 
 		UID:      uid,
 		Profile:  SanitizeDeviceTokenKey(profile),
 		Source:   source,
-		Isolated: source == "push_account" || source == "feeder_profile" || source == "sdk_profile" || SanitizeDeviceTokenKey(profile) != "",
+		Isolated: source == "push_account" || source == "feeder_profile" || SanitizeDeviceTokenKey(profile) != "",
 	}
 	if st.Source == "" {
 		st.Source = "none"

@@ -358,10 +358,18 @@ func (m *DeviceTokenManager) Bootstrap(ctx context.Context, force bool) (*Manage
 	pumpPath := filepath.Join(root, "pump.node")
 	pumpCompiled := false
 	isWinBinary := m.hostOS == "windows"
-	if compiled := compileDeviceTokenPumpTo(ctx, tmpDir, pumpPath, m.hostOS, m.hostArch, isWinBinary); compiled != "" {
+	compiled, cerr := compileDeviceTokenPumpTo(ctx, tmpDir, pumpPath, m.hostOS, m.hostArch, isWinBinary)
+	if cerr != nil {
+		m.log.Warn("compile run-loop pump failed", "tmp_dir", tmpDir, "err", cerr)
+	}
+	if compiled != "" {
 		pumpCompiled = true
 	} else if m.hostOS == "darwin" {
-		err = errors.New("编译 macOS CFRunLoop 辅助模块失败，请确认本机 clang 可用")
+		if cerr != nil {
+			err = fmt.Errorf("编译 macOS CFRunLoop 辅助模块失败，请确认本机 clang 可用: %w", cerr)
+		} else {
+			err = errors.New("编译 macOS CFRunLoop 辅助模块失败，请确认本机 clang 可用")
+		}
 		m.setBootstrapState("error", "", err.Error(), nil)
 		return nil, err
 	} else {

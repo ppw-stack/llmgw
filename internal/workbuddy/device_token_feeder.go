@@ -74,7 +74,12 @@ func (m *DeviceTokenManager) feederTick(ctx context.Context) {
 
 	for _, item := range due {
 		if ctx.Err() != nil {
-			return
+			m.mu.Lock()
+			if st := m.instances[item.name]; st != nil {
+				st.feederRun.running = false
+			}
+			m.mu.Unlock()
+			continue
 		}
 		m.refreshInstanceFeeder(ctx, item)
 	}

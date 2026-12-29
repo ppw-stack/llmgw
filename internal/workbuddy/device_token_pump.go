@@ -2,6 +2,7 @@ package workbuddy
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,9 +117,10 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 `
 
 // compileDeviceTokenPumpTo compiles the platform run-loop pump addon into
-// outPath. Returns outPath on success, or "" when no compiler is available
-// (on Windows/Wine the pump is optional; on macOS clang is required).
-func compileDeviceTokenPumpTo(ctx context.Context, tmpDir, outPath, hostOS, hostArch string, isWinBinary bool) string {
+// outPath. Returns (outPath, nil) on success, ("", nil) when no compiler is
+// available (on Windows/Wine the pump is optional; on macOS clang is required),
+// or ("", err) when staging/compilation/output fails.
+func compileDeviceTokenPumpTo(ctx context.Context, tmpDir, outPath, hostOS, hostArch string, isWinBinary bool) (string, error) {
 	srcName := "cfpump.c"
 	src := deviceTokenCFPumpSource
 	if isWinBinary {
@@ -128,7 +130,7 @@ func compileDeviceTokenPumpTo(ctx context.Context, tmpDir, outPath, hostOS, host
 	srcPath := filepath.Join(tmpDir, srcName)
 	stageOut := filepath.Join(tmpDir, "pump.node")
 	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
-		return ""
+		return "", fmt.Errorf("write pump source in %s: %w", tmpDir, err)
 	}
 	type compilerAttempt struct {
 		bin  string
@@ -161,32 +163,41 @@ func compileDeviceTokenPumpTo(ctx context.Context, tmpDir, outPath, hostOS, host
 			args: []string{"-shared", "-O2", "-o", stageOut, srcPath},
 		})
 	}
+	var lastErr error
 	for _, a := range attempts {
 		if _, err := exec.LookPath(a.bin); err != nil {
 			continue
 		}
 		cmd := exec.CommandContext(ctx, a.bin, a.args...)
 		if err := cmd.Run(); err != nil {
+			lastErr = fmt.Errorf("compile pump with %s: %w", a.bin, err)
 			continue
 		}
 		info, err := os.Stat(stageOut)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		if err != nil {
+			lastErr = fmt.Errorf("stat compiled pump %s: %w", stageOut, err)
+			continue
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			lastErr = fmt.Errorf("compiled pump %s is not a non-empty regular file", stageOut)
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			continue
+			return "", fmt.Errorf("create pump output dir %s: %w", filepath.Dir(outPath), err)
 		}
 		if err := os.Rename(stageOut, outPath); err != nil {
 			// Fallback copy when staging dir and outPath live on different mounts.
 			data, rerr := os.ReadFile(stageOut)
 			if rerr != nil {
+				lastErr = fmt.Errorf("read compiled pump %s: %w", stageOut, rerr)
 				continue
 			}
 			if werr := os.WriteFile(outPath, data, 0o755); werr != nil {
+				lastErr = fmt.Errorf("write pump %s: %w", outPath, werr)
 				continue
 			}
 		}
-		return outPath
+		return outPath, nil
 	}
-	return ""
+	return "", lastErr
 }

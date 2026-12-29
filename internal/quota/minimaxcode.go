@@ -21,16 +21,16 @@ func (c *Client) fetchMiniMaxCode(ctx context.Context, platformURL, apiKey strin
 
 	identity, err := client.Identity(ctx, site, apiKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("minimax code identity: %w", err)
 	}
 	membership, err := client.Membership(ctx, site, apiKey, identity.RealUserID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("minimax code membership: %w", err)
 	}
 
 	plan, err := client.PlanWindows(ctx, site, apiKey, membership.OpGroupID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("minimax code plan windows: %w", err)
 	}
 	windows := make([]Window, 0, len(plan))
 	for _, w := range plan {
@@ -53,7 +53,7 @@ func (c *Client) fetchMiniMaxCode(ctx context.Context, platformURL, apiKey strin
 
 	creditsInfo, err := client.Credits(ctx, site, apiKey, identity.RealUserID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("minimax code credits: %w", err)
 	}
 	var credits *Credits
 	if creditsInfo != nil {

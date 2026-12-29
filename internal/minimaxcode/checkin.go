@@ -26,11 +26,13 @@ const (
 	checkinClaimPath  = "/minimax-cloud/api/v1/signin/claim"
 )
 
-// checkinQuery is the fixed query of the check-in calls.
-var checkinQuery = url.Values{
-	"device_platform": {"web"},
-	"is_desktop":      {"1"},
-	"desktop_version": {"0.6.12"},
+// checkinQuery returns a fresh copy of the fixed query of the check-in calls.
+func checkinQuery() url.Values {
+	return url.Values{
+		"device_platform": {"web"},
+		"is_desktop":      {"1"},
+		"desktop_version": {"0.6.12"},
+	}
 }
 
 // Global-site check-in refusals.
@@ -56,7 +58,7 @@ func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) 
 		if site.ID == "minimax-code-global" && hasCode(err, globalCheckinPaidCode) {
 			return CheckinResult{Outcome: "ineligible", Message: "国际站每日签到需要有效的付费套餐（1406011050）"}, nil
 		}
-		return CheckinResult{}, err
+		return CheckinResult{}, fmt.Errorf("minimax code check-in status: %w", err)
 	}
 	days := panel.Data.Days
 	if len(days) == 0 {
@@ -74,8 +76,8 @@ func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) 
 		return CheckinResult{}, fmt.Errorf("check-in status: malformed panel")
 	}
 	for i, d := range sorted {
-		dayNo, _ := d.DayNo.Int64()
-		if dayNo != int64(i+1) {
+		dayNo, err := d.DayNo.Int64()
+		if err != nil || dayNo != int64(i+1) {
 			return CheckinResult{}, fmt.Errorf("check-in status: malformed panel")
 		}
 	}
@@ -101,15 +103,24 @@ func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) 
 	streak := streakFrom(sorted, indexOf(sorted, *today))
 	switch today.Status {
 	case 3:
-		credit, _ := today.Points.Int64()
+		credit, err := today.Points.Int64()
+		if err != nil {
+			return CheckinResult{}, fmt.Errorf("check-in status: invalid points: %w", err)
+		}
 		return CheckinResult{Outcome: "done", Credit: credit, Streak: streak}, nil
 	case 2:
 		claim, err := c.checkinCall(ctx, site, access, userID, checkinClaimPath, map[string]any{})
 		if err != nil {
 			return CheckinResult{}, fmt.Errorf("minimax code check-in claim: %w", err)
 		}
-		result, _ := claim.Data.ClaimResult.Int64()
-		credit, _ := claim.Data.Points.Int64()
+		result, err := claim.Data.ClaimResult.Int64()
+		if err != nil {
+			return CheckinResult{}, fmt.Errorf("check-in claim: invalid claim_result: %w", err)
+		}
+		credit, err := claim.Data.Points.Int64()
+		if err != nil {
+			return CheckinResult{}, fmt.Errorf("check-in claim: invalid points: %w", err)
+		}
 		got := CheckinResult{Credit: credit, Streak: streakFrom(sorted, indexOf(sorted, *today)-1) + 1}
 		switch result {
 		case 1:
@@ -145,8 +156,8 @@ type checkinEnvelope struct {
 
 func (c *Client) checkinCall(ctx context.Context, site Site, access, userID, path string, body any) (checkinEnvelope, error) {
 	var env checkinEnvelope
-	if err := c.do(ctx, site, path, access, userID, checkinQuery, body, &env); err != nil {
-		return env, err
+	if err := c.do(ctx, site, path, access, userID, checkinQuery(), body, &env); err != nil {
+		return checkinEnvelope{}, err
 	}
 	return env, nil
 }

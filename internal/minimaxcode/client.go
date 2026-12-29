@@ -281,24 +281,39 @@ func errorsAs(err error, target **accountError) bool {
 	return false
 }
 
-// do sends one signed account request and decodes its JSON body.
+// do sends one signed account request and decodes its JSON body. When the
+// primary account host cannot be reached at all it retries once on
+// Site.AgentFallback.
 func (c *Client) do(ctx context.Context, site Site, path, access, userID string, query url.Values, body any, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := signed(site, path, access, userID, query, body, time.Now())
-	if err != nil {
-		return err
+	hosts := []string{site.Agent}
+	if site.AgentFallback != "" && site.AgentFallback != site.Agent {
+		hosts = append(hosts, site.AgentFallback)
 	}
-	resolved, err := url.Parse(c.resolve(req.URL.String()))
-	if err != nil {
-		return fmt.Errorf("parse minimax code account URL: %w", err)
-	}
-	req = req.WithContext(ctx)
-	req.URL = resolved
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return fmt.Errorf("query minimax code account API: %w", err)
+	var resp *http.Response
+	var err error
+	for i, host := range hosts {
+		attempt := site
+		attempt.Agent = host
+		req, rerr := signed(attempt, path, access, userID, query, body, time.Now())
+		if rerr != nil {
+			return rerr
+		}
+		resolved, rerr := url.Parse(c.resolve(req.URL.String()))
+		if rerr != nil {
+			return fmt.Errorf("parse minimax code account URL: %w", rerr)
+		}
+		req = req.WithContext(ctx)
+		req.URL = resolved
+		resp, err = c.httpClient().Do(req)
+		if err == nil {
+			break
+		}
+		err = fmt.Errorf("query minimax code account API: %w", err)
+		if i+1 >= len(hosts) || ctx.Err() != nil {
+			return err
+		}
 	}
 	defer resp.Body.Close()
 

@@ -670,6 +670,19 @@ func isMiniMaxCodePreset(presetID string) bool {
 	return presetID == "minimax-code" || presetID == "minimax-code-global"
 }
 
+// resolveMiniMaxCodeAutoCheckin applies the requested auto check-in toggle
+// (nil keeps the current value) and rejects it on unsupported presets.
+func resolveMiniMaxCodeAutoCheckin(input *bool, current bool, presetID string) (bool, error) {
+	enabled := current
+	if input != nil {
+		enabled = *input
+	}
+	if enabled && !isMiniMaxCodePreset(presetID) {
+		return false, errors.New("minimax_code_auto_checkin is only supported on minimax-code preset instances")
+	}
+	return enabled, nil
+}
+
 func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *adminIdentity) {
 	var in instanceInput
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
@@ -701,12 +714,9 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_travel is only supported on workbuddy preset instances")
 		return
 	}
-	mmAutoCheckin := false
-	if in.MiniMaxCodeAutoCheckin != nil {
-		mmAutoCheckin = *in.MiniMaxCodeAutoCheckin
-	}
-	if mmAutoCheckin && !isMiniMaxCodePreset(instance.Preset) {
-		writeAdminError(w, http.StatusBadRequest, "minimax_code_auto_checkin is only supported on minimax-code preset instances")
+	mmAutoCheckin, err := resolveMiniMaxCodeAutoCheckin(in.MiniMaxCodeAutoCheckin, false, instance.Preset)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -866,12 +876,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "workbuddy_auto_travel is only supported on workbuddy preset instances")
 		return
 	}
-	mmAutoCheckin := existing.MiniMaxCodeAutoCheckin
-	if in.MiniMaxCodeAutoCheckin != nil {
-		mmAutoCheckin = *in.MiniMaxCodeAutoCheckin
-	}
-	if mmAutoCheckin && !isMiniMaxCodePreset(instance.Preset) {
-		writeAdminError(w, http.StatusBadRequest, "minimax_code_auto_checkin is only supported on minimax-code preset instances")
+	mmAutoCheckin, err := resolveMiniMaxCodeAutoCheckin(in.MiniMaxCodeAutoCheckin, existing.MiniMaxCodeAutoCheckin, instance.Preset)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	// The quota credential is only replaced when the request carries one;
@@ -1007,24 +1014,25 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
 		InstanceSpec: store.InstanceSpec{
-			Name:                     instance.Name,
-			Preset:                   instance.Preset,
-			EncryptedKey:             encrypted,
-			EncryptedQuotaCredential: encryptedCredential,
-			Endpoints:                instance.Endpoints,
-			Models:                   instance.Models,
-			MaxFails:                 instance.MaxFails,
-			CooldownSecs:             instance.CooldownSecs,
-			TimeoutSecs:              instance.TimeoutSecs,
-			AllowPrivateUpstream:     instance.AllowPrivateUpstream,
-			SessionHeader:            instance.SessionHeader,
-			FailoverStatuses:         instance.FailoverStatuses,
-			EncryptedProxyURL:        encryptedProxyURL,
-			EncryptedMagpieWeb:       encryptedMagpieWeb,
-			EncryptedWorkBuddyAuth:   existing.EncryptedWorkBuddyAuth,
-			WorkBuddyAutoCheckin:     autoCheckin,
-			WorkBuddyAutoTravel:      autoTravel,
-			MiniMaxCodeAutoCheckin:   mmAutoCheckin,
+			Name:                       instance.Name,
+			Preset:                     instance.Preset,
+			EncryptedKey:               encrypted,
+			EncryptedQuotaCredential:   encryptedCredential,
+			Endpoints:                  instance.Endpoints,
+			Models:                     instance.Models,
+			MaxFails:                   instance.MaxFails,
+			CooldownSecs:               instance.CooldownSecs,
+			TimeoutSecs:                instance.TimeoutSecs,
+			AllowPrivateUpstream:       instance.AllowPrivateUpstream,
+			SessionHeader:              instance.SessionHeader,
+			FailoverStatuses:           instance.FailoverStatuses,
+			EncryptedProxyURL:          encryptedProxyURL,
+			EncryptedMagpieWeb:         encryptedMagpieWeb,
+			EncryptedWorkBuddyAuth:     existing.EncryptedWorkBuddyAuth,
+			WorkBuddyAutoCheckin:       autoCheckin,
+			WorkBuddyAutoTravel:        autoTravel,
+			MiniMaxCodeAutoCheckin:     mmAutoCheckin,
+			MiniMaxCodeLastCheckinDate: existing.MiniMaxCodeLastCheckinDate,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),

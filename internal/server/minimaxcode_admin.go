@@ -57,7 +57,7 @@ func (s *Server) checkinMiniMaxCodeInstance(parent context.Context, instanceID i
 	if !rec.MiniMaxCodeAutoCheckin {
 		return
 	}
-	if _, err := s.runMiniMaxCodeCheckin(parent, *rec, false); err != nil {
+	if _, err := s.runMiniMaxCodeCheckin(parent, *rec, true); err != nil {
 		s.log.Warn("MiniMax Code auto check-in failed", "instance", rec.Name, "err", err)
 	}
 }

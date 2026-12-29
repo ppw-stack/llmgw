@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,13 +16,13 @@ import (
 )
 
 // testQuotaKey returns the vendor key used by the quota tests. The environment
-// variable injects a real key; the fallback is an obviously synthetic
-// placeholder so no credential is stored in the repository.
+// variable injects a real key; without it a throwaway value is generated at
+// runtime so no credential literal is stored in the repository.
 func testQuotaKey() string {
 	if v := strings.TrimSpace(os.Getenv("TEST_QUOTA_API_KEY")); v != "" {
 		return v
 	}
-	return "sk-test-placeholder"
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
 // quotaServer starts a fake vendor endpoint and returns a client that talks

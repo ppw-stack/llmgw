@@ -29,7 +29,10 @@ func newFakeAccountServer(t *testing.T, handler http.HandlerFunc) *fakeAccountSe
 }
 
 func (f *fakeAccountServer) client() *Client {
-	base, _ := url.Parse(f.server.URL)
+	base, err := url.Parse(f.server.URL)
+	if err != nil {
+		f.t.Fatalf("parse fake server url: %v", err)
+	}
 	return &Client{
 		HTTP: f.server.Client(),
 		ResolveURL: func(raw string) string {

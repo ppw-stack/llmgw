@@ -102,11 +102,15 @@ func (s *Server) quotaTargets() ([]quota.Target, error) {
 	for _, rec := range records {
 		target := quota.Target{ID: rec.ID, Name: rec.Name, PresetID: rec.Preset}
 		if rec.EncryptedMiniMaxCodeAuth != "" {
-			if access, err := s.resolveMiniMaxCodeAccessToken(context.Background(), rec); err == nil && access != "" {
+			// Renewal is left to the background refresh loop: a quota page
+			// refresh must not block serially on upstream OAuth calls.
+			qctx, qcancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if access, err := s.resolveMiniMaxCodeAccessToken(qctx, rec, false); err == nil && access != "" {
 				target.APIKey = access
 			} else if err != nil && target.Err == "" {
 				target.Err = err.Error()
 			}
+			qcancel()
 		} else if rec.EncryptedKey != "" {
 			key, err := s.box.Decrypt(rec.EncryptedKey)
 			if err != nil {

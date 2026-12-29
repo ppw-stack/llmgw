@@ -270,7 +270,7 @@ func IsTransientDeviceError(err error) bool {
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
-		return netErr.Timeout() || true
+		return netErr.Timeout()
 	}
 	return false
 }

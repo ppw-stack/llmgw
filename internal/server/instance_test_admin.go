@@ -70,7 +70,7 @@ func (s *Server) adminTestSavedInstance(w http.ResponseWriter, r *http.Request, 
 
 	var apiKey string
 	if isMiniMaxCodePreset(rec.Preset) {
-		apiKey, err = s.resolveMiniMaxCodeAccessToken(r.Context(), *rec)
+		apiKey, err = s.resolveMiniMaxCodeAccessToken(r.Context(), *rec, true)
 	} else {
 		apiKey, err = s.decryptOptional(rec.EncryptedKey)
 	}
@@ -144,7 +144,7 @@ func (s *Server) adminTestInstanceDraft(w http.ResponseWriter, r *http.Request) 
 	} else if existing != nil {
 		var err error
 		if isMiniMaxCodePreset(existing.Preset) {
-			apiKey, err = s.resolveMiniMaxCodeAccessToken(r.Context(), *existing)
+			apiKey, err = s.resolveMiniMaxCodeAccessToken(r.Context(), *existing, true)
 		} else {
 			apiKey, err = s.decryptOptional(existing.EncryptedKey)
 		}

@@ -234,7 +234,10 @@ func TestMiniMaxCodeKeylessCreateAndOAuthFlow(t *testing.T) {
 	if deadResp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expired refresh status = %d, want 502", deadResp.StatusCode)
 	}
-	rec, _ = st.GetInstanceRecord(view.ID)
+	rec, err = st.GetInstanceRecord(view.ID)
+	if err != nil {
+		t.Fatalf("get instance record after invalid_grant: %v", err)
+	}
 	if got := srv.miniMaxCodeAuthView(*rec); got.Status != "expired" {
 		t.Fatalf("status after invalid_grant = %q, want expired", got.Status)
 	}
@@ -246,7 +249,10 @@ func TestMiniMaxCodeKeylessCreateAndOAuthFlow(t *testing.T) {
 		body, _ := io.ReadAll(outResp.Body)
 		t.Fatalf("logout = %d %s", outResp.StatusCode, body)
 	}
-	rec, _ = st.GetInstanceRecord(view.ID)
+	rec, err = st.GetInstanceRecord(view.ID)
+	if err != nil {
+		t.Fatalf("get instance record after logout: %v", err)
+	}
 	if rec.EncryptedMiniMaxCodeAuth != "" {
 		t.Fatalf("auth not cleared on logout")
 	}

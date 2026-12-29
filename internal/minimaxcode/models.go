@@ -80,10 +80,14 @@ func (c *Client) fetchModelsOnce(ctx context.Context, site Site, access string) 
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("read minimax code models: %w", err)
 	}
-	return parseModelList(raw), resp.StatusCode, nil
+	models, perr := parseModelList(raw)
+	if perr != nil {
+		return nil, resp.StatusCode, perr
+	}
+	return models, resp.StatusCode, nil
 }
 
-func parseModelList(raw []byte) []ModelInfo {
+func parseModelList(raw []byte) ([]ModelInfo, error) {
 	var body struct {
 		Providers []struct {
 			ProviderID string `json:"providerId"`
@@ -94,7 +98,7 @@ func parseModelList(raw []byte) []ModelInfo {
 		} `json:"providers"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode minimax code models response: %w", err)
 	}
 	var chosen map[string]map[string]any
 	var order []string
@@ -106,7 +110,7 @@ func parseModelList(raw []byte) []ModelInfo {
 		}
 	}
 	if len(chosen) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]bool, len(chosen))
 	out := make([]ModelInfo, 0, len(chosen))
@@ -133,5 +137,5 @@ func parseModelList(raw []byte) []ModelInfo {
 	for id := range chosen {
 		add(id)
 	}
-	return out
+	return out, nil
 }

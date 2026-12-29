@@ -262,7 +262,7 @@ func (s *Server) adminMiniMaxCodePresetModels(w http.ResponseWriter, r *http.Req
 	ctx := r.Context()
 	cancel := func() {}
 	if existing != nil {
-		if tok, err := s.resolveMiniMaxCodeAccessToken(ctx, *existing); err == nil {
+		if tok, err := s.resolveMiniMaxCodeAccessToken(ctx, *existing, true); err == nil {
 			access = tok
 		}
 		if c, cf, err := s.miniMaxCodeContext(ctx, *existing, "", presetModelsTimeout); err == nil {
@@ -478,7 +478,10 @@ func (s *Server) startMiniMaxCodeLogin(w http.ResponseWriter, r *http.Request, i
 		ProxyURL string `json:"proxy_url"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeAdminError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 	}
 	proxyURL := strings.TrimSpace(body.ProxyURL)
 	if proxyURL != "" {
@@ -577,7 +580,12 @@ func (s *Server) pollMiniMaxCodeLogin(ctx context.Context, instanceID int64, sit
 		s.finishMiniMaxCodeAttempt(attempt, "error", "接入点不存在")
 		return
 	}
-	accounts, _ := s.decryptMiniMaxCodeAccounts(*latest)
+	accounts, err := s.decryptMiniMaxCodeAccounts(*latest)
+	if err != nil {
+		s.log.Error("decrypt MiniMax Code auth failed", "instance", rec.Name, "err", err)
+		s.finishMiniMaxCodeAttempt(attempt, "error", "无法读取已有账号")
+		return
+	}
 	accounts = minimaxcode.UpsertAccount(accounts, auth)
 
 	if err := s.saveMiniMaxCodeAccounts(instanceID, accounts); err != nil {
@@ -971,7 +979,7 @@ func (s *Server) refreshSingleAccountLocked(parent context.Context, rec store.In
 		return errors.New("no refresh token available")
 	}
 	if a.SessionDead {
-		return errors.New("MiniMax Code session expired; please sign in again")
+		return errors.New("minimax code session expired, please sign in again")
 	}
 	ctx, cancel, err := s.miniMaxCodeContext(parent, rec, a.ProxyURL, 30*time.Second)
 	if err != nil {
@@ -1002,8 +1010,9 @@ func (s *Server) refreshSingleAccountLocked(parent context.Context, rec store.In
 
 // resolveMiniMaxCodeAccessToken returns the first active access token for a
 // minimax-code instance (preferring OAuth pool accounts and falling back to
-// the legacy EncryptedKey).
-func (s *Server) resolveMiniMaxCodeAccessToken(ctx context.Context, rec store.InstanceRecord) (string, error) {
+// the legacy EncryptedKey). When refresh is false, a token inside the renewal
+// window is returned as stored without triggering an upstream refresh.
+func (s *Server) resolveMiniMaxCodeAccessToken(ctx context.Context, rec store.InstanceRecord, refresh bool) (string, error) {
 	if strings.TrimSpace(rec.EncryptedMiniMaxCodeAuth) != "" {
 		accounts, err := s.decryptMiniMaxCodeAccounts(rec)
 		if err != nil {
@@ -1013,7 +1022,7 @@ func (s *Server) resolveMiniMaxCodeAccessToken(ctx context.Context, rec store.In
 			if a.SessionDead || strings.TrimSpace(a.AccessToken) == "" {
 				continue
 			}
-			if minimaxcode.NeedsRefresh(&a, miniMaxCodePreCallLead, time.Now()) {
+			if refresh && minimaxcode.NeedsRefresh(&a, miniMaxCodePreCallLead, time.Now()) {
 				if rerr := s.refreshMiniMaxCodeAccount(ctx, rec.ID, a.AccountKey(), false, miniMaxCodePreCallLead); rerr == nil {
 					if latest, lerr := s.findInstanceRecord(rec.ID); lerr == nil {
 						if updatedAccounts, uerr := s.decryptMiniMaxCodeAccounts(*latest); uerr == nil {
@@ -1029,7 +1038,7 @@ func (s *Server) resolveMiniMaxCodeAccessToken(ctx context.Context, rec store.In
 			return strings.TrimSpace(a.AccessToken), nil
 		}
 		if len(accounts) > 0 {
-			return "", errors.New("MiniMax Code session expired; please sign in again")
+			return "", errors.New("minimax code session expired, please sign in again")
 		}
 	}
 	if strings.TrimSpace(rec.EncryptedKey) == "" {
@@ -1111,7 +1120,8 @@ func (s *Server) adminMiniMaxCodeCheckin(w http.ResponseWriter, r *http.Request,
 		writeAdminError(w, http.StatusBadRequest, "check-in is only supported on minimax-code preset instances")
 		return
 	}
-	result, err := s.runMiniMaxCodeCheckin(r.Context(), *rec, true)
+	ctx := context.WithValue(r.Context(), ctxManualCheckinKey{}, true)
+	result, err := s.runMiniMaxCodeCheckin(ctx, *rec, true)
 	if err != nil {
 		s.log.Warn("MiniMax Code check-in failed", "method", r.Method, "path", r.URL.Path, "request_id", requestID(r), "instance", rec.Name, "err", err)
 		writeAdminError(w, http.StatusBadGateway, "MiniMax Code check-in failed")
@@ -1140,7 +1150,8 @@ func (s *Server) adminMiniMaxCodeCheckinAccount(w http.ResponseWriter, r *http.R
 		writeAdminError(w, status, err.Error())
 		return
 	}
-	result, err := s.runMiniMaxCodeAccountCheckin(r.Context(), *rec, site, accountID, true)
+	ctx := context.WithValue(r.Context(), ctxManualCheckinKey{}, true)
+	result, err := s.runMiniMaxCodeAccountCheckin(ctx, *rec, site, accountID, true)
 	if err != nil {
 		s.log.Warn("MiniMax Code account check-in failed", "instance", rec.Name, "account", accountID, "err", err)
 		writeAdminError(w, http.StatusBadGateway, err.Error())
@@ -1171,7 +1182,7 @@ func (s *Server) runMiniMaxCodeAccountCheckin(parent context.Context, rec store.
 		return minimaxcode.CheckinResult{}, errors.New("account not found")
 	}
 	if target.SessionDead {
-		return minimaxcode.CheckinResult{}, errors.New("MiniMax Code session expired; please sign in again")
+		return minimaxcode.CheckinResult{}, errors.New("minimax code session expired, please sign in again")
 	}
 	if minimaxcode.NeedsRefresh(target, miniMaxCodePreCallLead, time.Now()) {
 		_ = s.refreshMiniMaxCodeAccount(parent, rec.ID, accountID, false, miniMaxCodePreCallLead)
@@ -1270,7 +1281,7 @@ func (s *Server) runMiniMaxCodeCheckin(parent context.Context, rec store.Instanc
 			return minimaxcode.CheckinResult{Outcome: outcome, Credit: totalCredit, Streak: lastStreak}, nil
 		}
 	}
-	access, err := s.resolveMiniMaxCodeAccessToken(parent, rec)
+	access, err := s.resolveMiniMaxCodeAccessToken(parent, rec, true)
 	if err != nil {
 		return minimaxcode.CheckinResult{}, err
 	}

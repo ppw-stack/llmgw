@@ -359,7 +359,7 @@ func (m *DeviceTokenManager) Bootstrap(ctx context.Context, force bool) (*Manage
 	pumpCompiled := false
 	isWinBinary := m.hostOS == "windows"
 	compiled, cerr := compileDeviceTokenPumpTo(ctx, tmpDir, pumpPath, m.hostOS, m.hostArch, isWinBinary)
-	if cerr != nil {
+	if cerr != nil && m.hostOS != "darwin" {
 		m.log.Warn("compile run-loop pump failed", "tmp_dir", tmpDir, "err", cerr)
 	}
 	if compiled != "" {

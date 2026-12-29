@@ -1551,7 +1551,13 @@ func (f *Forwarder) applyUpstreamHeaders(
 			}
 			raw, err := json.Marshal(userinfo)
 			if err != nil {
-				f.log.Error("marshal workbuddy userinfo failed", "uid", cred.UID, "err", err)
+				f.log.Error("marshal workbuddy userinfo failed",
+					"request_id", in.RequestID,
+					"method", req.Method,
+					"path", req.URL.Path,
+					"uid", cred.UID,
+					"err", err,
+				)
 			} else {
 				req.Header.Set("X-Userinfo", base64.StdEncoding.EncodeToString(raw))
 			}

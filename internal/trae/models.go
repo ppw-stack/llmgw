@@ -31,7 +31,7 @@ func (c *Client) FetchModels(ctx context.Context, a AuthState) ([]ModelInfo, err
 	if len(soloModels) == 0 {
 		soloModels, soloErr = c.fetchPerFunctionModels(ctx, a, ClientVersion, ClientVersionCode, "solo")
 	}
-	ideModels, _ := c.fetchBatchModels(ctx, a, IDEVersion, IDEVersionCode, "ide")
+	ideModels, ideErr := c.fetchBatchModels(ctx, a, IDEVersion, IDEVersionCode, "ide")
 
 	byID := make(map[string]ModelInfo)
 	order := make([]string, 0, len(soloModels)+len(ideModels))
@@ -54,6 +54,9 @@ func (c *Client) FetchModels(ctx context.Context, a AuthState) ([]ModelInfo, err
 	if len(order) == 0 {
 		if soloErr != nil {
 			return nil, fmt.Errorf("fetch trae models: %w", soloErr)
+		}
+		if ideErr != nil {
+			return nil, fmt.Errorf("fetch trae models: %w", ideErr)
 		}
 		return nil, fmt.Errorf("trae returned an empty model list")
 	}

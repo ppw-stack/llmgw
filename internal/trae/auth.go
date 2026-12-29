@@ -265,11 +265,15 @@ func ParseCallbackParams(q url.Values, device Device) (AuthState, error) {
 	}
 	var jwtObj map[string]any
 	if raw := strings.TrimSpace(q.Get("userJwt")); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &jwtObj)
+		if err := json.Unmarshal([]byte(raw), &jwtObj); err != nil {
+			jwtObj = nil
+		}
 	}
 	var infoObj map[string]any
 	if raw := strings.TrimSpace(q.Get("userInfo")); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &infoObj)
+		if err := json.Unmarshal([]byte(raw), &infoObj); err != nil {
+			infoObj = nil
+		}
 	}
 
 	token := firstString(jwtObj, "Token", "token")

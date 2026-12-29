@@ -160,7 +160,7 @@ func (c *Client) doV5Chat(ctx context.Context, a AuthState, req ChatRequest, mod
 		return streamV5ToOpenAI(ctx, c, a, upResp, model), nil
 	}
 	defer upResp.Body.Close()
-	return collectV5ToOpenAI(upResp.Body, model), nil
+	return collectV5ToOpenAI(upResp.Body, model)
 }
 
 func buildV5Body(req ChatRequest, a AuthState, model, fn string) ([]byte, error) {
@@ -206,7 +206,7 @@ func buildV5Body(req ChatRequest, a AuthState, model, fn string) ([]byte, error)
 							uniqueID = a.UID
 						}
 						vars["unique_user_id"] = uniqueID
-						extMem, _ := json.Marshal(map[string]any{
+						extMem, err := json.Marshal(map[string]any{
 							"schemaVersion":    1,
 							"requestId":        umid,
 							"settingsRevision": 0,
@@ -214,7 +214,9 @@ func buildV5Body(req ChatRequest, a AuthState, model, fn string) ([]byte, error)
 							"status":           "disabled",
 							"text":             "",
 						})
-						vars["external_memory_context"] = string(extMem)
+						if err == nil {
+							vars["external_memory_context"] = string(extMem)
+						}
 						if encoded, err := json.Marshal(vars); err == nil {
 							rc["variables"] = string(encoded)
 						}
@@ -468,7 +470,7 @@ func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *
 			_, _ = fmt.Fprintf(pw, "data: %s\n\n", b)
 		}
 
-		_ = readSSEEvents(upResp.Body, func(ev sseEvent) bool {
+		readErr := readSSEEvents(upResp.Body, func(ev sseEvent) bool {
 			if ctx.Err() != nil {
 				return false
 			}
@@ -502,6 +504,20 @@ func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *
 			client.sendV5Stop(a, contextID)
 			return
 		}
+		if readErr != nil && !completed {
+			// The upstream stream broke: surface the failure instead of a
+			// completion that looks normal.
+			errBody, err := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"message": readErr.Error(),
+					"type":    "upstream_error",
+				},
+			})
+			if err == nil {
+				_, _ = fmt.Fprintf(pw, "data: %s\n\n", errBody)
+			}
+			return
+		}
 		var usageObj any
 		if finalUsage != nil {
 			usageObj = toOpenAIUsage(*finalUsage)
@@ -521,11 +537,11 @@ func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *
 	}
 }
 
-func collectV5ToOpenAI(body io.Reader, model string) *http.Response {
+func collectV5ToOpenAI(body io.Reader, model string) (*http.Response, error) {
 	var textBuf, reasonBuf strings.Builder
 	var usage usageCounts
 	finish := "stop"
-	_ = readSSEEvents(body, func(ev sseEvent) bool {
+	if err := readSSEEvents(body, func(ev sseEvent) bool {
 		text, reasoning, _, fin, errMsg, u := parseV5EventData(ev)
 		if text != "" {
 			textBuf.WriteString(text)
@@ -544,8 +560,13 @@ func collectV5ToOpenAI(body io.Reader, model string) *http.Response {
 			return false
 		}
 		return true
-	})
-	return jsonCompletionResponse(model, textBuf.String(), reasonBuf.String(), finish, usage)
+	}); err != nil {
+		// The upstream stream broke: report the failure instead of a
+		// completion response built from partial content.
+		return errorResponse(http.StatusBadGateway,
+			fmt.Sprintf("read trae v5 stream: %v", err), "upstream_error"), nil
+	}
+	return jsonCompletionResponse(model, textBuf.String(), reasonBuf.String(), finish, usage), nil
 }
 
 func toOpenAIUsage(u usageCounts) map[string]any {
@@ -563,6 +584,33 @@ func toOpenAIUsage(u usageCounts) map[string]any {
 	return out
 }
 
+// jsonBodyResponse builds a response from an already-encoded JSON body.
+func jsonBodyResponse(status int, body []byte) *http.Response {
+	return &http.Response{
+		StatusCode:    status,
+		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
+		ContentLength: int64(len(body)),
+		Body:          io.NopCloser(bytes.NewReader(body)),
+	}
+}
+
+// encodeErrorResponse renders a JSON error body, falling back to a static
+// body when the payload cannot be encoded.
+func encodeErrorResponse(status int, msg, errType string) *http.Response {
+	body, err := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    errType,
+		},
+	})
+	if err != nil {
+		return jsonBodyResponse(http.StatusInternalServerError,
+			[]byte(`{"error":{"message":"failed to encode error response","type":"server_error"}}`))
+	}
+	return jsonBodyResponse(status, body)
+}
+
 func jsonCompletionResponse(model, content, reasoning, finish string, usage usageCounts) *http.Response {
 	msg := map[string]any{
 		"role":    "assistant",
@@ -571,7 +619,7 @@ func jsonCompletionResponse(model, content, reasoning, finish string, usage usag
 	if reasoning != "" {
 		msg["reasoning_content"] = reasoning
 	}
-	body, _ := json.Marshal(map[string]any{
+	body, err := json.Marshal(map[string]any{
 		"id":      "chatcmpl-" + randomHex(8),
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
@@ -585,34 +633,24 @@ func jsonCompletionResponse(model, content, reasoning, finish string, usage usag
 		},
 		"usage": toOpenAIUsage(usage),
 	})
-	return &http.Response{
-		StatusCode:    http.StatusOK,
-		Status:        "200 OK",
-		Header:        http.Header{"Content-Type": []string{"application/json"}},
-		ContentLength: int64(len(body)),
-		Body:          io.NopCloser(bytes.NewReader(body)),
+	if err != nil {
+		return encodeErrorResponse(http.StatusInternalServerError,
+			"failed to encode completion response", "server_error")
 	}
+	return jsonBodyResponse(http.StatusOK, body)
 }
 
 func errorResponse(status int, msg, errType string) *http.Response {
-	body, _ := json.Marshal(map[string]any{
-		"error": map[string]any{
-			"message": msg,
-			"type":    errType,
-		},
-	})
-	return &http.Response{
-		StatusCode:    status,
-		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
-		Header:        http.Header{"Content-Type": []string{"application/json"}},
-		ContentLength: int64(len(body)),
-		Body:          io.NopCloser(bytes.NewReader(body)),
-	}
+	return encodeErrorResponse(status, msg, errType)
 }
 
 func mapTraeError(httpStatus int, raw []byte) (int, string) {
 	var env map[string]any
-	_ = json.Unmarshal(raw, &env)
+	// A non-JSON upstream body leaves env empty; the generic fallback message
+	// below still describes the failure.
+	if err := json.Unmarshal(raw, &env); err != nil {
+		env = nil
+	}
 	code, _ := asInt(env["code"])
 	msg := firstString(env, "message", "msg", "error")
 	if msg == "" {

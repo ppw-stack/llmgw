@@ -65,7 +65,7 @@ func (c *Client) doV3Chat(ctx context.Context, a AuthState, req ChatRequest, mod
 		return streamV3ToOpenAI(ctx, upResp, model), nil
 	}
 	defer upResp.Body.Close()
-	return collectV3ToOpenAI(upResp.Body, model), nil
+	return collectV3ToOpenAI(upResp.Body, model)
 }
 
 func parseV3EventData(ev sseEvent) (text, reasoning, finish string, usage *usageCounts, failed bool) {
@@ -120,6 +120,7 @@ func streamV3ToOpenAI(ctx context.Context, upResp *http.Response, model string) 
 		defer pw.Close()
 		var finalUsage *usageCounts
 		finish := "stop"
+		completed := false
 		writeChunk := func(delta map[string]any, finishReason any, usage any) {
 			choice := map[string]any{"index": 0, "delta": delta}
 			if finishReason != nil {
@@ -141,7 +142,7 @@ func streamV3ToOpenAI(ctx context.Context, upResp *http.Response, model string) 
 			}
 			_, _ = fmt.Fprintf(pw, "data: %s\n\n", b)
 		}
-		_ = readSSEEvents(upResp.Body, func(ev sseEvent) bool {
+		readErr := readSSEEvents(upResp.Body, func(ev sseEvent) bool {
 			if ctx.Err() != nil {
 				return false
 			}
@@ -156,14 +157,30 @@ func streamV3ToOpenAI(ctx context.Context, upResp *http.Response, model string) 
 				writeChunk(map[string]any{"content": text}, nil, nil)
 			}
 			if failed {
+				completed = true
 				return false
 			}
 			if fin != "" {
 				finish = fin
+				completed = true
 				return false
 			}
 			return true
 		})
+		if readErr != nil && !completed {
+			// The upstream stream broke: surface the failure instead of a
+			// completion stream that looks normal.
+			errBody, err := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"message": readErr.Error(),
+					"type":    "upstream_error",
+				},
+			})
+			if err == nil {
+				_, _ = fmt.Fprintf(pw, "data: %s\n\n", errBody)
+			}
+			return
+		}
 		var usageObj any
 		if finalUsage != nil {
 			usageObj = toOpenAIUsage(*finalUsage)
@@ -182,11 +199,11 @@ func streamV3ToOpenAI(ctx context.Context, upResp *http.Response, model string) 
 	}
 }
 
-func collectV3ToOpenAI(body io.Reader, model string) *http.Response {
+func collectV3ToOpenAI(body io.Reader, model string) (*http.Response, error) {
 	var textBuf, reasonBuf strings.Builder
 	var usage usageCounts
 	finish := "stop"
-	_ = readSSEEvents(body, func(ev sseEvent) bool {
+	if err := readSSEEvents(body, func(ev sseEvent) bool {
 		text, reasoning, fin, u, failed := parseV3EventData(ev)
 		if text != "" {
 			textBuf.WriteString(text)
@@ -205,6 +222,11 @@ func collectV3ToOpenAI(body io.Reader, model string) *http.Response {
 			return false
 		}
 		return true
-	})
-	return jsonCompletionResponse(model, textBuf.String(), reasonBuf.String(), finish, usage)
+	}); err != nil {
+		// The upstream stream broke: report the failure instead of a
+		// completion response built from partial content.
+		return errorResponse(http.StatusBadGateway,
+			fmt.Sprintf("read trae v3 stream: %v", err), "upstream_error"), nil
+	}
+	return jsonCompletionResponse(model, textBuf.String(), reasonBuf.String(), finish, usage), nil
 }

@@ -116,7 +116,11 @@ func OpenV5(sealed SealedPayload) ([]byte, error) {
 
 func randomHex(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand failing means the entropy source is broken, which is
+		// not recoverable; refuse instead of sending predictable request ids.
+		panic(fmt.Sprintf("trae: crypto/rand failed: %v", err))
+	}
 	return hex.EncodeToString(b)
 }
 

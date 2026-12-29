@@ -2431,8 +2431,8 @@ onUnmounted(() => {
           style="gap: 6px; margin-top: 4px"
         >
           <div
-            v-for="acct in inst.trae_auth?.accounts ?? []"
-            :key="traeAccountKey(acct)"
+            v-for="(acct, acctIdx) in inst.trae_auth?.accounts ?? []"
+            :key="traeAccountKey(acct) || acctIdx"
             class="row space-between"
             style="gap: 8px; flex-wrap: wrap; font-size: 12px"
           >
@@ -2464,6 +2464,7 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="ghost sm"
+                :disabled="!traeAccountKey(acct)"
                 @click="refreshTraeAccount(inst, traeAccountKey(acct))"
               >
                 刷新
@@ -2471,7 +2472,7 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="ghost sm"
-                :disabled="Boolean(traeChecking[inst.id])"
+                :disabled="!traeAccountKey(acct) || Boolean(traeChecking[inst.id])"
                 @click="checkinTrae(inst, traeAccountKey(acct))"
               >
                 签到
@@ -2479,6 +2480,7 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="ghost danger sm"
+                :disabled="!traeAccountKey(acct)"
                 @click="
                   removeTraeAccount(
                     inst,

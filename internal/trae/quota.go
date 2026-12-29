@@ -85,8 +85,7 @@ func ParseCreditsResponse(raw []byte, now time.Time) (*CreditsInfo, error) {
 	paidTypes := map[int]bool{100: true, 6: true, 4: true, 1: true, 8: true}
 	var limit, used, dated, lapsing float64
 	var unlimited, free, live bool
-	var soonest int64
-	nowUnix := now.Unix()
+	var soonest time.Time
 
 	for _, p := range env.UserEntitlementPackLst {
 		bi := p.EntitlementBaseInfo
@@ -111,10 +110,11 @@ func ParseCreditsResponse(raw []byte, now time.Time) (*CreditsInfo, error) {
 			end = parseTimeUnix(p.EndTime)
 		}
 		hasLeft := l == -1 || (l > 0 && u < l)
-		if hasLeft && (end == 0 || end > nowUnix) {
+		endT := time.Unix(end, 0)
+		if hasLeft && (end == 0 || endT.After(now)) {
 			live = true
 		}
-		if !hasLeft || end <= nowUnix {
+		if !hasLeft || !endT.After(now) {
 			continue
 		}
 		if l > 0 && bi.ChargeAmount != nil && *bi.ChargeAmount == 0 {
@@ -127,10 +127,10 @@ func ParseCreditsResponse(raw []byte, now time.Time) (*CreditsInfo, error) {
 			rest = l - u
 		}
 		dated += rest
-		if soonest == 0 || end < soonest {
-			soonest = end
+		if soonest.IsZero() || endT.Before(soonest) {
+			soonest = endT
 			lapsing = rest
-		} else if end == soonest {
+		} else if endT.Equal(soonest) {
 			lapsing += rest
 		}
 	}
@@ -161,8 +161,8 @@ func ParseCreditsResponse(raw []byte, now time.Time) (*CreditsInfo, error) {
 		}
 		info.Outlasts = out
 	}
-	if soonest > 0 {
-		info.ResetsAt = time.Unix(soonest, 0).UTC().Format(time.RFC3339)
+	if !soonest.IsZero() {
+		info.ResetsAt = soonest.UTC().Format(time.RFC3339)
 	} else if len(env.UserEntitlementPackLst) > 0 && !live {
 		// Next 00:00 Beijing time when daily check-in can grant credits again.
 		loc := time.FixedZone("CST", 8*3600)

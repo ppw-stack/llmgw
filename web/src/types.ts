@@ -251,6 +251,42 @@ export interface WorkBuddyLoginResponse {
   proxy_has_auth?: boolean;
 }
 
+/** Loomy 单账号双钱包积分快照 */
+export interface LoomyPointsSnapshot {
+  has_daily: boolean;
+  daily_remaining: number;
+  daily_limit?: number;
+  has_daily_limit?: boolean;
+  daily_spent?: number;
+  has_permanent: boolean;
+  permanent: number;
+  resets_at?: string;
+  fetched_at: string;
+}
+
+/** Loomy 账号池中的单个账号（脱敏视图） */
+export interface LoomyAccountView {
+  uid: string;
+  phone_mask: string;
+  signed_in_at?: string;
+  expires_at?: string;
+  has_web_session: boolean;
+  proxy_url?: string;
+  proxy_has_auth?: boolean;
+  session_dead?: boolean;
+  dead_reason?: string;
+  points?: LoomyPointsSnapshot;
+  last_checkin_date?: string;
+  last_checkin_outcome?: string;
+  last_checkin_message?: string;
+}
+
+/** loomy 预设接入点的多账号池状态 */
+export interface LoomyAuthView {
+  logged_in: boolean;
+  accounts: LoomyAccountView[];
+}
+
 export interface Instance {
   id: number;
   name: string;
@@ -288,6 +324,10 @@ export interface Instance {
   minimax_code_auto_checkin: boolean;
   /** minimax-code 最近一次成功签到的日期（Asia/Shanghai） */
   minimax_code_last_checkin_date?: string;
+  /** loomy 预设接入点的多账号池状态 */
+  loomy_auth?: LoomyAuthView;
+  /** loomy 预设接入点是否开启每日自动签到 */
+  loomy_auto_checkin: boolean;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -340,6 +380,8 @@ export interface InstancePayload {
   workbuddy_auto_travel?: boolean;
   /** minimax-code 预设接入点是否开启每日自动签到 */
   minimax_code_auto_checkin?: boolean;
+  /** loomy 预设接入点是否开启每日自动签到 */
+  loomy_auto_checkin?: boolean;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;

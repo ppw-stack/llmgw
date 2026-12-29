@@ -4,6 +4,7 @@ import { api, formatMs, formatTime } from '../api';
 import AppIcon from '../components/AppIcon.vue';
 import BaseModal from '../components/BaseModal.vue';
 import CopyButton from '../components/CopyButton.vue';
+import LoomyAccountPool from '../components/LoomyAccountPool.vue';
 import type {
   EndpointTestStatus,
   Instance,
@@ -12,6 +13,7 @@ import type {
   InstancePreset,
   InstanceTestPayload,
   InstanceTestResponse,
+  LoomyAuthView,
   MiniMaxCodeAuthView,
   Model,
   PresetModelCandidate,
@@ -88,6 +90,7 @@ interface InstanceForm {
   workBuddyAutoTravel: boolean;
   /** MiniMax Code 每日自动签到 */
   miniMaxCodeAutoCheckin: boolean;
+  loomyAutoCheckin: boolean;
   maxFails: string;
   cooldownSecs: string;
   timeoutSecs: string;
@@ -313,6 +316,9 @@ const isMiniMaxCodePreset = computed<boolean>(
     selectedPreset.value?.id === 'minimax-code-global',
 );
 
+/** 该预设是 Loomy：API Key 可留空，创建后在卡片上通过短信登录维护账号池。 */
+const isLoomyPreset = computed<boolean>(() => selectedPreset.value?.id === 'loomy');
+
 /** 该预设需要单独配置额度查询凭证：火山方舟读套餐额度要用 Access Key 对。 */
 const needsQuotaCredential = computed<boolean>(() => selectedPreset.value?.quota?.kind === 'ark');
 
@@ -460,6 +466,7 @@ function newForm(): InstanceForm {
     workBuddyAutoCheckin: false,
     workBuddyAutoTravel: false,
     miniMaxCodeAutoCheckin: false,
+    loomyAutoCheckin: false,
     maxFails: '3',
     cooldownSecs: '30',
     timeoutSecs: '0',
@@ -597,7 +604,7 @@ async function queryCandidates() {
   const apiKey = form.apiKey.trim();
   // 编辑已保存的接入点时可以留空：后端会复用已存储的 Key、端点与代理。
   const reuseStored = form.id !== null && !apiKey;
-  if (form.id === null && !apiKey && !isWorkBuddyPreset.value) {
+  if (form.id === null && !apiKey && !isWorkBuddyPreset.value && !isLoomyPreset.value) {
     candidatesError.value = '请先填写上游 API Key';
     return;
   }
@@ -837,6 +844,7 @@ function openEdit(inst: Instance) {
     workBuddyAutoCheckin: inst.workbuddy_auto_checkin,
     workBuddyAutoTravel: inst.workbuddy_auto_travel,
     miniMaxCodeAutoCheckin: inst.minimax_code_auto_checkin,
+    loomyAutoCheckin: inst.loomy_auto_checkin,
     maxFails: String(inst.max_fails),
     cooldownSecs: String(inst.cooldown_secs),
     timeoutSecs: String(inst.timeout_secs),
@@ -980,7 +988,13 @@ async function save() {
     error.value = '请填写接入点名称';
     return;
   }
-  if (f.id === null && !f.apiKey.trim() && !isWorkBuddyPreset.value && !isMiniMaxCodePreset.value) {
+  if (
+    f.id === null &&
+    !f.apiKey.trim() &&
+    !isWorkBuddyPreset.value &&
+    !isLoomyPreset.value &&
+    !isMiniMaxCodePreset.value
+  ) {
     error.value = '请填写上游 API Key';
     return;
   }
@@ -1027,6 +1041,7 @@ async function save() {
   }
   if (
     !isWorkBuddyPreset.value &&
+    !isLoomyPreset.value &&
     !isMiniMaxCodePreset.value &&
     (f.id === null || f.apiKey.trim())
   ) {
@@ -1038,6 +1053,9 @@ async function save() {
   }
   if (isMiniMaxCodePreset.value) {
     payload.minimax_code_auto_checkin = f.miniMaxCodeAutoCheckin;
+  }
+  if (isLoomyPreset.value) {
+    payload.loomy_auto_checkin = f.loomyAutoCheckin;
   }
 
   const quotaAccessKeyId = f.quotaAccessKeyId.trim();
@@ -1147,6 +1165,17 @@ async function resetBreaker(inst: Instance) {
 
 function isWorkBuddyInstance(inst: Instance): boolean {
   return inst.preset === 'workbuddy';
+}
+
+function isLoomyInstance(inst: Instance): boolean {
+  return inst.preset === 'loomy';
+}
+
+function onLoomyUpdated(instanceId: number, auth: LoomyAuthView): void {
+  const inst = instances.value.find((item) => item.id === instanceId);
+  if (inst) {
+    inst.loomy_auth = auth;
+  }
 }
 
 function isMiniMaxCodeInstance(inst: Instance): boolean {
@@ -2420,6 +2449,14 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <LoomyAccountPool
+        v-if="isLoomyInstance(inst)"
+        :instance-id="inst.id"
+        :instance-name="inst.name"
+        :auth="inst.loomy_auth"
+        @updated="(auth) => onLoomyUpdated(inst.id, auth)"
+      />
+
       <div v-if="isMiniMaxCodeInstance(inst)" class="quota-box">
         <div class="row space-between">
           <span class="quota-title">
@@ -3093,9 +3130,10 @@ onUnmounted(() => {
 
       <div
         v-if="
-          quotaWindows(inst).length ||
-          (quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)) ||
-          quotaMessage(inst)
+          !isLoomyInstance(inst) &&
+          (quotaWindows(inst).length ||
+            (quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)) ||
+            quotaMessage(inst))
         "
         class="quota-box"
       >
@@ -3238,7 +3276,7 @@ onUnmounted(() => {
             <input id="instance-name" v-model="editing.name" placeholder="例如 minimax" />
           </div>
 
-          <div v-if="!isWorkBuddyPreset && !isMiniMaxCodePreset" class="field">
+          <div v-if="!isWorkBuddyPreset && !isLoomyPreset && !isMiniMaxCodePreset" class="field">
             <label for="instance-api-key">
               上游 API Key
               <span v-if="editing.id !== null && editing.keyHint" class="muted">
@@ -3311,6 +3349,23 @@ onUnmounted(() => {
             <p class="field-hint">
               开启后，网关每天使用该接入点的 MiniMax Code
               账号自动签到一次（后台定时执行，已签当天则跳过）。
+            </p>
+          </div>
+        </div>
+
+        <div v-if="isLoomyPreset" class="checkbox-card">
+          <input
+            id="instance-loomy-auto-checkin"
+            v-model="editing.loomyAutoCheckin"
+            type="checkbox"
+          />
+          <div class="stack mm-auto-checkin-content">
+            <label for="instance-loomy-auto-checkin" class="mm-auto-checkin-label">
+              每日自动签到
+            </label>
+            <p class="field-hint">
+              开启后，网关每天使用账号池中已配置网页会话 loomy_web_session
+              的账号自动签到一次（Asia/Shanghai）。
             </p>
           </div>
         </div>
@@ -3505,7 +3560,10 @@ onUnmounted(() => {
                   class="ghost sm"
                   :disabled="
                     candidatesLoading ||
-                    (!isWorkBuddyPreset && editing.id === null && !editing.apiKey.trim())
+                    (!isWorkBuddyPreset &&
+                      !isLoomyPreset &&
+                      editing.id === null &&
+                      !editing.apiKey.trim())
                   "
                   @click="queryCandidates"
                 >
@@ -3522,10 +3580,21 @@ onUnmounted(() => {
                 </button>
               </div>
               <span
-                v-if="editing.id === null && !editing.apiKey.trim() && !isWorkBuddyPreset"
+                v-if="
+                  editing.id === null &&
+                  !editing.apiKey.trim() &&
+                  !isWorkBuddyPreset &&
+                  !isLoomyPreset
+                "
                 class="field-hint"
               >
                 请先填写上方 API Key
+              </span>
+              <span v-else-if="isLoomyPreset && editing.id === null" class="field-hint">
+                保存接入点并完成短信登录后可拉取上游模型
+              </span>
+              <span v-else-if="isLoomyPreset && editing.id !== null" class="field-hint">
+                使用已登录的 Loomy 账号会话拉取上游模型
               </span>
               <span v-else-if="isWorkBuddyPreset && editing.id === null" class="field-hint">
                 保存接入点并登录 WorkBuddy 账号后可拉取上游模型

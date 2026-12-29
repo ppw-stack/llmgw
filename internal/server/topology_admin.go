@@ -60,6 +60,9 @@ type instanceInput struct {
 	// MiniMaxCodeAutoCheckin enables daily check-in for a minimax-code preset
 	// instance. Nil keeps the stored value on update.
 	MiniMaxCodeAutoCheckin *bool `json:"minimax_code_auto_checkin"`
+	// LoomyAutoCheckin enables daily website check-in for a loomy preset
+	// instance. Nil keeps the stored value on update.
+	LoomyAutoCheckin *bool `json:"loomy_auto_checkin"`
 }
 
 // magpieWebInput is the write form of the magpie management page
@@ -131,6 +134,10 @@ type instanceView struct {
 	MiniMaxCodeAutoCheckin bool `json:"minimax_code_auto_checkin"`
 	// MiniMaxCodeLastCheckinDate is the last successful check-in day.
 	MiniMaxCodeLastCheckinDate string `json:"minimax_code_last_checkin_date,omitempty"`
+	// Loomy is the multi-account pool state of a loomy preset instance.
+	Loomy *loomyAuthView `json:"loomy_auth,omitempty"`
+	// LoomyAutoCheckin reports whether daily Loomy website check-in is enabled.
+	LoomyAutoCheckin bool `json:"loomy_auto_checkin"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -254,6 +261,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminMiniMaxCode(w, r, id, instanceID, rawID[idx+len("/minimax-code/"):])
+		return
+	}
+	if idx := strings.Index(rawID, "/loomy/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminLoomy(w, r, id, instanceID, rawID[idx+len("/loomy/"):])
 		return
 	}
 	instanceID, ok := parseID(rawID)
@@ -411,6 +427,10 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		// WorkBuddy has no static API key; its model list uses the stored
 		// account-pool token instead of the usual /models query.
 		s.adminWorkBuddyPresetModels(w, r, existing, pr)
+		return
+	}
+	if pr.ID == "loomy" {
+		s.adminLoomyPresetModels(w, r, existing, pr)
 		return
 	}
 	if isMiniMaxCodePreset(pr.ID) {
@@ -591,6 +611,7 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		WorkBuddyAutoTravel:        rec.WorkBuddyAutoTravel,
 		MiniMaxCodeAutoCheckin:     rec.MiniMaxCodeAutoCheckin,
 		MiniMaxCodeLastCheckinDate: miniMaxCodeCheckinDay(rec.MiniMaxCodeLastCheckinDate),
+		LoomyAutoCheckin:           rec.LoomyAutoCheckin,
 		SessionHeader:              rec.SessionHeader,
 		FailoverStatuses:           append([]int{}, rec.FailoverStatuses...),
 		CreatedAt:                  rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
@@ -641,6 +662,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 	}
 	if rec.Preset == "workbuddy" {
 		view.WorkBuddy = s.workBuddyAuthView(rec)
+	}
+	if rec.Preset == "loomy" {
+		view.Loomy = s.loomyAuthView(rec)
 	}
 	if isMiniMaxCodePreset(rec.Preset) {
 		view.MiniMaxCode = s.miniMaxCodeAuthView(rec)
@@ -705,7 +729,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && !isMiniMaxCodePreset(instance.Preset) {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "loomy" && !isMiniMaxCodePreset(instance.Preset) {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
@@ -728,6 +752,14 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	mmAutoCheckin, err := resolveMiniMaxCodeAutoCheckin(in.MiniMaxCodeAutoCheckin, false, instance.Preset)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	loomyAutoCheckin := false
+	if in.LoomyAutoCheckin != nil {
+		loomyAutoCheckin = *in.LoomyAutoCheckin
+	}
+	if loomyAutoCheckin && instance.Preset != "loomy" {
+		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
 		return
 	}
 
@@ -791,6 +823,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		WorkBuddyAutoCheckin:     autoCheckin,
 		WorkBuddyAutoTravel:      autoTravel,
 		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
+		LoomyAutoCheckin:         loomyAutoCheckin,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -890,6 +923,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	mmAutoCheckin, err := resolveMiniMaxCodeAutoCheckin(in.MiniMaxCodeAutoCheckin, existing.MiniMaxCodeAutoCheckin, instance.Preset)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	loomyAutoCheckin := existing.LoomyAutoCheckin
+	if in.LoomyAutoCheckin != nil {
+		loomyAutoCheckin = *in.LoomyAutoCheckin
+	}
+	if loomyAutoCheckin && instance.Preset != "loomy" {
+		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
 		return
 	}
 	// The quota credential is only replaced when the request carries one;
@@ -992,6 +1033,8 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		EncryptedMiniMaxCodeAuth:      existing.EncryptedMiniMaxCodeAuth,
 		MiniMaxCodeAutoCheckin:        mmAutoCheckin,
 		MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
+		EncryptedLoomyAuth:            existing.EncryptedLoomyAuth,
+		LoomyAutoCheckin:              loomyAutoCheckin,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -1024,6 +1067,11 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			s.checkinMiniMaxCodeInstance(ctx, instanceID)
 		})
 	}
+	if loomyAutoCheckin {
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.checkinLoomyInstance(ctx, instanceID)
+		})
+	}
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{
 		ID: instanceID,
 		InstanceSpec: store.InstanceSpec{
@@ -1047,6 +1095,8 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			WorkBuddyAutoTravel:           autoTravel,
 			MiniMaxCodeAutoCheckin:        mmAutoCheckin,
 			MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
+			EncryptedLoomyAuth:            existing.EncryptedLoomyAuth,
+			LoomyAutoCheckin:              loomyAutoCheckin,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),

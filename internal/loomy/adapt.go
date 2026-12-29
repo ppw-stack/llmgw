@@ -259,13 +259,18 @@ func InspectBusiness200(raw []byte) RefusalAction {
 }
 
 func errorJSON(status int, message, errType string) []byte {
-	b, _ := json.Marshal(map[string]any{
+	b, err := json.Marshal(map[string]any{
 		"error": map[string]any{
 			"message": message,
 			"type":    errType,
 			"code":    status,
 		},
 	})
+	if err != nil {
+		// Fall back to a hand-built body so a marshalling failure never yields
+		// an empty or invalid error response.
+		return []byte(fmt.Sprintf(`{"error":{"message":%q,"type":%q,"code":%d}}`, message, errType, status))
+	}
 	return b
 }
 

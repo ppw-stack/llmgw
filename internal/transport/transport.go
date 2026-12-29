@@ -1207,23 +1207,34 @@ func (f *Forwarder) sendAccountRequest(
 	if err != nil || !target.LoomyCompat {
 		return resp, err
 	}
-	return rewriteLoomyResponse(resp, sentBytes), nil
+	return rewriteLoomyResponse(resp, sentBytes, f.log), nil
 }
 
 // rewriteLoomyResponse converts Loomy HTTP 200 business-code refusals, bare
 // proxy 401/403 responses, and ~3 MiB generic 400 errors into standard HTTP
 // error responses so account failover and quarantine behave accurately.
-func rewriteLoomyResponse(resp *http.Response, sentBytes int) *http.Response {
+func rewriteLoomyResponse(resp *http.Response, sentBytes int, log *slog.Logger) *http.Response {
 	if resp == nil {
 		return nil
+	}
+	logReadErr := func(err error) {
+		if log == nil {
+			return
+		}
+		method, path := "", ""
+		if resp.Request != nil {
+			method, path = resp.Request.Method, resp.Request.URL.Path
+		}
+		log.Warn("read loomy response body failed", "method", method, "path", path, "err", err)
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if resp.StatusCode == http.StatusOK {
 		if !strings.Contains(ct, "json") || strings.Contains(ct, "event-stream") {
 			return resp
 		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, loomy.MaxBusinessRefusalBytes+1))
+		raw, err := io.ReadAll(resp.Body)
 		if err != nil {
+			logReadErr(err)
 			return resp
 		}
 		resp.Body.Close()
@@ -1251,6 +1262,7 @@ func rewriteLoomyResponse(resp *http.Response, sentBytes int) *http.Response {
 		resp.StatusCode == http.StatusUnprocessableEntity {
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, loomy.MaxBusinessRefusalBytes))
 		if err != nil {
+			logReadErr(err)
 			return resp
 		}
 		resp.Body.Close()

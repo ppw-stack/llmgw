@@ -227,6 +227,17 @@ func (s *Server) adminLoomy(w http.ResponseWriter, r *http.Request, id *adminIde
 	}
 }
 
+// validLoomyProxyURL reports whether proxyURL is an http/https/socks5/socks5h
+// URL with a non-empty host. It mirrors the validation applied when setting an
+// account proxy so values accepted at SMS sign-in cannot bypass it.
+func validLoomyProxyURL(proxyURL string) bool {
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "socks5" || u.Scheme == "socks5h") && u.Host != ""
+}
+
 func (s *Server) adminLoomySMSSend(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord) {
 	var in struct {
 		Phone      string `json:"phone"`
@@ -251,11 +262,9 @@ func (s *Server) adminLoomySMSSend(w http.ResponseWriter, r *http.Request, id *a
 		}
 	}
 	proxyURL := strings.TrimSpace(in.ProxyURL)
-	if proxyURL != "" {
-		if _, err := url.Parse(proxyURL); err != nil {
-			writeAdminError(w, http.StatusBadRequest, "代理地址格式无效")
-			return
-		}
+	if proxyURL != "" && !validLoomyProxyURL(proxyURL) {
+		writeAdminError(w, http.StatusBadRequest, "代理地址无效（支持 http / https / socks5 / socks5h）")
+		return
 	}
 	ctx, cancel, err := s.loomyContext(r.Context(), rec.EncryptedProxyURL, proxyURL)
 	if err != nil {
@@ -367,7 +376,8 @@ func (s *Server) adminLoomySMSVerify(w http.ResponseWriter, r *http.Request, id 
 		})
 	}
 	if err := s.saveLoomyAccounts(rec, accounts); err != nil {
-		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		s.log.Error("save loomy accounts failed", "request_id", requestID(r), "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "保存 Loomy 账号失败")
 		return
 	}
 	s.audit(r, id.Username, "instance.loomy_login", rec.Name, res.PhoneMask)
@@ -450,7 +460,10 @@ func (s *Server) adminLoomyCheckin(w http.ResponseWriter, r *http.Request, id *a
 	var in struct {
 		UID string `json:"uid"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
 
 	results, err := s.runLoomyCheckin(r.Context(), rec, strings.TrimSpace(in.UID), false)
 	if err != nil {
@@ -502,7 +515,7 @@ func (s *Server) runLoomyCheckin(parent context.Context, rec store.InstanceRecor
 	}
 	if changed {
 		if err := s.saveLoomyAccounts(rec, accounts); err != nil {
-			return results, err
+			return nil, err
 		}
 	}
 	return results, nil
@@ -544,7 +557,8 @@ func (s *Server) adminLoomySetWebSession(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if err := s.saveLoomyAccounts(rec, accounts); err != nil {
-		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		s.log.Error("save loomy accounts failed", "request_id", requestID(r), "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "保存 Loomy 账号失败")
 		return
 	}
 	s.audit(r, id.Username, "instance.loomy_web_session", rec.Name, uid)
@@ -566,12 +580,9 @@ func (s *Server) adminLoomySetAccountProxy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	proxyURL := strings.TrimSpace(in.ProxyURL)
-	if proxyURL != "" {
-		u, err := url.Parse(proxyURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Host == "" {
-			writeAdminError(w, http.StatusBadRequest, "代理地址无效（支持 http / https / socks5 / socks5h）")
-			return
-		}
+	if proxyURL != "" && !validLoomyProxyURL(proxyURL) {
+		writeAdminError(w, http.StatusBadRequest, "代理地址无效（支持 http / https / socks5 / socks5h）")
+		return
 	}
 	accounts, err := s.decryptLoomyAccounts(rec)
 	if err != nil {
@@ -591,7 +602,8 @@ func (s *Server) adminLoomySetAccountProxy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.saveLoomyAccounts(rec, accounts); err != nil {
-		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		s.log.Error("save loomy accounts failed", "request_id", requestID(r), "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "保存 Loomy 账号失败")
 		return
 	}
 	s.audit(r, id.Username, "instance.loomy_proxy", rec.Name, uid)
@@ -624,7 +636,8 @@ func (s *Server) adminLoomyDeleteAccount(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if err := s.saveLoomyAccounts(rec, filtered); err != nil {
-		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		s.log.Error("save loomy accounts failed", "request_id", requestID(r), "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "保存 Loomy 账号失败")
 		return
 	}
 	s.audit(r, id.Username, "instance.loomy_logout_account", rec.Name, uid)

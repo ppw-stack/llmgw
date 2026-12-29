@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -188,6 +189,17 @@ func randomMD5Hex() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// accessKeySecret returns the account-domain HMAC-SHA1 signing key. The
+// built-in default is the public client identifier embedded in the Loomy 2.0.2
+// desktop app; the LOOMY_ACCESS_KEY_SECRET environment variable overrides it
+// for deployments that rotate the client key.
+func accessKeySecret() string {
+	if v := strings.TrimSpace(os.Getenv("LOOMY_ACCESS_KEY_SECRET")); v != "" {
+		return v
+	}
+	return defaultAccessKeySecret
+}
+
 // SignHeaders produces the 9-part HMAC-SHA1 signature headers required by the
 // Loomy account domain (account.xfinfr.com).
 func SignHeaders(method, path string, body []byte, now time.Time) http.Header {
@@ -205,7 +217,7 @@ func SignHeaders(method, path string, body []byte, now time.Time) http.Header {
 		"",
 		"",
 	}, "\n")
-	mac := hmac.New(sha1.New, []byte(defaultAccessKeySecret))
+	mac := hmac.New(sha1.New, []byte(accessKeySecret()))
 	_, _ = mac.Write([]byte(stringToSign))
 	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 

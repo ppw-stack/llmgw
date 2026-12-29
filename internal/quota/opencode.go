@@ -27,10 +27,10 @@ type openCodeWindow struct {
 
 // fetchOpenCodeGo reads the Go allowance windows: the rolling 5 hour, the
 // weekly and the monthly budget of the subscription.
-func (c *Client) fetchOpenCodeGo(ctx context.Context, url, apiKey string) ([]Window, error) {
+func (c *Client) fetchOpenCodeGo(ctx context.Context, url, apiKey string) ([]Window, *Credits, error) {
 	var body openCodeUsage
 	if err := c.getJSON(ctx, url, apiKey, &body); err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("fetch opencode-go quota: %w", err)
 	}
 	windows := make([]Window, 0, 3)
 	for _, source := range []struct {
@@ -64,7 +64,7 @@ func (c *Client) fetchOpenCodeGo(ctx context.Context, url, apiKey string) ([]Win
 		windows = append(windows, window)
 	}
 	if len(windows) == 0 {
-		return nil, fmt.Errorf("unexpected usage response shape")
+		return nil, nil, fmt.Errorf("unexpected usage response shape")
 	}
-	return windows, nil
+	return windows, nil, nil
 }

@@ -1412,6 +1412,7 @@ func (s *Server) refreshWorkBuddyOnce(parent context.Context) {
 	s.autoTravelWorkBuddyOnce(parent)
 	s.refreshWorkBuddyCheckinStatusOnce(parent)
 	s.refreshWorkBuddyCreditsOnce(parent)
+	s.checkinMiniMaxCodeOnce(parent)
 }
 
 // workBuddyCheckinDay returns the WorkBuddy check-in day (China time) for now.

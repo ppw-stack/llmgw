@@ -35,6 +35,25 @@ type Window struct {
 	Status string `json:"status,omitempty"`
 }
 
+// Credits is the credits balance of a vendor that also publishes one, for
+// example MiniMax Code. It is reported beside the plan windows because the
+// credits are spent after the plan's limits, so they are not a window the
+// router counts.
+type Credits struct {
+	// Balance is the remaining credits as the vendor reports it.
+	Balance string `json:"balance"`
+	// UsedPct is the share of the granted credits already spent, 0 to 100.
+	UsedPct float64 `json:"used_pct"`
+	// Used is the granted credits already spent.
+	Used float64 `json:"used"`
+	// Total is the granted credits in the live batches.
+	Total float64 `json:"total"`
+	// RunsOutAt is when the soonest live batch expires, RFC 3339 in UTC.
+	RunsOutAt string `json:"runs_out_at,omitempty"`
+	// Free is true when a live check-in batch still has credits.
+	Free bool `json:"free,omitempty"`
+}
+
 // The window identifiers and their display names.
 const (
 	Window5H      = "5h"
@@ -58,6 +77,8 @@ type Report struct {
 	Supported bool `json:"supported"`
 	// Windows are the allowance windows the vendor reported.
 	Windows []Window `json:"windows"`
+	// Credits is the credits balance, for vendors that publish one.
+	Credits *Credits `json:"credits,omitempty"`
 	// FetchedAt is when the vendor was asked, RFC 3339 in UTC.
 	FetchedAt string `json:"fetched_at,omitempty"`
 	// Error explains why the windows are missing.
@@ -190,12 +211,13 @@ func (s *Service) Report(ctx context.Context, target Target) Report {
 		ctx = netproxy.WithURL(ctx, proxyURL)
 	}
 
-	windows, err := s.client.Fetch(ctx, *p.Quota, target.APIKey, target.Credential)
+	windows, credits, err := s.client.Fetch(ctx, *p.Quota, target.APIKey, target.Credential)
 	report.FetchedAt = time.Now().UTC().Format(time.RFC3339)
 	if err != nil {
 		report.Error = describeError(err, proxyURL)
 	} else {
 		report.Windows = windows
+		report.Credits = credits
 	}
 	s.cache.set(target.ID, report)
 	return report

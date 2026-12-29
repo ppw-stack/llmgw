@@ -15,6 +15,7 @@ import type {
   Model,
   PresetModelCandidate,
   PresetModelCandidates,
+  QuotaCredits,
   QuotaReport,
   QuotaReports,
   QuotaWindow,
@@ -82,6 +83,8 @@ interface InstanceForm {
   workBuddyAutoCheckin: boolean;
   /** WorkBuddy 自动派猫猫旅行 */
   workBuddyAutoTravel: boolean;
+  /** MiniMax Code 每日自动签到 */
+  miniMaxCodeAutoCheckin: boolean;
   maxFails: string;
   cooldownSecs: string;
   timeoutSecs: string;
@@ -105,6 +108,9 @@ const candidatesError = ref('');
 const testingIds = ref<Record<number, boolean>>({});
 const testResults = ref<Record<number, InstanceTestResponse>>({});
 const testErrors = ref<Record<number, string>>({});
+
+/** MiniMax Code 手动签到进行中：按接入点 id 索引。 */
+const mmChecking = ref<Record<number, boolean>>({});
 
 /** WorkBuddy 登录：发起中 / 刷新与退出进行中 / 错误 / 轮询定时器 / 账号级代理编辑。 */
 const wbStarting = ref<Record<number, boolean>>({});
@@ -180,6 +186,15 @@ function quotaMessage(inst: Instance): string {
   return report.error ?? '';
 }
 
+/** 该接入点的积分余额；仅部分厂商（MiniMax Code）提供。 */
+function quotaCredits(inst: Instance): QuotaCredits | undefined {
+  const report = quotaByID.value[inst.id];
+  if (!report?.supported) {
+    return undefined;
+  }
+  return report.credits;
+}
+
 /** 进度条宽度，限制在 0 到 100 之间。 */
 function quotaWidth(pct: number): string {
   const value = Math.min(Math.max(pct, 0), 100);
@@ -251,6 +266,13 @@ const isMagpiePreset = computed<boolean>(() => selectedPreset.value?.id === 'mag
 
 /** 该预设是 WorkBuddy：API Key 可留空，创建后在卡片上完成浏览器登录。 */
 const isWorkBuddyPreset = computed<boolean>(() => selectedPreset.value?.id === 'workbuddy');
+
+/** 该预设是 MiniMax Code：支持每日签到与自动签到。 */
+const isMiniMaxCodePreset = computed<boolean>(
+  () =>
+    selectedPreset.value?.id === 'minimax-code' ||
+    selectedPreset.value?.id === 'minimax-code-global',
+);
 
 /** 该预设需要单独配置额度查询凭证：火山方舟读套餐额度要用 Access Key 对。 */
 const needsQuotaCredential = computed<boolean>(() => selectedPreset.value?.quota?.kind === 'ark');
@@ -398,6 +420,7 @@ function newForm(): InstanceForm {
     magpieWebStoredUrl: '',
     workBuddyAutoCheckin: false,
     workBuddyAutoTravel: false,
+    miniMaxCodeAutoCheckin: false,
     maxFails: '3',
     cooldownSecs: '30',
     timeoutSecs: '0',
@@ -771,6 +794,7 @@ function openEdit(inst: Instance) {
     magpieWebStoredUrl: inst.magpie_web?.url ?? '',
     workBuddyAutoCheckin: inst.workbuddy_auto_checkin,
     workBuddyAutoTravel: inst.workbuddy_auto_travel,
+    miniMaxCodeAutoCheckin: inst.minimax_code_auto_checkin,
     maxFails: String(inst.max_fails),
     cooldownSecs: String(inst.cooldown_secs),
     timeoutSecs: String(inst.timeout_secs),
@@ -966,6 +990,9 @@ async function save() {
     payload.workbuddy_auto_checkin = f.workBuddyAutoCheckin;
     payload.workbuddy_auto_travel = f.workBuddyAutoTravel;
   }
+  if (isMiniMaxCodePreset.value) {
+    payload.minimax_code_auto_checkin = f.miniMaxCodeAutoCheckin;
+  }
 
   const quotaAccessKeyId = f.quotaAccessKeyId.trim();
   const quotaSecretKey = f.quotaSecretKey.trim();
@@ -1074,6 +1101,34 @@ async function resetBreaker(inst: Instance) {
 
 function isWorkBuddyInstance(inst: Instance): boolean {
   return inst.preset === 'workbuddy';
+}
+
+function isMiniMaxCodeInstance(inst: Instance): boolean {
+  return inst.preset === 'minimax-code' || inst.preset === 'minimax-code-global';
+}
+
+/** 手动触发 MiniMax Code 每日签到。 */
+async function checkinMiniMaxCode(inst: Instance) {
+  error.value = '';
+  mmChecking.value[inst.id] = true;
+  try {
+    const res = await api<{ outcome: string; credit: number; streak: number; message?: string }>(
+      `/instances/${inst.id}/minimax-code/checkin`,
+      { method: 'POST' },
+    );
+    await load();
+    if (res.outcome === 'claimed') {
+      showToast(`MiniMax Code 签到成功，获得 ${res.credit} 积分`);
+    } else if (res.outcome === 'done') {
+      showToast('MiniMax Code 今日已签到');
+    } else {
+      showToast(res.message || 'MiniMax Code 今日暂不可签到');
+    }
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    mmChecking.value[inst.id] = false;
+  }
 }
 
 /** 找到并原地更新列表里的接入点对象。 */
@@ -1538,6 +1593,9 @@ onUnmounted(() => {
             连续失败 {{ inst.breaker?.failures }} 次
           </span>
           <code v-if="inst.key_hint" class="small">{{ inst.key_hint }}</code>
+          <span v-if="inst.minimax_code_last_checkin_date" class="small muted">
+            上次签到 {{ inst.minimax_code_last_checkin_date }}
+          </span>
         </div>
         <div class="row">
           <button
@@ -1585,6 +1643,16 @@ onUnmounted(() => {
                     : '登录 WorkBuddy'
               }}
             </span>
+          </button>
+          <button
+            v-if="isMiniMaxCodeInstance(inst)"
+            type="button"
+            class="ghost sm"
+            :disabled="Boolean(mmChecking[inst.id])"
+            @click="checkinMiniMaxCode(inst)"
+          >
+            <AppIcon name="check" :size="13" />
+            <span>{{ mmChecking[inst.id] ? '签到中…' : '签到' }}</span>
           </button>
           <button
             type="button"
@@ -1924,7 +1992,10 @@ onUnmounted(() => {
         <span v-for="model in inst.models" :key="model" class="tag">{{ model }}</span>
       </div>
 
-      <div v-if="quotaWindows(inst).length || quotaMessage(inst)" class="quota-box">
+      <div
+        v-if="quotaWindows(inst).length || quotaCredits(inst) || quotaMessage(inst)"
+        class="quota-box"
+      >
         <span class="quota-title">套餐额度</span>
         <p v-if="quotaMessage(inst)" class="small status-bad">{{ quotaMessage(inst) }}</p>
         <div v-for="w in quotaWindows(inst)" :key="w.id" class="quota-row">
@@ -1939,6 +2010,23 @@ onUnmounted(() => {
           <span class="quota-value">
             已用 {{ quotaPercent(w.used_pct) }}
             <span class="muted">· {{ quotaCountdown(w.resets_at) }}</span>
+          </span>
+        </div>
+        <div v-if="quotaCredits(inst)" class="quota-row">
+          <span class="quota-label">积分</span>
+          <span class="quota-track">
+            <span
+              class="quota-fill"
+              :class="quotaLevel(quotaCredits(inst)?.used_pct ?? 0)"
+              :style="{ width: quotaWidth(quotaCredits(inst)?.used_pct ?? 0) }"
+            />
+          </span>
+          <span class="quota-value">
+            余额 {{ quotaCredits(inst)?.balance }}
+            <span class="muted">
+              · 已用 {{ quotaCredits(inst)?.used }}/{{ quotaCredits(inst)?.total }}
+            </span>
+            <span v-if="quotaCredits(inst)?.free" class="muted"> · 含签到积分</span>
           </span>
         </div>
       </div>
@@ -2093,6 +2181,23 @@ onUnmounted(() => {
             <p class="field-hint">
               开启后，网关每天使用账号池中每个已登录的 WorkBuddy
               账号自动完成签到（每日每账号一次，后台定时执行）。
+            </p>
+          </div>
+        </div>
+
+        <div v-if="isMiniMaxCodePreset" class="checkbox-card">
+          <input
+            id="instance-mm-auto-checkin"
+            v-model="editing.miniMaxCodeAutoCheckin"
+            type="checkbox"
+          />
+          <div class="stack mm-auto-checkin-content">
+            <label for="instance-mm-auto-checkin" class="mm-auto-checkin-label">
+              每日自动签到
+            </label>
+            <p class="field-hint">
+              开启后，网关每天使用该接入点的 MiniMax Code
+              账号自动签到一次（后台定时执行，已签当天则跳过）。
             </p>
           </div>
         </div>
@@ -2551,5 +2656,14 @@ onUnmounted(() => {
   min-height: 320px;
   border: 0;
   background: var(--bg-elevated);
+}
+
+.mm-auto-checkin-content {
+  gap: 4px;
+}
+
+.mm-auto-checkin-label {
+  font-weight: 600;
+  cursor: pointer;
 }
 </style>

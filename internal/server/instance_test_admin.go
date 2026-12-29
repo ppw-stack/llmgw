@@ -68,11 +68,16 @@ func (s *Server) adminTestSavedInstance(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	apiKey, err := s.decryptOptional(rec.EncryptedKey)
+	var apiKey string
+	if isMiniMaxCodePreset(rec.Preset) {
+		apiKey, err = s.resolveMiniMaxCodeAccessToken(r.Context(), *rec)
+	} else {
+		apiKey, err = s.decryptOptional(rec.EncryptedKey)
+	}
 	if err != nil {
 		s.log.Error("decrypt instance key for connectivity test",
 			"request_id", requestID(r), "instance", rec.Name, "err", err)
-		writeAdminError(w, http.StatusInternalServerError, "cannot decrypt stored API key")
+		writeAdminError(w, http.StatusInternalServerError, "cannot resolve stored credential")
 		return
 	}
 	rawProxy, err := s.decryptOptional(rec.EncryptedProxyURL)
@@ -138,11 +143,15 @@ func (s *Server) adminTestInstanceDraft(w http.ResponseWriter, r *http.Request) 
 		apiKey = strings.TrimSpace(*in.APIKey)
 	} else if existing != nil {
 		var err error
-		apiKey, err = s.decryptOptional(existing.EncryptedKey)
+		if isMiniMaxCodePreset(existing.Preset) {
+			apiKey, err = s.resolveMiniMaxCodeAccessToken(r.Context(), *existing)
+		} else {
+			apiKey, err = s.decryptOptional(existing.EncryptedKey)
+		}
 		if err != nil {
 			s.log.Error("decrypt instance key for draft connectivity test",
 				"request_id", requestID(r), "instance", existing.Name, "err", err)
-			writeAdminError(w, http.StatusInternalServerError, "cannot decrypt stored API key")
+			writeAdminError(w, http.StatusInternalServerError, "cannot resolve stored credential")
 			return
 		}
 		usingStoredKey = strings.TrimSpace(apiKey) != ""

@@ -205,6 +205,7 @@ var all = []Preset{
 			"User-Agent":       "MiniMaxAgent",
 			"X-Mavis-Agent-Id": "main",
 			"accept-encoding":  "identity",
+			"x-api-key":        "sk-xxx",
 		},
 		Models: []string{
 			"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",
@@ -227,6 +228,7 @@ var all = []Preset{
 			"User-Agent":       "MiniMaxAgent",
 			"X-Mavis-Agent-Id": "main",
 			"accept-encoding":  "identity",
+			"x-api-key":        "sk-xxx",
 		},
 		Models: []string{
 			"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",

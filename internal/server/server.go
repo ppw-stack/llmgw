@@ -90,6 +90,7 @@ type Server struct {
 	magpieQuota  *magpieQuotaCache
 	magpieWeb    *magpieWebCache
 	workbuddy    *workBuddyManager
+	miniMaxCode  *miniMaxCodeManager
 	deviceTokens *workbuddy.DeviceTokenManager
 	alert        *alert.Notifier
 	// miniMaxCodeHTTP and miniMaxCodeResolveURL let tests point the MiniMax
@@ -147,6 +148,7 @@ func New(o Options) (*Server, error) {
 		magpieQuota:    newMagpieQuotaCache(),
 		magpieWeb:      newMagpieWebCache(),
 		workbuddy:      newWorkBuddyManager(),
+		miniMaxCode:    newMiniMaxCodeManager(),
 		deviceTokens:   workbuddy.NewDeviceTokenManager(o.DataDir, o.Log),
 		alert:          o.Alert,
 	}

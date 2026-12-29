@@ -282,6 +282,8 @@ export interface Instance {
   workbuddy_auto_checkin: boolean;
   /** workbuddy 预设接入点是否开启自动派猫猫旅行 */
   workbuddy_auto_travel: boolean;
+  /** minimax-code 预设接入点的 OAuth 登录状态 */
+  minimax_code_auth?: MiniMaxCodeAuthView;
   /** minimax-code 预设接入点是否开启每日自动签到 */
   minimax_code_auto_checkin: boolean;
   /** minimax-code 最近一次成功签到的日期（Asia/Shanghai） */
@@ -341,6 +343,29 @@ export interface InstancePayload {
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;
+}
+
+/** MiniMax Code 进行中的设备授权登录尝试 */
+export interface MiniMaxCodeLoginView {
+  id: string;
+  status: 'pending' | 'error';
+  verification_url?: string;
+  user_code?: string;
+  expires_at?: string;
+  error?: string;
+}
+
+/** MiniMax Code 预设接入点的 OAuth 登录状态 */
+export interface MiniMaxCodeAuthView {
+  status: 'logged_out' | 'pending' | 'logged_in' | 'expired';
+  user_id?: string;
+  name?: string;
+  email?: string;
+  expires_at?: string;
+  logged_in_at?: string;
+  error?: string;
+  has_legacy_key?: boolean;
+  login?: MiniMaxCodeLoginView;
 }
 
 /** magpie 管理页面的读形式：地址可见，Key 只回显脱敏提示 */

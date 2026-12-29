@@ -94,6 +94,8 @@ CREATE TABLE IF NOT EXISTS instances (
     workbuddy_device_token_enc TEXT NOT NULL DEFAULT '',
     workbuddy_auto_checkin INTEGER NOT NULL DEFAULT 0,
     workbuddy_auto_travel INTEGER NOT NULL DEFAULT 0,
+    minimax_code_auto_checkin INTEGER NOT NULL DEFAULT 0,
+    minimax_code_last_checkin_date TEXT NOT NULL DEFAULT '',
     max_fails       INTEGER NOT NULL DEFAULT 3,
     cooldown_secs   INTEGER NOT NULL DEFAULT 30,
     timeout_secs    INTEGER NOT NULL DEFAULT 0,
@@ -327,6 +329,14 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	if err := migrateInstanceWorkBuddyAutoTravel(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance workbuddy auto travel: %w", err)
+	}
+	if err := migrateInstanceMiniMaxCodeAutoCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance minimax code auto checkin: %w", err)
+	}
+	if err := migrateInstanceMiniMaxCodeLastCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance minimax code last checkin: %w", err)
 	}
 	if err := migrateModelInstanceWindows(ctx, db, log); err != nil {
 		db.Close()
@@ -855,6 +865,48 @@ func migrateInstanceWorkBuddyAutoTravel(ctx context.Context, db *sql.DB, log *sl
 		return fmt.Errorf("add instances workbuddy_auto_travel column: %w", err)
 	}
 	log.Info("added the workbuddy_auto_travel column to instances")
+	return nil
+}
+
+// migrateInstanceMiniMaxCodeAutoCheckin adds the per-instance toggle that
+// enables daily MiniMax Code check-in. Additive and safe to roll back.
+func migrateInstanceMiniMaxCodeAutoCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["minimax_code_auto_checkin"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN minimax_code_auto_checkin INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add instances minimax_code_auto_checkin column: %w", err)
+	}
+	log.Info("added the minimax_code_auto_checkin column to instances")
+	return nil
+}
+
+// migrateInstanceMiniMaxCodeLastCheckin adds the column that records the day
+// of the last successful MiniMax Code check-in. Additive and safe to roll back.
+func migrateInstanceMiniMaxCodeLastCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["minimax_code_last_checkin_date"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN minimax_code_last_checkin_date TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances minimax_code_last_checkin_date column: %w", err)
+	}
+	log.Info("added the minimax_code_last_checkin_date column to instances")
 	return nil
 }
 

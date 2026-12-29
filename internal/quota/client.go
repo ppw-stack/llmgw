@@ -18,6 +18,8 @@ const (
 	KindOpenCodeGo = "opencode-go"
 	KindMiniMax    = "minimax"
 	KindArk        = "ark"
+	// KindMiniMaxCode identifies quota requests for the MiniMax Code endpoint.
+	KindMiniMaxCode = "minimax-code"
 )
 
 // maxQuotaBody caps how much of an upstream response is read.
@@ -68,7 +70,11 @@ func (c *Client) httpClient() *http.Client {
 }
 
 // Fetch asks the vendor about the allowance windows of one subscription.
-func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string, cred Credential) ([]Window, error) {
+//
+// It returns the windows and, for vendors that also publish a credits balance
+// (MiniMax Code), that balance as a separate Credits value. Credits is nil
+// for vendors without one.
+func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string, cred Credential) ([]Window, *Credits, error) {
 	switch spec.Kind {
 	case KindOpenCodeGo:
 		url := spec.URL
@@ -82,12 +88,14 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 			url = c.ResolveURL(url)
 		}
 		return c.fetchMiniMax(ctx, url, apiKey)
+	case KindMiniMaxCode:
+		return c.fetchMiniMaxCode(ctx, spec.URL, apiKey)
 	case KindArk:
 		// The control plane address is compiled in, so the signed request
 		// always goes to the vendor.
 		return c.fetchArk(ctx, cred)
 	default:
-		return nil, fmt.Errorf("unknown quota kind %q", spec.Kind)
+		return nil, nil, fmt.Errorf("unknown quota kind %q", spec.Kind)
 	}
 }
 

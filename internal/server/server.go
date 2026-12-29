@@ -92,6 +92,10 @@ type Server struct {
 	workbuddy    *workBuddyManager
 	deviceTokens *workbuddy.DeviceTokenManager
 	alert        *alert.Notifier
+	// miniMaxCodeHTTP and miniMaxCodeResolveURL let tests point the MiniMax
+	// Code account API at a local server. Production leaves both nil.
+	miniMaxCodeHTTP       *http.Client
+	miniMaxCodeResolveURL func(string) string
 }
 
 func New(o Options) (*Server, error) {

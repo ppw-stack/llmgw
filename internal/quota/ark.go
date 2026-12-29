@@ -75,9 +75,9 @@ type arkAgentWindow struct {
 // volcano variant of SigV4, which differs from AWS in three places - the
 // canonical headers keep a fixed order, the algorithm string has no AWS4
 // prefix and the credential scope ends in "request".
-func (c *Client) fetchArk(ctx context.Context, cred Credential) ([]Window, error) {
+func (c *Client) fetchArk(ctx context.Context, cred Credential) ([]Window, *Credits, error) {
 	if cred.AccessKeyID == "" || cred.SecretAccessKey == "" {
-		return nil, fmt.Errorf("the quota credential is incomplete")
+		return nil, nil, fmt.Errorf("the quota credential is incomplete")
 	}
 	host := c.ArkHost
 	if host == "" {
@@ -87,23 +87,27 @@ func (c *Client) fetchArk(ctx context.Context, cred Credential) ([]Window, error
 	// absolute values instead of percentages.
 	windows, err := c.arkAction(ctx, host, cred, arkActionCodingPlan)
 	if err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("fetch ark coding plan quota: %w", err)
 	}
 	if len(windows) > 0 {
-		return windows, nil
+		return windows, nil, nil
 	}
-	return c.arkAction(ctx, host, cred, arkActionAgentPlan)
+	windows, err = c.arkAction(ctx, host, cred, arkActionAgentPlan)
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetch ark agent plan quota: %w", err)
+	}
+	return windows, nil, nil
 }
 
 // arkAction calls one control plane action and turns its answer into windows.
 func (c *Client) arkAction(ctx context.Context, host string, cred Credential, action string) ([]Window, error) {
 	endpoint, headers, err := signArkRequest(host, cred, action, arkOpenAPIRegion, time.Now())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("sign ark request: %w", err)
 	}
 	var body arkQuotaResponse
 	if err := c.postJSON(ctx, endpoint, headers, &body); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ark %s: %w", action, err)
 	}
 	if body.ResponseMetadata.Error != nil {
 		code := body.ResponseMetadata.Error.Code

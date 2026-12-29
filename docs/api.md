@@ -158,10 +158,23 @@ GET /admin/api/provider-presets
 
 | id | 名称 | OpenAI Base URL | Anthropic Base URL |
 |---|---|---|---|
+| `minimax-code` | MiniMax Code（国内） | `https://agent.minimax.cn/mavis/api/v1/llm/v1` | `https://agent.minimax.cn/mavis/api/v1/llm` |
+| `minimax-code-global` | MiniMax Code（国际） | `https://agent.minimax.io/mavis/api/v1/llm/v1` | `https://agent.minimax.io/mavis/api/v1/llm` |
 | `opencode-go` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `https://opencode.ai/inference/go/anthropic` |
 | `ark-coding-plan-cn` | 火山方舟（Coding Plan） | `https://ark.cn-beijing.volces.com/api/coding/v3` | `https://ark.cn-beijing.volces.com/api/coding` |
 | `workbuddy` | WorkBuddy | `https://www.workbuddy.cn/v2` | — |
 | `magpie` | Magpie（自托管） | `http://127.0.0.1:3425/v1` | `http://127.0.0.1:3425` |
+
+`minimax-code` 与 `minimax-code-global` 是 MiniMax 自家编程工具 MiniMax Code 的独立端点，
+走 `agent.minimax.cn` / `agent.minimax.io` 下的 `mavis` 网关，与 MiniMax 编码套餐
+（`minimax-mplan-*`，走 `api.minimax.*`）不是同一入口。两者都用账号 OAuth access token
+（`Authorization: Bearer`）认证，国内与国际站点的 token 不通用。网关在 OpenAI 协议上请求
+`<base>/chat/completions`、在 Anthropic 协议上请求 `<base>/v1/messages`，因此预设的
+OpenAI Base URL 以 `/v1` 结尾、Anthropic Base URL 少一段 `/v1`。这两个预设声明了
+`minimax-code` 额度接口：网关用账号的 OAuth access token 调用 MiniMax Code 的签名账号
+API，读取 M Plan 的 5 小时 / 每周窗口（`remains_percent`，回退 `coding_plan/remains`）
+和积分账本（`credit/details`），额度报告里 `windows` 之外还会附带 `credits` 积分余额。
+积分是套餐上限之后的补充额度，不参与路由降级；额度查询失败时只在报告里给出 `error`。
 
 `magpie` 是自托管预设，与其它内置端点不同：`openai_base_url` / `anthropic_base_url`
 只是默认值，创建接入点时可以用 `endpoints` 覆盖成实际部署地址；模型列表也不内置，
@@ -171,10 +184,11 @@ GET /admin/api/provider-presets
 
 网关在 OpenAI 协议上请求 `<base>/chat/completions`，在 Anthropic 协议上请求 `<base>/v1/messages`，所以同一家厂商的两个 Base URL 不一定只差一段路径。
 
-OpenCode Go 与 MiniMax 编码套餐直接用上游 Key 查额度；火山方舟 Coding Plan 需要在接入点上另填一组访问密钥，见「[套餐额度](#套餐额度)」。
+OpenCode Go 与 MiniMax 编码套餐直接用上游 Key 查额度；MiniMax Code 用账号 OAuth access token 走签名账号 API 查套餐窗口与积分；火山方舟 Coding Plan 需要在接入点上另填一组访问密钥，见「[套餐额度](#套餐额度)」。
 
 使用内置端点时要注意上游自己的要求：
 
+- `minimax-code` / `minimax-code-global`：认证使用 MiniMax Code 账号的 OAuth access token（设备登录签发），不是 M Plan API Key；国内与国际站点的 token 不通用。预设会固定注入 MiniMax Code 客户端要求的头（`User-Agent: MiniMaxAgent`、`X-Mavis-Agent-Id: main`、`accept-encoding: identity`），并剥离第三方客户端指纹头；会话粘性用 `X-Mavis-Session-Id`，客户端带了则原样透传，没带时网关按对话前缀派生稳定值注入。建议模型名为 MiniMax Code 暴露的编程模型（`MiniMax-M4`、`MiniMax-M3.1-Flash-Preview`、`MiniMax-M3`、`MiniMax-M2.7`、`MiniMax-M2.7-highspeed`、`DeepSeek-Flash`）。
 - `opencode-go`：上游强制要求每个请求带 `x-opencode-session`，缺失直接返回 `400 MissingSessionID`。网关原样透传客户端请求头，Claude Code / Codex / ZCode / Pi / Hermes 这类自带会话头的客户端可直接使用；裸 SDK 客户端需要自己带上这个头，值必须在同一对话内保持稳定。
 - `ark-coding-plan-cn`：只有 `/api/coding` 系列的地址才扣套餐额度，`/api/v3` 不扣额度而是另外计费；套餐额度也只在编程 / Agent 类工具中生效。
 - `workbuddy`：WorkBuddy 产品网关只有 OpenAI 聊天入口，路径是 `/v2/chat/completions`，所以预设的 OpenAI Base URL 以 `/v2` 结尾；没有 Anthropic 入口。**上游只接受流式请求**（`stream: true`；非流式请求会返回业务码 `11101`）。可以填桌面端登录态的 Bearer access token，也可以留空改走下方登录接口；账号池生效后网关会按所选账号注入 `X-User-Id`、`X-Domain`、`X-Enterprise-Id` / `X-Tenant-Id`。预设建议模型名为 WorkBuddy 官方模型 ID（`hy4.1-flash`、`deepseek-v4.1-flash`、`glm-5.3-flash`、`kimi-k3.1-pro`，来自 WorkBuddy 产品配置；查询 `/v2/models` 不可用时按预设建议或手填）。该预设在 `provider-presets` 响应中附带 `model_multipliers`（各官方模型 ID 对应的 credits 倍率，如 `hy4.1-flash: "0.00"`、`kimi-k3.1-pro: "0.97"`），控制台据此展示倍率参考。

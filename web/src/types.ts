@@ -282,6 +282,10 @@ export interface Instance {
   workbuddy_auto_checkin: boolean;
   /** workbuddy 预设接入点是否开启自动派猫猫旅行 */
   workbuddy_auto_travel: boolean;
+  /** minimax-code 预设接入点是否开启每日自动签到 */
+  minimax_code_auto_checkin: boolean;
+  /** minimax-code 最近一次成功签到的日期（Asia/Shanghai） */
+  minimax_code_last_checkin_date?: string;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -332,6 +336,8 @@ export interface InstancePayload {
   workbuddy_auto_checkin?: boolean;
   /** workbuddy 预设接入点是否开启自动派猫猫旅行 */
   workbuddy_auto_travel?: boolean;
+  /** minimax-code 预设接入点是否开启每日自动签到 */
+  minimax_code_auto_checkin?: boolean;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;
@@ -447,6 +453,22 @@ export interface QuotaWindow {
   status?: string;
 }
 
+/** 积分余额：部分厂商（MiniMax Code）在套餐窗口之外单独公布积分 */
+export interface QuotaCredits {
+  /** 剩余积分，厂商原始格式 */
+  balance: string;
+  /** 已用积分占授予总量的百分比，0 到 100 */
+  used_pct: number;
+  /** 已用积分 */
+  used: number;
+  /** 授予积分总量 */
+  total: number;
+  /** 最近一批积分的到期时间，RFC 3339 */
+  runs_out_at?: string;
+  /** 是否仍有未过期的签到积分 */
+  free?: boolean;
+}
+
 /** GET /admin/api/quota 中单个接入点的额度 */
 export interface QuotaReport {
   instance_id: number;
@@ -455,6 +477,8 @@ export interface QuotaReport {
   /** 该接入点的内置端点是否提供额度接口 */
   supported: boolean;
   windows: QuotaWindow[];
+  /** 积分余额；仅部分厂商提供 */
+  credits?: QuotaCredits;
   /** 查询上游的时间，RFC 3339 */
   fetched_at?: string;
   /** 查询失败的原因 */

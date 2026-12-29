@@ -165,6 +165,75 @@ var all = []Preset{
 		Models:           []string{"MiniMax-M3.1-Flash"},
 		Quota:            &QuotaSpec{Kind: "minimax", URL: "https://api.minimax.cn/v1/token_plan/remains"},
 	},
+	// MiniMax Code is MiniMax's own coding agent (desktop / web / CLI). Unlike
+	// the M Plan presets, it is a separate endpoint: the chat API is served
+	// under the "mavis" gateway on the agent hosts, and it authenticates with
+	// the account's OAuth access token (the token issued by MiniMax Code's
+	// device sign-in) rather than an M Plan API key. The two sites are
+	// separate: the China site and the international site do not accept each
+	// other's tokens.
+	//
+	// The gateway appends /chat/completions to the OpenAI base and /v1/messages
+	// to the Anthropic base, so the OpenAI base is the /v1 path and the
+	// Anthropic base is one segment above it.
+	//
+	// The suggestion list is the coding-oriented set MiniMax Code exposes:
+	// M4 for planning and review, the M3.1 Flash / M3 / M2.7 family for
+	// implementation, and the bundled third-party DeepSeek-Flash.
+	//
+	// The outbound headers mirror what MiniMax Code's own client sends:
+	// the fixed MiniMaxAgent User-Agent and Mavis agent id, and
+	// accept-encoding: identity so the streaming response is not buffered by
+	// a transparent gzip. Session affinity uses X-Mavis-Session-Id; the
+	// gateway derives a stable value when the client omits it.
+	//
+	// No quota declaration: MiniMax Code reports its plan windows and credits
+	// through its own signed account API, which is not the plain
+	// token_plan/remains endpoint the M Plan presets use.
+	{
+		ID:                 "minimax-code",
+		Family:             "minimax-code",
+		FamilyName:         "MiniMax Code",
+		VariantName:        "国内",
+		DefaultName:        "minimax-code",
+		DocsURL:            "https://agent.minimax.cn",
+		OpenAIBaseURL:      "https://agent.minimax.cn/mavis/api/v1/llm/v1",
+		AnthropicBaseURL:   "https://agent.minimax.cn/mavis/api/v1/llm",
+		SessionHeader:      "X-Mavis-Session-Id",
+		StripClientHeaders: true,
+		Headers: map[string]string{
+			"User-Agent":       "MiniMaxAgent",
+			"X-Mavis-Agent-Id": "main",
+			"accept-encoding":  "identity",
+		},
+		Models: []string{
+			"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",
+			"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "DeepSeek-Flash",
+		},
+		Quota: &QuotaSpec{Kind: "minimax-code", URL: "https://www.minimaxi.com"},
+	},
+	{
+		ID:                 "minimax-code-global",
+		Family:             "minimax-code",
+		FamilyName:         "MiniMax Code",
+		VariantName:        "国际",
+		DefaultName:        "minimax-code-global",
+		DocsURL:            "https://agent.minimax.io",
+		OpenAIBaseURL:      "https://agent.minimax.io/mavis/api/v1/llm/v1",
+		AnthropicBaseURL:   "https://agent.minimax.io/mavis/api/v1/llm",
+		SessionHeader:      "X-Mavis-Session-Id",
+		StripClientHeaders: true,
+		Headers: map[string]string{
+			"User-Agent":       "MiniMaxAgent",
+			"X-Mavis-Agent-Id": "main",
+			"accept-encoding":  "identity",
+		},
+		Models: []string{
+			"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",
+			"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "DeepSeek-Flash",
+		},
+		Quota: &QuotaSpec{Kind: "minimax-code", URL: "https://platform.minimax.io"},
+	},
 	// OpenCode Go is the monthly subscription of the OpenCode console. The
 	// gateway appends /chat/completions to the OpenAI base and /v1/messages
 	// to the Anthropic one, so the two bases differ by one path segment.

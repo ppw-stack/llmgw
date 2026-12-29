@@ -27,6 +27,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "workbuddy-pusher" {
+		os.Exit(runWorkBuddyPusher(os.Args[2:]))
+	}
 	var (
 		configPath  = flag.String("config", "config.yaml", "path to config file")
 		addr        = flag.String("addr", "", "override server.addr")
@@ -141,6 +144,7 @@ func main() {
 		Log:              logger,
 		UI:               webui.Handler(),
 		Alert:            notifier,
+		DataDir:          filepath.Dir(cfg.Database.Path),
 	})
 	if err != nil {
 		logger.Error("initialize server", "err", err)
@@ -165,6 +169,11 @@ func main() {
 	go func() {
 		defer close(workBuddyDone)
 		srv.StartWorkBuddyRefresh(ctx)
+	}()
+	deviceTokensDone := make(chan struct{})
+	go func() {
+		defer close(deviceTokensDone)
+		srv.StartWorkBuddyDeviceTokens(ctx)
 	}()
 	if days := cfg.Database.RetentionDays; days > 0 {
 		go pruneHistory(ctx, st, logger, days)
@@ -202,6 +211,7 @@ func main() {
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	<-workBuddyDone
+	<-deviceTokensDone
 	notifier.Close()
 	if err := st.Close(); err != nil {
 		logger.Error("close database", "err", err)

@@ -595,45 +595,61 @@ func TestWorkBuddyPresetLocksHeadersAndStripsClientFingerprints(t *testing.T) {
 	}
 	for i, h := range captured {
 		for k, want := range map[string]string{
-			"Accept":              "text/event-stream",
-			"User-Agent":          preset.WorkBuddyChatUserAgent,
-			"X-IDE-Type":          "WorkBuddy",
-			"X-IDE-Name":          "WorkBuddy",
-			"X-IDE-Version":       preset.WorkBuddyClientVersion,
-			"X-Product":           "SaaS",
-			"X-Private-Data":      "true",
-			"X-Requested-With":    "XMLHttpRequest",
-			"X-Codebuddy-Request": "1",
-			"X-Agent-Intent":      "craft",
-			"X-Agent-Purpose":     "conversation",
-			"X-Agent-Type":        "main",
-			"X-Custom-Channel-Id": "unknown",
-			"X-User-Id":           "manual-uid",
-			"Authorization":       "Bearer " + upstreamTestKey(),
+			"Accept":                      "application/json",
+			"User-Agent":                  preset.WorkBuddyChatUserAgent,
+			"X-IDE-Type":                  "WorkBuddy",
+			"X-IDE-Name":                  "WorkBuddy",
+			"X-IDE-Version":               preset.WorkBuddyClientVersion,
+			"X-Client-Version":            preset.WorkBuddyClientVersion,
+			"X-Client-Platform":           preset.WorkBuddyClientPlatform,
+			"X-Client-Product":            preset.WorkBuddyClientProduct,
+			"X-Product":                   "SaaS",
+			"X-Private-Data":              "false",
+			"X-Agent-Intent":              "craft",
+			"X-Agent-Purpose":             "conversation",
+			"X-Agent-Type":                "main",
+			"X-Agent-Runtime":             "local-agent",
+			"X-Agent-Core":                "agent-cli",
+			"X-Feature-Module":            "local-task",
+			"X-Stainless-Lang":            "js",
+			"X-Stainless-Package-Version": preset.WorkBuddyOpenAISDKVersion,
+			"X-Stainless-OS":              "Windows",
+			"X-Stainless-Arch":            "x64",
+			"X-Stainless-Runtime":         "node",
+			"X-Stainless-Runtime-Version": preset.WorkBuddyNodeVersion,
+			"X-Stainless-Retry-Count":     "0",
+			"X-User-Id":                   "manual-uid",
+			"Authorization":               "Bearer " + upstreamTestKey(),
 		} {
 			if got := h.Get(k); got != want {
 				t.Errorf("call %d header %q = %q, want %q", i, k, got, want)
 			}
 		}
-		for _, traceHdr := range []string{
-			"X-Conversation-ID",
+		if conv := h.Get("X-Conversation-ID"); len(conv) != 36 || strings.Count(conv, "-") != 4 || conv[14] != '7' {
+			t.Errorf("call %d header X-Conversation-ID = %q, want UUIDv7", i, conv)
+		}
+		for _, hexHdr := range []string{
 			"X-Conversation-Request-ID",
 			"X-Conversation-Message-ID",
 			"X-Request-ID",
 			"X-Root-Request-ID",
 		} {
-			got := h.Get(traceHdr)
-			if len(got) != 36 || strings.Count(got, "-") != 4 {
-				t.Errorf("call %d header %q = %q, want UUID", i, traceHdr, got)
+			got := h.Get(hexHdr)
+			if len(got) != 32 || strings.Contains(got, "-") {
+				t.Errorf("call %d header %q = %q, want 32-hex", i, hexHdr, got)
 			}
 		}
-		if h.Get("X-Root-Request-ID") != h.Get("X-Request-ID") {
-			t.Errorf("call %d X-Root-Request-ID=%q != X-Request-ID=%q",
-				i, h.Get("X-Root-Request-ID"), h.Get("X-Request-ID"))
+		if h.Get("X-Conversation-Message-ID") != h.Get("X-Request-ID") {
+			t.Errorf("call %d X-Conversation-Message-ID=%q != X-Request-ID=%q",
+				i, h.Get("X-Conversation-Message-ID"), h.Get("X-Request-ID"))
+		}
+		if h.Get("X-Trace-ID") == "" || h.Get("X-B3-TraceId") != h.Get("X-Trace-ID") || h.Get("traceparent") == "" || !strings.Contains(h.Get("baggage"), "workbuddy.client_platform=pc") {
+			t.Errorf("call %d incomplete trace/baggage headers: trace=%q b3=%q tp=%q baggage=%q",
+				i, h.Get("X-Trace-ID"), h.Get("b3"), h.Get("traceparent"), h.Get("baggage"))
 		}
 		for _, stripped := range []string{
-			"X-Stainless-Lang",
-			"X-Stainless-Os",
+			"X-Requested-With",
+			"X-Codebuddy-Request",
 			"Sec-Fetch-Mode",
 			"Sec-Ch-Ua",
 			"Origin",

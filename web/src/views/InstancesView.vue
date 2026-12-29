@@ -22,6 +22,8 @@ import type {
   WorkBuddyAuthView,
   WorkBuddyCheckinStatus,
   WorkBuddyCreditsInfo,
+  WorkBuddyDeviceTokenConfigResponse,
+  WorkBuddyDeviceTokenStatusView,
   WorkBuddyLoginResponse,
   WorkBuddyTravelStatus,
 } from '../types';
@@ -117,7 +119,38 @@ const wbProxyEditor = ref<{
   value: string;
   hasAuth: boolean;
 } | null>(null);
+const wbDeviceTokenAccountEditor = ref<{
+  instanceId: number;
+  uid: string;
+  profile: string;
+  token: string;
+  ttlSeconds: string;
+} | null>(null);
+const wbDeviceTokenModal = ref<{
+  instanceId: number;
+  instanceName: string;
+  sdkEnabled: boolean;
+  sdkIntervalSecs: string;
+  clientPlatform: string;
+  feederUrl: string;
+  feederApiKey: string;
+  feederHasKey: boolean;
+  clearFeederApiKey: boolean;
+  feederDefaultProfile: string;
+  feederIntervalSecs: string;
+  allowPrivateFeeder: boolean;
+  hasPushToken: boolean;
+  generatedPushToken: string;
+  pushTokenBusy: boolean;
+  pushToken: string;
+  pushTtlSeconds: string;
+  saving: boolean;
+  pushing: boolean;
+  error: string;
+} | null>(null);
+const wbDeviceTokenBusy = ref<Record<number, boolean>>({});
 const wbPollTimers = new Map<number, number>();
+const wbDeviceTokenPollTimers = new Map<number, number>();
 
 /** 弹窗草稿连通性测试状态。 */
 const draftTesting = ref(false);
@@ -1084,6 +1117,496 @@ function patchInstanceAuth(id: number, auth: WorkBuddyAuthView): void {
   }
 }
 
+function patchInstanceDeviceToken(id: number, dt: WorkBuddyDeviceTokenStatusView): void {
+  const inst = instances.value.find((item) => item.id === id);
+  if (inst?.workbuddy_auth) {
+    inst.workbuddy_auth.device_token = dt;
+    if (dt.accounts) {
+      const byUID = new Map(dt.accounts.map((a) => [a.uid, a]));
+      for (const acct of inst.workbuddy_auth.accounts) {
+        const matched = byUID.get(acct.uid);
+        if (matched) {
+          acct.device_token_ready = matched.ready;
+          acct.device_token_stale = Boolean(matched.stale);
+          acct.device_token_source = matched.source;
+          if (matched.profile) {
+            acct.device_token_profile = matched.profile;
+          } else {
+            delete acct.device_token_profile;
+          }
+        }
+      }
+    }
+  }
+}
+
+function stopWorkBuddyDeviceTokenPoll(id: number): void {
+  const timer = wbDeviceTokenPollTimers.get(id);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    wbDeviceTokenPollTimers.delete(id);
+  }
+}
+
+function isBootstrapActive(state: string | undefined): boolean {
+  return (
+    state === 'downloading_sdk' ||
+    state === 'extracting_sdk' ||
+    state === 'downloading_node' ||
+    state === 'initializing'
+  );
+}
+
+function scheduleWorkBuddyDeviceTokenPoll(id: number): void {
+  stopWorkBuddyDeviceTokenPoll(id);
+  const timer = window.setTimeout(() => {
+    void pollWorkBuddyDeviceTokenStatus(id);
+  }, 2000);
+  wbDeviceTokenPollTimers.set(id, timer);
+}
+
+async function pollWorkBuddyDeviceTokenStatus(id: number): Promise<void> {
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(`/instances/${id}/workbuddy/device-token`);
+    patchInstanceDeviceToken(id, dt);
+    if (
+      isBootstrapActive(dt.bootstrap.state) ||
+      (dt.config.sdk_enabled && !dt.ready && dt.sdk?.running)
+    ) {
+      scheduleWorkBuddyDeviceTokenPoll(id);
+    } else {
+      stopWorkBuddyDeviceTokenPoll(id);
+    }
+  } catch {
+    stopWorkBuddyDeviceTokenPoll(id);
+  }
+}
+
+function wbDeviceTokenStatusLabel(dt: WorkBuddyDeviceTokenStatusView | undefined): string {
+  if (!dt) {
+    return '未启用';
+  }
+  if (isBootstrapActive(dt.bootstrap.state)) {
+    return '下载初始化中';
+  }
+  if (dt.ready) {
+    return dt.stale ? '令牌陈旧' : '风控令牌就绪';
+  }
+  if (dt.config.sdk_enabled || dt.config.feeder_url) {
+    return '待获取';
+  }
+  return '未启用';
+}
+
+function wbDeviceTokenStatusClass(dt: WorkBuddyDeviceTokenStatusView | undefined): string {
+  if (!dt) {
+    return 'off';
+  }
+  if (isBootstrapActive(dt.bootstrap.state)) {
+    return 'accent';
+  }
+  if (dt.ready) {
+    return dt.stale ? 'accent' : 'ok';
+  }
+  if (dt.bootstrap.state === 'error' || dt.sdk?.last_error || dt.feeder?.last_error) {
+    return 'danger';
+  }
+  return 'off';
+}
+
+function wbDeviceTokenSourceLabel(source: string | undefined): string {
+  switch (source) {
+    case 'sdk':
+      return '内置官方 SDK';
+    case 'sdk_profile':
+      return 'Wine 专属分区';
+    case 'feeder':
+      return 'HTTP Feeder';
+    case 'feeder_profile':
+      return 'Feeder 专属 Profile';
+    case 'push_global':
+    case 'push':
+      return '全局推送';
+    case 'push_account':
+      return '按号推送';
+    default:
+      return '未配置';
+  }
+}
+
+async function bootstrapWorkBuddySDK(inst: Instance, force = false): Promise<void> {
+  wbDeviceTokenBusy.value = { ...wbDeviceTokenBusy.value, [inst.id]: true };
+  wbErrors.value = omitKey(wbErrors.value, inst.id);
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(
+      `/instances/${inst.id}/workbuddy/device-token/bootstrap`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ force, enable_sdk: true }),
+      },
+    );
+    patchInstanceDeviceToken(inst.id, dt);
+    scheduleWorkBuddyDeviceTokenPoll(inst.id);
+    showToast(force ? '已开始重新下载官方 Turing SDK…' : '已开始下载并初始化官方 Turing SDK…');
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbDeviceTokenBusy.value = omitKey(wbDeviceTokenBusy.value, inst.id);
+  }
+}
+
+async function refreshWorkBuddyDeviceToken(inst: Instance): Promise<void> {
+  wbDeviceTokenBusy.value = { ...wbDeviceTokenBusy.value, [inst.id]: true };
+  wbErrors.value = omitKey(wbErrors.value, inst.id);
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(
+      `/instances/${inst.id}/workbuddy/device-token/refresh`,
+      { method: 'POST' },
+    );
+    patchInstanceDeviceToken(inst.id, dt);
+    scheduleWorkBuddyDeviceTokenPoll(inst.id);
+    showToast(`已触发「${inst.name}」风控令牌刷新`);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbDeviceTokenBusy.value = omitKey(wbDeviceTokenBusy.value, inst.id);
+  }
+}
+
+async function rebootstrapCurrentModalSDK(): Promise<void> {
+  const modal = wbDeviceTokenModal.value;
+  if (!modal) {
+    return;
+  }
+  const inst = instances.value.find((item) => item.id === modal.instanceId);
+  if (!inst) {
+    return;
+  }
+  await bootstrapWorkBuddySDK(inst, true);
+}
+
+function openWorkBuddyDeviceTokenModal(inst: Instance): void {
+  const dt = inst.workbuddy_auth?.device_token;
+  wbDeviceTokenModal.value = {
+    instanceId: inst.id,
+    instanceName: inst.name,
+    sdkEnabled: dt?.config.sdk_enabled ?? false,
+    sdkIntervalSecs: String(dt?.config.sdk_interval_secs ?? 240),
+    clientPlatform: dt?.config.client_platform ?? '',
+    feederUrl: dt?.config.feeder_url ?? '',
+    feederApiKey: '',
+    feederHasKey: dt?.config.feeder_has_key ?? false,
+    clearFeederApiKey: false,
+    feederDefaultProfile: dt?.config.feeder_default_profile ?? '',
+    feederIntervalSecs: String(dt?.config.feeder_interval_secs ?? 120),
+    allowPrivateFeeder: dt?.config.allow_private_feeder ?? false,
+    hasPushToken: dt?.config.has_push_token ?? false,
+    generatedPushToken: '',
+    pushTokenBusy: false,
+    pushToken: '',
+    pushTtlSeconds: '600',
+    saving: false,
+    pushing: false,
+    error: '',
+  };
+}
+
+function workBuddyPusherCommand(instanceId: number, token: string): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080';
+  const tok = token || '<你的推票密钥>';
+  return `llmgw workbuddy-pusher --url ${origin} --instance ${instanceId} --token ${tok}`;
+}
+
+async function generateWorkBuddyPushToken(): Promise<void> {
+  const modal = wbDeviceTokenModal.value;
+  if (!modal) {
+    return;
+  }
+  if (modal.hasPushToken && !confirmAction('重新生成推票密钥会使旧密钥立即失效，确定继续？')) {
+    return;
+  }
+  modal.pushTokenBusy = true;
+  modal.error = '';
+  try {
+    const res = await api<WorkBuddyDeviceTokenConfigResponse>(
+      `/instances/${modal.instanceId}/workbuddy/device-token/config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          sdk_enabled: modal.sdkEnabled,
+          sdk_interval_secs: Number(modal.sdkIntervalSecs.trim() || '240'),
+          client_platform: modal.clientPlatform,
+          feeder_url: modal.feederUrl.trim(),
+          feeder_default_profile: modal.feederDefaultProfile.trim(),
+          feeder_interval_secs: Number(modal.feederIntervalSecs.trim() || '120'),
+          allow_private_feeder: modal.allowPrivateFeeder,
+          generate_push_token: true,
+        }),
+      },
+    );
+    patchInstanceDeviceToken(modal.instanceId, res);
+    modal.hasPushToken = res.config.has_push_token;
+    modal.generatedPushToken = res.generated_push_token ?? '';
+    showToast('已生成专用推票密钥（仅展示这一次，请及时复制）');
+  } catch (e) {
+    modal.error = errorMessage(e);
+  } finally {
+    modal.pushTokenBusy = false;
+  }
+}
+
+async function clearWorkBuddyPushToken(): Promise<void> {
+  const modal = wbDeviceTokenModal.value;
+  if (!modal) {
+    return;
+  }
+  if (
+    !confirmAction('清除推票密钥后，远程 llmgw workbuddy-pusher 将无法继续推送令牌，确定清除？')
+  ) {
+    return;
+  }
+  modal.pushTokenBusy = true;
+  modal.error = '';
+  try {
+    const res = await api<WorkBuddyDeviceTokenConfigResponse>(
+      `/instances/${modal.instanceId}/workbuddy/device-token/config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          sdk_enabled: modal.sdkEnabled,
+          sdk_interval_secs: Number(modal.sdkIntervalSecs.trim() || '240'),
+          client_platform: modal.clientPlatform,
+          feeder_url: modal.feederUrl.trim(),
+          feeder_default_profile: modal.feederDefaultProfile.trim(),
+          feeder_interval_secs: Number(modal.feederIntervalSecs.trim() || '120'),
+          allow_private_feeder: modal.allowPrivateFeeder,
+          clear_push_token: true,
+        }),
+      },
+    );
+    patchInstanceDeviceToken(modal.instanceId, res);
+    modal.hasPushToken = false;
+    modal.generatedPushToken = '';
+    showToast('已清除推票密钥');
+  } catch (e) {
+    modal.error = errorMessage(e);
+  } finally {
+    modal.pushTokenBusy = false;
+  }
+}
+
+function closeWorkBuddyDeviceTokenModal(): void {
+  wbDeviceTokenModal.value = null;
+}
+
+const currentDeviceTokenStatus = computed<WorkBuddyDeviceTokenStatusView | undefined>(() => {
+  const modal = wbDeviceTokenModal.value;
+  if (!modal) {
+    return undefined;
+  }
+  return instances.value.find((item) => item.id === modal.instanceId)?.workbuddy_auth?.device_token;
+});
+
+async function saveWorkBuddyDeviceTokenConfig(): Promise<void> {
+  const modal = wbDeviceTokenModal.value;
+  if (!modal) {
+    return;
+  }
+  const sdkInterval = Number(modal.sdkIntervalSecs.trim() || '240');
+  const feederInterval = Number(modal.feederIntervalSecs.trim() || '120');
+  if (!Number.isInteger(sdkInterval) || sdkInterval < 60 || sdkInterval > 600) {
+    modal.error = 'SDK 刷新间隔需为 60~600 之间的整数秒';
+    return;
+  }
+  if (!Number.isInteger(feederInterval) || feederInterval < 15 || feederInterval > 600) {
+    modal.error = 'Feeder 刷新间隔需为 15~600 之间的整数秒';
+    return;
+  }
+  modal.saving = true;
+  modal.error = '';
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(
+      `/instances/${modal.instanceId}/workbuddy/device-token/config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          sdk_enabled: modal.sdkEnabled,
+          sdk_interval_secs: sdkInterval,
+          client_platform: modal.clientPlatform,
+          feeder_url: modal.feederUrl.trim(),
+          feeder_api_key: modal.feederApiKey.trim(),
+          clear_feeder_api_key: modal.clearFeederApiKey,
+          feeder_default_profile: modal.feederDefaultProfile.trim(),
+          feeder_interval_secs: feederInterval,
+          allow_private_feeder: modal.allowPrivateFeeder,
+        }),
+      },
+    );
+    patchInstanceDeviceToken(modal.instanceId, dt);
+    if (modal.sdkEnabled || modal.feederUrl.trim()) {
+      scheduleWorkBuddyDeviceTokenPoll(modal.instanceId);
+    }
+    showToast(`已保存「${modal.instanceName}」的风控令牌配置`);
+    closeWorkBuddyDeviceTokenModal();
+  } catch (e) {
+    modal.error = errorMessage(e);
+  } finally {
+    modal.saving = false;
+  }
+}
+
+async function pushGlobalWorkBuddyDeviceToken(): Promise<void> {
+  const modal = wbDeviceTokenModal.value;
+  if (!modal) {
+    return;
+  }
+  const tok = modal.pushToken.trim();
+  if (!tok) {
+    modal.error = '请输入要推送的 X-Device-Token';
+    return;
+  }
+  const ttl = Number(modal.pushTtlSeconds.trim() || '600');
+  if (!Number.isInteger(ttl) || ttl < 0 || ttl > 86400) {
+    modal.error = 'TTL 需为 0~86400 之间的整数秒（0 表示不设硬过期）';
+    return;
+  }
+  modal.pushing = true;
+  modal.error = '';
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(
+      `/instances/${modal.instanceId}/workbuddy/device-token`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ token: tok, ttl_seconds: ttl }),
+      },
+    );
+    patchInstanceDeviceToken(modal.instanceId, dt);
+    modal.pushToken = '';
+    showToast('已推送全局风控令牌（仅驻内存）');
+  } catch (e) {
+    modal.error = errorMessage(e);
+  } finally {
+    modal.pushing = false;
+  }
+}
+
+async function clearAllWorkBuddyDeviceTokenPushes(): Promise<void> {
+  const modal = wbDeviceTokenModal.value;
+  if (!modal) {
+    return;
+  }
+  if (!confirmAction(`确定清除「${modal.instanceName}」的全部内存推送令牌？`)) {
+    return;
+  }
+  modal.pushing = true;
+  modal.error = '';
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(
+      `/instances/${modal.instanceId}/workbuddy/device-token?all=1`,
+      { method: 'DELETE' },
+    );
+    patchInstanceDeviceToken(modal.instanceId, dt);
+    showToast('已清除全部内存推送令牌');
+  } catch (e) {
+    modal.error = errorMessage(e);
+  } finally {
+    modal.pushing = false;
+  }
+}
+
+function openWorkBuddyAccountDeviceToken(inst: Instance, account: WorkBuddyAccountView): void {
+  wbProxyEditor.value = null;
+  wbDeviceTokenAccountEditor.value = {
+    instanceId: inst.id,
+    uid: account.uid,
+    profile: account.device_token_profile ?? '',
+    token: '',
+    ttlSeconds: '600',
+  };
+}
+
+function closeWorkBuddyAccountDeviceToken(): void {
+  wbDeviceTokenAccountEditor.value = null;
+}
+
+async function saveWorkBuddyAccountProfile(inst: Instance, clear = false): Promise<void> {
+  const editor = wbDeviceTokenAccountEditor.value;
+  if (editor?.instanceId !== inst.id) {
+    return;
+  }
+  wbBusy.value = { ...wbBusy.value, [inst.id]: true };
+  wbErrors.value = omitKey(wbErrors.value, inst.id);
+  try {
+    const profile = clear ? '' : editor.profile.trim();
+    const view = await api<WorkBuddyAuthView>(
+      `/instances/${inst.id}/workbuddy/accounts/${encodeURIComponent(editor.uid)}/device-token-profile`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ profile }),
+      },
+    );
+    patchInstanceAuth(inst.id, view);
+    closeWorkBuddyAccountDeviceToken();
+    showToast(profile ? `已绑定账号 Profile：${profile}` : '已清除账号专属 Profile');
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbBusy.value = omitKey(wbBusy.value, inst.id);
+  }
+}
+
+async function pushWorkBuddyAccountDeviceToken(inst: Instance): Promise<void> {
+  const editor = wbDeviceTokenAccountEditor.value;
+  if (editor?.instanceId !== inst.id) {
+    return;
+  }
+  const tok = editor.token.trim();
+  if (!tok) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: '请输入该账号的 X-Device-Token' };
+    return;
+  }
+  const ttl = Number(editor.ttlSeconds.trim() || '600');
+  if (!Number.isInteger(ttl) || ttl < 0 || ttl > 86400) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: 'TTL 需为 0~86400 之间的整数秒' };
+    return;
+  }
+  wbBusy.value = { ...wbBusy.value, [inst.id]: true };
+  wbErrors.value = omitKey(wbErrors.value, inst.id);
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(
+      `/instances/${inst.id}/workbuddy/accounts/${encodeURIComponent(editor.uid)}/device-token`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ token: tok, ttl_seconds: ttl }),
+      },
+    );
+    patchInstanceDeviceToken(inst.id, dt);
+    editor.token = '';
+    showToast(`已为账号 ${editor.uid} 推送风控令牌`);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbBusy.value = omitKey(wbBusy.value, inst.id);
+  }
+}
+
+async function clearWorkBuddyAccountDeviceToken(inst: Instance, uid: string): Promise<void> {
+  wbBusy.value = { ...wbBusy.value, [inst.id]: true };
+  wbErrors.value = omitKey(wbErrors.value, inst.id);
+  try {
+    const dt = await api<WorkBuddyDeviceTokenStatusView>(
+      `/instances/${inst.id}/workbuddy/accounts/${encodeURIComponent(uid)}/device-token`,
+      { method: 'DELETE' },
+    );
+    patchInstanceDeviceToken(inst.id, dt);
+    showToast(`已清除账号 ${uid} 的推送令牌`);
+  } catch (e) {
+    wbErrors.value = { ...wbErrors.value, [inst.id]: errorMessage(e) };
+  } finally {
+    wbBusy.value = omitKey(wbBusy.value, inst.id);
+  }
+}
+
 function stopWorkBuddyPoll(id: number): void {
   const timer = wbPollTimers.get(id);
   if (timer !== undefined) {
@@ -1479,6 +2002,10 @@ onUnmounted(() => {
     window.clearTimeout(timer);
   }
   wbPollTimers.clear();
+  for (const timer of wbDeviceTokenPollTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  wbDeviceTokenPollTimers.clear();
   document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>
@@ -1608,10 +2135,107 @@ onUnmounted(() => {
 
       <div v-if="isWorkBuddyInstance(inst)" class="quota-box">
         <div class="row space-between">
-          <span class="quota-title">WorkBuddy 登录</span>
+          <span class="quota-title">WorkBuddy 登录与风控</span>
           <span class="badge" :class="wbStatusClass(inst.workbuddy_auth?.status)">
             {{ wbStatusLabel(inst.workbuddy_auth?.status) }}
           </span>
+        </div>
+
+        <div
+          v-if="inst.workbuddy_auth?.device_token"
+          class="row space-between"
+          style="
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+            padding: 6px 8px;
+            border-radius: 6px;
+            background: var(--bg-elevated);
+          "
+        >
+          <span class="small">
+            <span class="badge" :class="wbDeviceTokenStatusClass(inst.workbuddy_auth.device_token)">
+              {{ wbDeviceTokenStatusLabel(inst.workbuddy_auth.device_token) }}
+            </span>
+            <span class="muted">
+              · 来源 {{ wbDeviceTokenSourceLabel(inst.workbuddy_auth.device_token.source) }}
+            </span>
+            <span v-if="inst.workbuddy_auth.device_token.token_prefix" class="muted">
+              · <code>{{ inst.workbuddy_auth.device_token.token_prefix }}</code> （{{
+                inst.workbuddy_auth.device_token.token_len ?? 0
+              }}
+              B）
+            </span>
+            <span
+              v-if="inst.workbuddy_auth.device_token.bootstrap.managed_sdk?.installed"
+              class="muted"
+            >
+              · SDK {{ inst.workbuddy_auth.device_token.bootstrap.managed_sdk.workbuddy_version }}
+            </span>
+            <span
+              v-if="isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)"
+              class="muted"
+            >
+              · {{ inst.workbuddy_auth.device_token.bootstrap.message }}
+            </span>
+            <span
+              v-else-if="
+                inst.workbuddy_auth.device_token.bootstrap.state === 'error' &&
+                inst.workbuddy_auth.device_token.bootstrap.error
+              "
+              class="status-bad"
+            >
+              · {{ inst.workbuddy_auth.device_token.bootstrap.error }}
+            </span>
+            <span v-else-if="inst.workbuddy_auth.device_token.sdk?.last_error" class="status-bad">
+              · SDK: {{ inst.workbuddy_auth.device_token.sdk.last_error }}
+            </span>
+            <span
+              v-else-if="inst.workbuddy_auth.device_token.feeder?.last_error"
+              class="status-bad"
+            >
+              · Feeder: {{ inst.workbuddy_auth.device_token.feeder.last_error }}
+            </span>
+          </span>
+          <div class="row" style="gap: 6px">
+            <button
+              v-if="
+                inst.workbuddy_auth.device_token.bootstrap.supported &&
+                !inst.workbuddy_auth.device_token.bootstrap.managed_sdk?.installed
+              "
+              type="button"
+              class="primary sm"
+              :disabled="
+                Boolean(wbDeviceTokenBusy[inst.id]) ||
+                isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)
+              "
+              @click="bootstrapWorkBuddySDK(inst, false)"
+            >
+              <span>
+                {{
+                  isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)
+                    ? '下载中…'
+                    : '一键下载并启用官方 SDK'
+                }}
+              </span>
+            </button>
+            <button
+              v-if="
+                inst.workbuddy_auth.device_token.config.sdk_enabled ||
+                inst.workbuddy_auth.device_token.config.feeder_url
+              "
+              type="button"
+              class="ghost sm"
+              :disabled="Boolean(wbDeviceTokenBusy[inst.id])"
+              @click="refreshWorkBuddyDeviceToken(inst)"
+            >
+              <AppIcon name="refresh" :size="13" />
+              <span>刷新风控令牌</span>
+            </button>
+            <button type="button" class="ghost sm" @click="openWorkBuddyDeviceTokenModal(inst)">
+              <span>风控配置</span>
+            </button>
+          </div>
         </div>
 
         <div
@@ -1630,6 +2254,22 @@ onUnmounted(() => {
                 · 指纹 <code>{{ shortDeviceID(account.device_id) }}</code>
               </span>
               <span v-if="account.proxy_url" class="badge"> 代理 {{ account.proxy_url }} </span>
+              <span
+                v-if="account.device_token_profile"
+                class="badge"
+                :class="account.device_token_ready ? 'ok' : 'danger'"
+              >
+                Profile {{ account.device_token_profile }}
+              </span>
+              <span v-else-if="account.device_token_source === 'push_account'" class="badge ok">
+                按号风控令牌
+              </span>
+              <span
+                v-else-if="account.device_token_ready && account.device_token_stale"
+                class="badge accent"
+              >
+                风控令牌陈旧
+              </span>
               <template v-if="account.checkin_status">
                 <span v-if="!account.checkin_status.active" class="muted">· 签到活动未开启</span>
                 <template v-else>
@@ -1693,6 +2333,14 @@ onUnmounted(() => {
                 type="button"
                 class="ghost sm"
                 :disabled="Boolean(wbBusy[inst.id])"
+                @click="openWorkBuddyAccountDeviceToken(inst, account)"
+              >
+                <span>风控</span>
+              </button>
+              <button
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(wbBusy[inst.id])"
                 @click="openWorkBuddyAccountProxy(inst, account)"
               >
                 <span>代理</span>
@@ -1751,7 +2399,88 @@ onUnmounted(() => {
               <span>取消</span>
             </button>
           </div>
+
+          <div
+            v-if="
+              wbDeviceTokenAccountEditor &&
+              wbDeviceTokenAccountEditor.instanceId === inst.id &&
+              wbDeviceTokenAccountEditor.uid === account.uid
+            "
+            class="stack"
+            style="gap: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bg-elevated)"
+          >
+            <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+              <label :for="`wb-profile-${inst.id}-${account.uid}`" class="small muted">
+                专属 Profile（可选）
+              </label>
+              <input
+                :id="`wb-profile-${inst.id}-${account.uid}`"
+                v-model="wbDeviceTokenAccountEditor.profile"
+                type="text"
+                style="flex: 1; min-width: 180px"
+                placeholder="如 acct-1（留空共享实例风控令牌；配置后严格独立不回退）"
+              />
+              <button
+                type="button"
+                class="primary sm"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="saveWorkBuddyAccountProfile(inst, false)"
+              >
+                <span>保存 Profile</span>
+              </button>
+              <button
+                v-if="account.device_token_profile"
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="saveWorkBuddyAccountProfile(inst, true)"
+              >
+                <span>清除 Profile</span>
+              </button>
+            </div>
+            <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+              <label :for="`wb-acct-dt-${inst.id}-${account.uid}`" class="small muted">
+                单号推送令牌
+              </label>
+              <input
+                :id="`wb-acct-dt-${inst.id}-${account.uid}`"
+                v-model="wbDeviceTokenAccountEditor.token"
+                type="password"
+                autocomplete="off"
+                style="flex: 1; min-width: 200px"
+                placeholder="v3:...（仅驻内存，优先级最高）"
+              />
+              <button
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="pushWorkBuddyAccountDeviceToken(inst)"
+              >
+                <span>推送</span>
+              </button>
+              <button
+                v-if="account.device_token_source === 'push_account'"
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="clearWorkBuddyAccountDeviceToken(inst, account.uid)"
+              >
+                <span>清除推送</span>
+              </button>
+              <button type="button" class="ghost sm" @click="closeWorkBuddyAccountDeviceToken">
+                <span>关闭</span>
+              </button>
+            </div>
+          </div>
         </div>
+
+        <p
+          v-if="inst.workbuddy_auth?.device_token && !inst.workbuddy_auth.device_token.ready"
+          class="small muted"
+        >
+          提示：建议先点击上方「一键下载并启用官方
+          SDK」或配置风控令牌，再发起扫码登录（已吊销会话需携带真实 X-Device-Token 重登）。
+        </p>
 
         <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
           <label :for="`wb-login-proxy-${inst.id}`" class="small muted">新登录代理（可选）</label>
@@ -2535,6 +3264,310 @@ onUnmounted(() => {
               {{ saving ? '保存中…' : '保存接入点' }}
             </button>
           </div>
+        </div>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-if="wbDeviceTokenModal"
+      wide
+      :title="`WorkBuddy 风控令牌配置（${wbDeviceTokenModal.instanceName}）`"
+      @close="closeWorkBuddyDeviceTokenModal"
+    >
+      <div class="stack" style="gap: 14px">
+        <div class="quota-box">
+          <div class="row space-between">
+            <span class="quota-title"
+              >远程真机推票（推荐：Linux / Docker 网关 + Mac/Win 真机）</span
+            >
+            <span class="badge" :class="wbDeviceTokenModal.hasPushToken ? 'ok' : 'off'">
+              {{ wbDeviceTokenModal.hasPushToken ? '已配置推票密钥' : '未配置密钥' }}
+            </span>
+          </div>
+          <p class="small muted">
+            在常开的 macOS / Windows 真机上运行
+            <code>llmgw workbuddy-pusher</code>，自动调用官方原生 Turing SDK 定时向本网关推送真实
+            <code>X-Device-Token</code>（无需管理员密码，仅限推送本接入点令牌）。
+          </p>
+          <div class="row" style="gap: 8px; flex-wrap: wrap">
+            <button
+              type="button"
+              class="ghost sm"
+              :disabled="wbDeviceTokenModal.pushTokenBusy"
+              @click="generateWorkBuddyPushToken"
+            >
+              <span>{{
+                wbDeviceTokenModal.hasPushToken ? '重新生成推票密钥' : '生成推票密钥'
+              }}</span>
+            </button>
+            <button
+              v-if="wbDeviceTokenModal.hasPushToken"
+              type="button"
+              class="ghost danger sm"
+              :disabled="wbDeviceTokenModal.pushTokenBusy"
+              @click="clearWorkBuddyPushToken"
+            >
+              <span>清除推票密钥</span>
+            </button>
+          </div>
+          <div
+            v-if="wbDeviceTokenModal.generatedPushToken"
+            class="stack"
+            style="gap: 6px; margin-top: 8px"
+          >
+            <p class="small status-ok">
+              新推票密钥仅展示本次（已加密入库，关闭弹窗后无法再查看明文）：
+            </p>
+            <div class="row" style="gap: 6px; align-items: center">
+              <code class="mono small" style="word-break: break-all">{{
+                wbDeviceTokenModal.generatedPushToken
+              }}</code>
+              <CopyButton
+                :text="wbDeviceTokenModal.generatedPushToken"
+                icon-only
+                toast-message="推票密钥已复制"
+              />
+            </div>
+            <div class="row" style="gap: 6px; align-items: center">
+              <code class="mono small" style="word-break: break-all">{{
+                workBuddyPusherCommand(
+                  wbDeviceTokenModal.instanceId,
+                  wbDeviceTokenModal.generatedPushToken,
+                )
+              }}</code>
+              <CopyButton
+                :text="
+                  workBuddyPusherCommand(
+                    wbDeviceTokenModal.instanceId,
+                    wbDeviceTokenModal.generatedPushToken,
+                  )
+                "
+                icon-only
+                toast-message="启动命令已复制"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="quota-box">
+          <div class="row space-between">
+            <span class="quota-title"
+              >本机内置官方 Turing SDK（仅原生 macOS / Windows 宿主机）</span
+            >
+            <span
+              v-if="currentDeviceTokenStatus?.bootstrap.managed_sdk?.installed"
+              class="badge ok"
+            >
+              已安装 {{ currentDeviceTokenStatus.bootstrap.managed_sdk.workbuddy_version }}
+            </span>
+            <span v-else-if="currentDeviceTokenStatus?.bootstrap.supported" class="badge off">
+              未下载
+            </span>
+            <span v-else class="badge off">
+              当前宿主机 {{ currentDeviceTokenStatus?.bootstrap.host_os }}/{{
+                currentDeviceTokenStatus?.bootstrap.host_arch
+              }}
+              不支持本机内置 SDK
+            </span>
+          </div>
+          <p v-if="!currentDeviceTokenStatus?.bootstrap.supported" class="small muted">
+            Linux 宿主机不提供原生 Turing SDK，且 Wine 虚拟环境令牌会触发上游 12153 吊销；请使用上方
+            <strong>远程真机推票</strong>（在 macOS/Windows 真机运行
+            <code>llmgw workbuddy-pusher</code>）。
+          </p>
+          <p
+            v-if="currentDeviceTokenStatus?.bootstrap.missing_deps?.length"
+            class="small status-bad"
+          >
+            缺少系统依赖：{{ currentDeviceTokenStatus.bootstrap.missing_deps.join(', ') }}（macOS
+            请安装 Xcode Command Line Tools，Windows 请安装 7-Zip）。
+          </p>
+          <div class="row" style="gap: 8px; align-items: center">
+            <input
+              id="wb-dt-sdk-enabled"
+              v-model="wbDeviceTokenModal.sdkEnabled"
+              type="checkbox"
+              :disabled="!currentDeviceTokenStatus?.bootstrap.supported"
+            />
+            <label for="wb-dt-sdk-enabled" class="small" style="cursor: pointer">
+              启用本机内置官方 SDK 自动刷新 X-Device-Token（自动下载并校验 SHA-256，仅提取 ~2 MB
+              托管至数据目录）
+            </label>
+          </div>
+          <div class="form-grid" style="margin-top: 8px">
+            <div class="field">
+              <label for="wb-dt-sdk-interval">SDK 刷新间隔（秒，60~600）</label>
+              <input
+                id="wb-dt-sdk-interval"
+                v-model="wbDeviceTokenModal.sdkIntervalSecs"
+                type="number"
+                min="60"
+                max="600"
+                :disabled="!currentDeviceTokenStatus?.bootstrap.supported"
+              />
+            </div>
+            <div class="field">
+              <label for="wb-dt-platform">X-Client-Platform 请求头</label>
+              <select id="wb-dt-platform" v-model="wbDeviceTokenModal.clientPlatform">
+                <option value="">自动匹配（推荐：随推送端或本机系统自动对齐）</option>
+                <option value="windows">windows</option>
+                <option value="macos">macos</option>
+              </select>
+            </div>
+          </div>
+          <div
+            v-if="currentDeviceTokenStatus?.bootstrap.supported"
+            class="row"
+            style="margin-top: 6px"
+          >
+            <button
+              type="button"
+              class="ghost sm"
+              :disabled="
+                Boolean(wbDeviceTokenBusy[wbDeviceTokenModal.instanceId]) ||
+                isBootstrapActive(currentDeviceTokenStatus?.bootstrap.state)
+              "
+              @click="rebootstrapCurrentModalSDK"
+            >
+              <AppIcon name="refresh" :size="13" />
+              <span>重新下载更新官方 SDK</span>
+            </button>
+          </div>
+        </div>
+
+        <details class="advanced-section">
+          <summary>高级：外部 HTTP Feeder（Linux ARM64 / 多机隔离）与手动推送</summary>
+          <div class="stack" style="gap: 12px; margin-top: 10px">
+            <div class="form-grid">
+              <div class="field span-2">
+                <label for="wb-dt-feeder-url">HTTP Feeder 地址（可选，兼容 turing-feeder）</label>
+                <input
+                  id="wb-dt-feeder-url"
+                  v-model="wbDeviceTokenModal.feederUrl"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="例如 http://turing-feeder:18790（留空关闭）"
+                />
+              </div>
+              <div class="field">
+                <label for="wb-dt-feeder-key">
+                  Feeder 鉴权密钥
+                  <span v-if="wbDeviceTokenModal.feederHasKey" class="muted">
+                    （已加密保存，留空不变）
+                  </span>
+                </label>
+                <input
+                  id="wb-dt-feeder-key"
+                  v-model="wbDeviceTokenModal.feederApiKey"
+                  type="password"
+                  autocomplete="new-password"
+                  :disabled="wbDeviceTokenModal.clearFeederApiKey"
+                  placeholder="可选 Bearer / X-Feeder-Key"
+                />
+              </div>
+              <div class="field">
+                <label for="wb-dt-feeder-profile">默认 Profile（可选）</label>
+                <input
+                  id="wb-dt-feeder-profile"
+                  v-model="wbDeviceTokenModal.feederDefaultProfile"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="留空请求 /token"
+                />
+              </div>
+              <div class="field">
+                <label for="wb-dt-feeder-interval">Feeder 轮询间隔（秒，15~600）</label>
+                <input
+                  id="wb-dt-feeder-interval"
+                  v-model="wbDeviceTokenModal.feederIntervalSecs"
+                  type="number"
+                  min="15"
+                  max="600"
+                />
+              </div>
+              <div class="field" style="justify-content: flex-end">
+                <div class="row" style="gap: 6px; align-items: center">
+                  <input
+                    id="wb-dt-feeder-private"
+                    v-model="wbDeviceTokenModal.allowPrivateFeeder"
+                    type="checkbox"
+                  />
+                  <label for="wb-dt-feeder-private" class="small" style="cursor: pointer">
+                    允许访问回环 / 内网地址
+                  </label>
+                </div>
+                <div
+                  v-if="wbDeviceTokenModal.feederHasKey"
+                  class="row"
+                  style="gap: 6px; align-items: center; margin-top: 6px"
+                >
+                  <input
+                    id="wb-dt-clear-feeder-key"
+                    v-model="wbDeviceTokenModal.clearFeederApiKey"
+                    type="checkbox"
+                  />
+                  <label for="wb-dt-clear-feeder-key" class="small" style="cursor: pointer">
+                    清除已有 Feeder 密钥
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="quota-box">
+              <span class="quota-title">手动推送全局令牌（仅驻内存，不落盘）</span>
+              <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                <label for="wb-dt-push-token" class="small muted">令牌</label>
+                <input
+                  id="wb-dt-push-token"
+                  v-model="wbDeviceTokenModal.pushToken"
+                  type="password"
+                  autocomplete="off"
+                  style="flex: 1; min-width: 200px"
+                  placeholder="v3:..."
+                />
+                <label for="wb-dt-push-ttl" class="small muted">TTL(秒)</label>
+                <input
+                  id="wb-dt-push-ttl"
+                  v-model="wbDeviceTokenModal.pushTtlSeconds"
+                  type="number"
+                  min="0"
+                  max="86400"
+                  style="width: 90px"
+                />
+                <button
+                  type="button"
+                  class="ghost sm"
+                  :disabled="wbDeviceTokenModal.pushing"
+                  @click="pushGlobalWorkBuddyDeviceToken"
+                >
+                  <span>推送</span>
+                </button>
+                <button
+                  type="button"
+                  class="ghost danger sm"
+                  :disabled="wbDeviceTokenModal.pushing"
+                  @click="clearAllWorkBuddyDeviceTokenPushes"
+                >
+                  <span>清除全部推送</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <template #footer>
+        <p v-if="wbDeviceTokenModal?.error" class="error">{{ wbDeviceTokenModal.error }}</p>
+        <div class="row space-between">
+          <button type="button" class="ghost" @click="closeWorkBuddyDeviceTokenModal">取消</button>
+          <button
+            type="button"
+            class="primary"
+            :disabled="Boolean(wbDeviceTokenModal?.saving)"
+            @click="saveWorkBuddyDeviceTokenConfig"
+          >
+            {{ wbDeviceTokenModal?.saving ? '保存中…' : '保存风控配置' }}
+          </button>
         </div>
       </template>
     </BaseModal>

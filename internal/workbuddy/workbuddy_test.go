@@ -136,7 +136,15 @@ func TestLoginFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.State != "st-1" || state.AuthURL != serverURL+"/login?state=st-1" {
+	parsedAuthURL, err := url.Parse(state.AuthURL)
+	if err != nil {
+		t.Fatalf("parse auth url %q: %v", state.AuthURL, err)
+	}
+	if state.State != "st-1" ||
+		parsedAuthURL.Scheme+"://"+parsedAuthURL.Host+parsedAuthURL.Path != serverURL+"/login" ||
+		parsedAuthURL.Query().Get("state") != "st-1" ||
+		parsedAuthURL.Query().Get("version") != preset.WorkBuddyClientVersion ||
+		len(parsedAuthURL.Query().Get("loginSessionId")) != 36 {
 		t.Fatalf("state = %+v", state)
 	}
 
@@ -352,8 +360,18 @@ func TestFingerprintAndAuthURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.Query().Get("ww_device_nonce") != fp1.DeviceNonce || parsed.Query().Get("foo") != "bar" {
+	if parsed.Query().Get("ww_device_nonce") != fp1.DeviceNonce ||
+		parsed.Query().Get("foo") != "bar" ||
+		parsed.Query().Get("version") != preset.WorkBuddyClientVersion ||
+		len(parsed.Query().Get("loginSessionId")) != 36 ||
+		strings.Count(parsed.Query().Get("loginSessionId"), "-") != 4 {
 		t.Fatalf("auth url query = %v", parsed.Query())
+	}
+	if gotHeaders.Get("User-Agent") != preset.WorkBuddyChatUserAgent {
+		t.Fatalf("StartAuth User-Agent = %q, want %q", gotHeaders.Get("User-Agent"), preset.WorkBuddyChatUserAgent)
+	}
+	if gotHeaders.Get("X-Custom-Channel-Id") != "" {
+		t.Fatalf("unexpected X-Custom-Channel-Id header: %q", gotHeaders.Get("X-Custom-Channel-Id"))
 	}
 }
 
@@ -390,7 +408,7 @@ func TestCheckin(t *testing.T) {
 		gotHeaders.Get("X-Enterprise-Id") != "ent-1" ||
 		gotHeaders.Get("X-Tenant-Id") != "ent-1" ||
 		gotHeaders.Get("X-Domain") != "www.workbuddy.cn" ||
-		gotHeaders.Get("User-Agent") != preset.WorkBuddyUserAgent ||
+		gotHeaders.Get("User-Agent") != preset.WorkBuddyChatUserAgent ||
 		gotHeaders.Get("X-IDE-Type") != "WorkBuddy" ||
 		gotHeaders.Get("X-IDE-Name") != "WorkBuddy" ||
 		gotHeaders.Get("X-IDE-Version") != preset.WorkBuddyClientVersion ||
@@ -829,14 +847,28 @@ func TestListModels(t *testing.T) {
 	}
 }
 
-func TestFingerprintContextInjectsControlHeaders(t *testing.T) {
+func TestFingerprintContextNotLeakedOutsideAuthState(t *testing.T) {
 	t.Parallel()
-	var gotDeviceID, gotChannelDeviceID, gotDeviceName string
+	var gotDeviceID, gotChannelDeviceID, gotDeviceName, gotReqID string
+	var gotRefreshAuth, gotRefreshUID string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotDeviceID = r.Header.Get("X-Device-Id")
-		gotChannelDeviceID = r.Header.Get("X-Channel-Device-Id")
-		gotDeviceName = r.Header.Get("X-Device-Name")
-		_, _ = io.WriteString(w, `{"code":0,"data":{"models":[{"id":"hy4.1-flash"}]}}`)
+		switch r.URL.Path {
+		case "/v2/enterprises/personal/models":
+			gotDeviceID = r.Header.Get("X-Device-Id")
+			gotChannelDeviceID = r.Header.Get("X-Channel-Device-Id")
+			gotDeviceName = r.Header.Get("X-Device-Name")
+			gotReqID = r.Header.Get("X-Request-ID")
+			_, _ = io.WriteString(w, `{"code":0,"data":{"models":[{"id":"hy4.1-flash"}]}}`)
+		case "/v2/plugin/auth/token/refresh":
+			gotRefreshAuth = r.Header.Get("Authorization")
+			gotRefreshUID = r.Header.Get("X-User-Id")
+			if r.Header.Get("X-Device-Id") != "" {
+				t.Errorf("refresh unexpectedly leaked X-Device-Id = %q", r.Header.Get("X-Device-Id"))
+			}
+			_, _ = io.WriteString(w, `{"code":0,"data":{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":3600}}`)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
@@ -849,11 +881,18 @@ func TestFingerprintContextInjectsControlHeaders(t *testing.T) {
 	if _, err := client.ListModels(ctx, "at-1", "u-1", "www.workbuddy.cn"); err != nil {
 		t.Fatal(err)
 	}
-	if gotDeviceID != "dev-uuid-123" || gotChannelDeviceID != "dev-uuid-123" {
-		t.Fatalf("device id headers = %q / %q", gotDeviceID, gotChannelDeviceID)
+	if gotDeviceID != "" || gotChannelDeviceID != "" || gotDeviceName != "" {
+		t.Fatalf("non-auth/state endpoint leaked device headers: id=%q ch=%q name=%q",
+			gotDeviceID, gotChannelDeviceID, gotDeviceName)
 	}
-	if gotDeviceName != "DESKTOP%20MYPC" {
-		t.Fatalf("device name header = %q, want DESKTOP%%20MYPC", gotDeviceName)
+	if len(gotReqID) != 32 {
+		t.Fatalf("X-Request-ID = %q, want 32-hex", gotReqID)
+	}
+	if _, err := client.RefreshWithAccount(ctx, "rt-old", "at-old", "u-1"); err != nil {
+		t.Fatal(err)
+	}
+	if gotRefreshAuth != "Bearer at-old" || gotRefreshUID != "u-1" {
+		t.Fatalf("refresh headers auth=%q uid=%q", gotRefreshAuth, gotRefreshUID)
 	}
 }
 
@@ -874,5 +913,38 @@ func TestIsUnauthorized(t *testing.T) {
 		if got := IsUnauthorized(tc.err); got != tc.want {
 			t.Errorf("%s: IsUnauthorized = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestDeviceTokenAndClientIdentityControlHeaders(t *testing.T) {
+	t.Parallel()
+	var gotDT, gotVer, gotPlat, gotProd, gotMachine, gotSession string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotDT = r.Header.Get("X-Device-Token")
+		gotVer = r.Header.Get("X-Client-Version")
+		gotPlat = r.Header.Get("X-Client-Platform")
+		gotProd = r.Header.Get("X-Client-Product")
+		gotMachine = r.Header.Get("X-Machine-ID")
+		gotSession = r.Header.Get("X-Session-ID")
+		_, _ = io.WriteString(w, `{"code":0,"data":{"models":[{"id":"hy4.1-flash"}]}}`)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL+"/v2", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithClientPlatform(WithDeviceToken(context.Background(), "v3:ctrl-token#0#xyz"), "macos")
+	if _, err := client.ListModels(ctx, "at-1", "u-1", "www.workbuddy.cn"); err != nil {
+		t.Fatal(err)
+	}
+	if gotDT != "v3:ctrl-token#0#xyz" {
+		t.Fatalf("X-Device-Token = %q", gotDT)
+	}
+	if gotVer != "5.13.2" || gotPlat != "macos" || gotProd != "WorkBuddy" {
+		t.Fatalf("client identity headers = %q / %q / %q", gotVer, gotPlat, gotProd)
+	}
+	if gotMachine != "" || gotSession != "" {
+		t.Fatalf("conflicting headers leaked: machine=%q session=%q", gotMachine, gotSession)
 	}
 }

@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"github.com/pw/llmgw/internal/ingress"
 	"github.com/pw/llmgw/internal/router"
 	"github.com/pw/llmgw/internal/store"
+	"github.com/pw/llmgw/internal/workbuddy"
 )
 
 // Account tokens are injected via environment so no credential-shaped literal
@@ -853,5 +855,264 @@ func TestMultiAccountHTTP2PerProxyIsolation(t *testing.T) {
 	}
 	if seenRemotes["u-a"] == "" || seenRemotes["u-b"] == "" || seenRemotes["u-a"] == seenRemotes["u-b"] {
 		t.Fatalf("accounts shared remote TCP connection: %v", seenRemotes)
+	}
+}
+
+func TestWorkBuddyDeviceTokenAndClientHeadersInjectedAndSpoofStripped(t *testing.T) {
+	t.Parallel()
+	var (
+		mu         sync.Mutex
+		gotDT      = map[string]string{}
+		gotPlat    = map[string]string{}
+		gotVer     = map[string]string{}
+		gotProd    = map[string]string{}
+		gotMach    = map[string]string{}
+		gotSess    = map[string]string{}
+		gotDTErr   = map[string]string{}
+		gotDevID   = map[string]string{}
+		gotAuthM   = map[string]string{}
+		gotUserInf = map[string]string{}
+		gotStOS    = map[string]string{}
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid := r.Header.Get("X-User-Id")
+		mu.Lock()
+		gotDT[uid] = r.Header.Get("X-Device-Token")
+		gotPlat[uid] = r.Header.Get("X-Client-Platform")
+		gotVer[uid] = r.Header.Get("X-Client-Version")
+		gotProd[uid] = r.Header.Get("X-Client-Product")
+		gotMach[uid] = r.Header.Get("X-Machine-ID")
+		gotSess[uid] = r.Header.Get("X-Session-ID")
+		gotDTErr[uid] = r.Header.Get("X-Device-Token-Error")
+		gotDevID[uid] = r.Header.Get("X-Device-Id")
+		gotAuthM[uid] = r.Header.Get("X-Auth-Method")
+		gotUserInf[uid] = r.Header.Get("X-Userinfo")
+		gotStOS[uid] = r.Header.Get("X-Stainless-OS")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	mgr := workbuddy.NewDeviceTokenManager(t.TempDir(), nil)
+	mgr.ConfigureInstance("wb", workbuddy.DeviceTokenConfig{
+		ClientPlatform: "macos",
+	}, nil)
+	if err := mgr.Push("wb", "", "v3:global-dt#0#111", 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Push("wb", "u-b", "v3:acct-b-dt#0#222", 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:   "wb",
+			Preset: "workbuddy",
+			APIKey: testAccountTokenA(t),
+			Accounts: []config.AccountCredential{
+				{Token: testAccountTokenA(t), UID: "u-a", Domain: "www.workbuddy.cn"},
+				{Token: testAccountTokenB(t), UID: "u-b", Domain: "www.workbuddy.cn"},
+			},
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
+			Models:    []string{"hy4.1-flash"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "wb", Upstream: "hy4.1-flash"}},
+		}},
+	}
+	fw, targets := newForwarderForConfig(t, cfg)
+	fw.SetDeviceTokenResolver(mgr)
+
+	body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	for _, sid := range []string{"conv-1", "conv-2"} {
+		req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(body))
+		req.Header.Set("X-Session-Id", sid)
+		req.Header.Set("X-Machine-ID", "spoof-machine")
+		req.Header.Set("X-Device-Token", "v3:spoofed-by-client")
+		req.Header.Set("X-Device-Token-Error", "spoof-err")
+		rec := httptest.NewRecorder()
+		fw.Forward(rec, req, Request{
+			Protocol:  config.ProtocolOpenAI,
+			Meta:      ingress.Meta{Model: "m", Stream: true, RawBody: body},
+			Targets:   targets,
+			APIKeyID:  1,
+			RequestID: "dt-req-" + sid,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("sid %s status = %d body=%s", sid, rec.Code, rec.Body.String())
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotDT["u-a"] != "v3:global-dt#0#111" {
+		t.Fatalf("u-a X-Device-Token = %q, want v3:global-dt#0#111", gotDT["u-a"])
+	}
+	if gotDT["u-b"] != "v3:acct-b-dt#0#222" {
+		t.Fatalf("u-b X-Device-Token = %q, want v3:acct-b-dt#0#222", gotDT["u-b"])
+	}
+	for _, uid := range []string{"u-a", "u-b"} {
+		if gotVer[uid] != "5.13.2" || gotPlat[uid] != "macos" || gotProd[uid] != "WorkBuddy" {
+			t.Fatalf("%s X-Client-* = %q / %q / %q", uid, gotVer[uid], gotPlat[uid], gotProd[uid])
+		}
+		if gotStOS[uid] != "MacOS" || gotAuthM[uid] != "bearer" || gotUserInf[uid] == "" {
+			t.Fatalf("%s 5.13.2 identity/sdk headers = os:%q method:%q userinfo:%q", uid, gotStOS[uid], gotAuthM[uid], gotUserInf[uid])
+		}
+		if gotMach[uid] != "" || gotSess[uid] != "" || gotDTErr[uid] != "" || gotDevID[uid] != "" {
+			t.Fatalf("%s conflicting headers leaked: machine=%q session=%q err=%q devid=%q", uid, gotMach[uid], gotSess[uid], gotDTErr[uid], gotDevID[uid])
+		}
+	}
+}
+
+func TestWorkBuddyForwarderUsesNodeTLSHttp11(t *testing.T) {
+	t.Parallel()
+	var gotProto string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotProto = r.Proto
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tls-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:   "wb-tls",
+			Preset: "workbuddy",
+			APIKey: testAccountTokenA(t),
+			Accounts: []config.AccountCredential{
+				{Token: testAccountTokenA(t), UID: "u-tls", Domain: "www.workbuddy.cn"},
+			},
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
+			Models:    []string{"hy4.1-flash"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "wb-tls", Upstream: "hy4.1-flash"}},
+		}},
+	}
+	fw, targets := newForwarderForConfig(t, cfg)
+	// Inject the test TLS server's root CAs into the forwarder base transport.
+	baseTr := fw.client.Transport.(*http.Transport)
+	srvTr := upstream.Client().Transport.(*http.Transport)
+	baseTr.TLSClientConfig = srvTr.TLSClientConfig.Clone()
+
+	body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	fw.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Meta:      ingress.Meta{Model: "m", Stream: true, RawBody: body},
+		Targets:   targets,
+		APIKeyID:  1,
+		RequestID: "wb-tls-req",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotProto != "HTTP/1.1" {
+		t.Fatalf("WorkBuddy HTTPS proto = %q, want HTTP/1.1", gotProto)
+	}
+}
+
+func TestWorkBuddyChatPayloadAndXDomainFallback(t *testing.T) {
+	t.Parallel()
+	var (
+		gotDomain    string
+		gotConvReqID string
+		gotTraceID   string
+		gotBody      []byte
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotDomain = r.Header.Get("X-Domain")
+		gotConvReqID = r.Header.Get("X-Conversation-Request-ID")
+		gotTraceID = r.Header.Get("X-Trace-ID")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		Instances: []config.Instance{{
+			Name:   "wb-payload",
+			Preset: "workbuddy",
+			APIKey: testAccountTokenA(t),
+			Accounts: []config.AccountCredential{
+				// Empty Domain verifies X-Domain falls back to target host.
+				{Token: testAccountTokenA(t), UID: "u-pay"},
+			},
+			Endpoints: []config.Endpoint{{Protocol: config.ProtocolOpenAI, BaseURL: upstream.URL}},
+			Models:    []string{"hy4.1-flash"},
+		}},
+		Models: []config.Model{{
+			Name:      "m",
+			Instances: []config.ModelInstance{{Name: "wb-payload", Upstream: "hy4.1-flash"}},
+		}},
+	}
+	fw, targets := newForwarderForConfig(t, cfg)
+
+	rawReq := []byte(`{"model":"m","stream":true,"reasoning_effort":"high","messages":[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"second"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", bytes.NewReader(rawReq))
+	req.Header.Set("X-Session-Id", "conv-payload-test")
+	rec := httptest.NewRecorder()
+	fw.Forward(rec, req, Request{
+		Protocol:  config.ProtocolOpenAI,
+		Meta:      ingress.Meta{Model: "m", Stream: true, RawBody: rawReq},
+		Targets:   targets,
+		APIKeyID:  1,
+		RequestID: "wb-pay-req",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotDomain != "127.0.0.1" {
+		t.Fatalf("X-Domain = %q, want 127.0.0.1 fallback", gotDomain)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(gotBody, &parsed); err != nil {
+		t.Fatalf("unmarshal upstream body: %v", err)
+	}
+	if parsed["cache_retention"] != "long" {
+		t.Errorf("cache_retention = %v, want long", parsed["cache_retention"])
+	}
+	if parsed["reasoning_summary"] != "auto" {
+		t.Errorf("reasoning_summary = %v, want auto", parsed["reasoning_summary"])
+	}
+	if pk, _ := parsed["prompt_cache_key"].(string); len(pk) != 36 {
+		t.Errorf("prompt_cache_key = %q, want UUID", pk)
+	}
+	ev, ok := parsed["extra_vars"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing extra_vars: %v", parsed["extra_vars"])
+	}
+	if ev["initiator"] != "user" || ev["interactionType"] != "prompt" {
+		t.Errorf("extra_vars initiator/type = %v / %v", ev["initiator"], ev["interactionType"])
+	}
+	hmRaw, _ := ev["harnessMetadata"].(string)
+	var hm map[string]any
+	if err := json.Unmarshal([]byte(hmRaw), &hm); err != nil {
+		t.Fatalf("extra_vars.harnessMetadata invalid JSON %q: %v", hmRaw, err)
+	}
+	if hm["harnessVersion"] != "2.185.0" {
+		t.Errorf("harnessVersion = %v, want 2.185.0", hm["harnessVersion"])
+	}
+	if cw, _ := hm["contextWindowId"].(string); len(cw) != 36 || cw[14] != '7' {
+		t.Errorf("contextWindowId = %q, want UUIDv7", cw)
+	}
+
+	msgs, _ := parsed["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("messages len = %d", len(msgs))
+	}
+	asst, _ := msgs[1].(map[string]any)
+	if asst["traceId"] != gotTraceID {
+		t.Errorf("assistant traceId = %v, want %q", asst["traceId"], gotTraceID)
+	}
+	lastUser, _ := msgs[2].(map[string]any)
+	if lastUser["conversationRequestId"] != gotConvReqID || lastUser["startsNewUserRequest"] != true || lastUser["agent"] != "cli" {
+		t.Errorf("last user turn fields = %+v, want convReqID=%q", lastUser, gotConvReqID)
 	}
 }

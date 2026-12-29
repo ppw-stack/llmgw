@@ -451,10 +451,27 @@ POST /admin/api/instances/1/reset-breaker   → 200 (返回最新 instanceView)
 POST   /admin/api/instances/1/workbuddy/login              → 202 {"login_id":"...","auth_url":"https://www.workbuddy.cn/...","expires_in":300}
 GET    /admin/api/instances/1/workbuddy/login              → 200 workbuddyAuthView
 DELETE /admin/api/instances/1/workbuddy/login              → 200 workbuddyAuthView（取消全部等待中的登录）
-DELETE /admin/api/instances/1/workbuddy/login/{login_id}   → 200 workbuddyAuthView（取消/移除一条登录）
-DELETE /admin/api/instances/1/workbuddy/accounts/{uid}     → 200 workbuddyAuthView（撤销并移除一个已登录账号）
-POST   /admin/api/instances/1/workbuddy/logout             → 200 workbuddyAuthView（退出全部账号并清空账号池）
-POST   /admin/api/instances/1/workbuddy/refresh            → 200 workbuddyAuthView（立即刷新全部账号令牌）
+DELETE /admin/api/instances/1/workbuddy/login/{login_id}   → 200 workbuddyAuthView（取消单条登录）
+POST   /admin/api/instances/1/workbuddy/refresh            → 200 workbuddyAuthView（刷新全部账号令牌）
+POST   /admin/api/instances/1/workbuddy/logout             → 200 workbuddyAuthView（退出全部账号）
+DELETE /admin/api/instances/1/workbuddy/accounts/{uid}     → 200 workbuddyAuthView（退出单个账号）
+PUT    /admin/api/instances/1/workbuddy/accounts/{uid}/proxy                → 200 workbuddyAuthView（设置/清除单号代理）
+PUT    /admin/api/instances/1/workbuddy/accounts/{uid}/device-token-profile → 200 workbuddyAuthView（绑定/清除单号风控 Profile）
+```
+
+#### WorkBuddy 风控令牌（`X-Device-Token`）管理
+
+支持内置官方 SDK 自动下载签发、内存按号/全局推送与外部 HTTP Feeder 拉取。所有令牌仅驻留内存、不写数据库、不入日志，查询接口仅返回脱敏前缀与字节长度（上限 64 KiB）：
+
+```
+GET    /admin/api/instances/1/workbuddy/device-token                        → 200 DeviceTokenStatusView（脱敏状态与下载进度）
+PUT    /admin/api/instances/1/workbuddy/device-token                        → 200 推送实例全局内存令牌 {"token":"v3:...","ttl_seconds":600,"platform":"macos"}（除管理员会话外，还支持本接入点专用 Push Token 经 Authorization: Bearer / X-Push-Token 鉴权）
+DELETE /admin/api/instances/1/workbuddy/device-token[?all=1]                → 200 清除全局（或全部）内存推送令牌
+PUT    /admin/api/instances/1/workbuddy/device-token/config                 → 200 加密保存并热生效风控配置（sdk_enabled / feeder_url / client_platform / generate_push_token / clear_push_token 等；仅生成时返回一次 generated_push_token）
+POST   /admin/api/instances/1/workbuddy/device-token/refresh                → 200 立即触发内置 SDK / HTTP Feeder 刷新
+POST   /admin/api/instances/1/workbuddy/device-token/bootstrap[?sync=1]     → 202/200 从官方源下载校验并初始化托管 SDK {"force":false,"enable_sdk":true}（仅原生 macOS / Windows 宿主机）
+PUT    /admin/api/instances/1/workbuddy/accounts/{uid}/device-token         → 200 推送单号内存令牌 {"token":"v3:...","ttl_seconds":600,"platform":"macos"}（同样支持专用 Push Token）
+DELETE /admin/api/instances/1/workbuddy/accounts/{uid}/device-token         → 200 清除单号内存推送令牌
 ```
 
 `workbuddyAuthView`：

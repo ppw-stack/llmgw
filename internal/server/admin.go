@@ -51,6 +51,14 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Allow per-instance WorkBuddy push tokens to authenticate ONLY the
+	// narrow PUT .../workbuddy/device-token (and /accounts/{uid}/device-token)
+	// push endpoints so native macOS/Windows pushers do not need admin
+	// passwords or session cookies.
+	if s.tryHandleWorkBuddyPushToken(w, r, path) {
+		return
+	}
+
 	id, ok := s.requireAdmin(w, r)
 	if !ok {
 		return

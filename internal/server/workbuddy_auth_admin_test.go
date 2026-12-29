@@ -24,6 +24,7 @@ type fakeWorkBuddyGateway struct {
 	mu                 sync.Mutex
 	stateSeq           int
 	deviceIDs          []string
+	deviceTokens       []string
 	accounts           map[string]fakeWorkBuddyAccount // state -> account
 	refreshCalls       atomic.Int32
 	logoutCalls        atomic.Int32
@@ -61,6 +62,7 @@ func newFakeWorkBuddyGateway(t *testing.T, expiresIn int64) *fakeWorkBuddyGatewa
 		case "/v2/plugin/auth/state":
 			fake.mu.Lock()
 			fake.deviceIDs = append(fake.deviceIDs, r.Header.Get("X-Device-Id"))
+			fake.deviceTokens = append(fake.deviceTokens, r.Header.Get("X-Device-Token"))
 			fake.stateSeq++
 			n := fake.stateSeq
 			state := fmt.Sprintf("st-%d", n)
@@ -1090,5 +1092,201 @@ func TestWorkBuddyScopedTransportIsolatesPerProxyAndAccount(t *testing.T) {
 	}
 	if tDirect1 == tDirect2 {
 		t.Fatal("distinct direct accounts must not share an HTTP/2 transport")
+	}
+}
+
+func TestWorkBuddyDeviceTokenAdminEndpointsAndLoginHeader(t *testing.T) {
+	t.Parallel()
+	fake := newFakeWorkBuddyGateway(t, 3600)
+	gw, st, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+
+	rec, err := st.CreateInstance(workBuddyInstanceSpec(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.reloadTopology(); err != nil {
+		t.Fatal(err)
+	}
+	base := fmt.Sprintf("%s/admin/api/instances/%d/workbuddy", gw.URL, rec.ID)
+
+	// 1. Save encrypted config (Feeder API key must never be echoed back).
+	resp := adminRequest(t, http.MethodPut, base+"/device-token/config",
+		`{"sdk_enabled":false,"client_platform":"macos","feeder_url":"https://feeder.example.com","feeder_api_key":"top-secret-feeder-key","feeder_interval_secs":90,"allow_private_feeder":false}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put config = %d %s", resp.StatusCode, body)
+	}
+	if strings.Contains(string(body), "top-secret-feeder-key") {
+		t.Fatalf("config response leaked feeder_api_key: %s", body)
+	}
+	var stView workbuddy.DeviceTokenStatusView
+	if err := json.Unmarshal(body, &stView); err != nil {
+		t.Fatal(err)
+	}
+	if !stView.Config.FeederHasKey || stView.Config.EffectivePlatform != "macos" || stView.Config.FeederIntervalSecs != 90 {
+		t.Fatalf("unexpected config view: %+v", stView.Config)
+	}
+
+	// Verify encrypted at rest in SQLite.
+	storedRec, err := st.GetInstanceRecord(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedRec.EncryptedWorkBuddyDeviceToken == "" || strings.Contains(storedRec.EncryptedWorkBuddyDeviceToken, "top-secret-feeder-key") {
+		t.Fatalf("device token config not encrypted at rest: %q", storedRec.EncryptedWorkBuddyDeviceToken)
+	}
+
+	// 2. Push global X-Device-Token and verify redacted response.
+	rawTok := "v3:admin-pushed-global-token#0#abcdef"
+	resp = adminRequest(t, http.MethodPut, base+"/device-token",
+		fmt.Sprintf(`{"token":%q,"ttl_seconds":600}`, rawTok))
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push global = %d %s", resp.StatusCode, body)
+	}
+	if strings.Contains(string(body), rawTok) {
+		t.Fatalf("push response leaked raw token: %s", body)
+	}
+	if err := json.Unmarshal(body, &stView); err != nil {
+		t.Fatal(err)
+	}
+	if !stView.Ready || stView.Mode != "push_global" || stView.TokenLen != len(rawTok) {
+		t.Fatalf("unexpected status after push: %+v", stView)
+	}
+
+	// 3. Start login and verify X-Device-Token was sent to /v2/plugin/auth/state.
+	resp = adminRequest(t, http.MethodPost, base+"/login", `{}`)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start login = %d %s", resp.StatusCode, body)
+	}
+	view := waitWorkBuddyView(t, fmt.Sprintf("%s/admin/api/instances/%d", gw.URL, rec.ID), func(v workBuddyAuthView) bool {
+		return v.Status == "authenticated" && len(v.Accounts) == 1
+	})
+	fake.mu.Lock()
+	gotLoginTokens := append([]string(nil), fake.deviceTokens...)
+	fake.mu.Unlock()
+	if len(gotLoginTokens) == 0 || gotLoginTokens[0] != rawTok {
+		t.Fatalf("login auth/state X-Device-Token = %v, want [%q]", gotLoginTokens, rawTok)
+	}
+
+	// 4. Bind per-account profile and push per-account token.
+	uid := view.Accounts[0].UID
+	resp = adminRequest(t, http.MethodPut, base+"/accounts/"+uid+"/device-token-profile", `{"profile":"prof-1"}`)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set profile = %d %s", resp.StatusCode, body)
+	}
+	resp = adminRequest(t, http.MethodPut, base+"/accounts/"+uid+"/device-token",
+		`{"token":"v3:per-account-secret#0#999","ttl_seconds":600}`)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push account token = %d %s", resp.StatusCode, body)
+	}
+	if tok, src := srv.deviceTokens.ResolveDeviceToken("wb", uid, "prof-1"); tok != "v3:per-account-secret#0#999" || src != "push_account" {
+		t.Fatalf("resolve per-account = (%q, %q)", tok, src)
+	}
+
+	// 5. Clear all pushed tokens.
+	resp = adminRequest(t, http.MethodDelete, base+"/device-token?all=1", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear all = %d", resp.StatusCode)
+	}
+	if tok, _ := srv.deviceTokens.ResolveDeviceToken("wb", uid, ""); tok != "" {
+		t.Fatalf("expected cleared token, got %q", tok)
+	}
+
+	// 6. Generate dedicated per-instance Push Token and verify narrow-scope auth.
+	resp = adminRequest(t, http.MethodPut, base+"/device-token/config", `{"generate_push_token":true}`)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("generate push token = %d %s", resp.StatusCode, body)
+	}
+	var cfgResp struct {
+		workbuddy.DeviceTokenStatusView
+		GeneratedPushToken string `json:"generated_push_token"`
+	}
+	if err := json.Unmarshal(body, &cfgResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(cfgResp.GeneratedPushToken, "wbt_") || !cfgResp.Config.HasPushToken {
+		t.Fatalf("unexpected generated push token response: %+v", cfgResp)
+	}
+	pushSecret := cfgResp.GeneratedPushToken
+
+	// GET status must never echo the push token plaintext.
+	resp = adminRequest(t, http.MethodGet, base+"/device-token", "")
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), pushSecret) {
+		t.Fatalf("GET device-token leaked push token plaintext")
+	}
+
+	// Unauthenticated (no admin cookie) PUT with Push Token succeeds and adopts platform hint.
+	pushReq, err := http.NewRequest(http.MethodPut, base+"/device-token",
+		strings.NewReader(`{"token":"v3:remote-native-mac#0#abc","ttl_seconds":600,"platform":"macos"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushReq.Header.Set("Content-Type", "application/json")
+	pushReq.Header.Set("Authorization", "Bearer "+pushSecret)
+	resp, err = http.DefaultClient.Do(pushReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push with push_token = %d %s", resp.StatusCode, body)
+	}
+	if plat := srv.deviceTokens.ResolveClientPlatform("wb"); plat != "macos" {
+		t.Fatalf("effective platform = %q, want macos from pushed token hint", plat)
+	}
+
+	// Push token MUST NOT grant access to any other admin endpoint.
+	for _, tc := range []struct {
+		method string
+		url    string
+	}{
+		{http.MethodGet, base + "/device-token"},
+		{http.MethodDelete, base + "/device-token"},
+		{http.MethodGet, gw.URL + "/admin/api/instances"},
+	} {
+		req, _ := http.NewRequest(tc.method, tc.url, nil)
+		req.Header.Set("Authorization", "Bearer "+pushSecret)
+		r2, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("push token unexpectedly allowed %s %s: status %d", tc.method, tc.url, r2.StatusCode)
+		}
+	}
+
+	// Clearing push token revokes it immediately.
+	resp = adminRequest(t, http.MethodPut, base+"/device-token/config", `{"clear_push_token":true}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear push token = %d", resp.StatusCode)
+	}
+	revokedReq, _ := http.NewRequest(http.MethodPut, base+"/device-token",
+		strings.NewReader(`{"token":"v3:after-revoke#0#1","ttl_seconds":600}`))
+	revokedReq.Header.Set("Content-Type", "application/json")
+	revokedReq.Header.Set("Authorization", "Bearer "+pushSecret)
+	resp, err = http.DefaultClient.Do(revokedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked push token status = %d, want 401", resp.StatusCode)
 	}
 }

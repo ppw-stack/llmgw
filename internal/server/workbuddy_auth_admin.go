@@ -38,17 +38,18 @@ var (
 // Multiple attempts may exist for the same instance so several accounts can be
 // logged in concurrently.
 type workBuddyLoginAttempt struct {
-	ID          string
-	InstanceID  int64
-	AuthURL     string
-	State       string
-	StartedAt   time.Time
-	ExpiresAt   time.Time
-	Fingerprint workbuddy.Fingerprint
-	ProxyURL    string
-	done        bool
-	err         string
-	cancel      context.CancelFunc
+	ID                 string
+	InstanceID         int64
+	AuthURL            string
+	State              string
+	StartedAt          time.Time
+	ExpiresAt          time.Time
+	Fingerprint        workbuddy.Fingerprint
+	ProxyURL           string
+	DeviceTokenProfile string
+	done               bool
+	err                string
+	cancel             context.CancelFunc
 }
 
 // workBuddyAutomationTimeout bounds a single background check-in or travel
@@ -58,16 +59,17 @@ const workBuddyAutomationTimeout = 2 * time.Minute
 // workBuddyManager tracks pending login attempts, the per-instance locks that
 // serialize token refreshes, and background automation tasks.
 type workBuddyManager struct {
-	mu         sync.Mutex
-	attempts   map[string]*workBuddyLoginAttempt
-	locks      map[int64]*sync.Mutex
-	verifying  map[string]bool
-	transport  *workBuddyScopedTransport
-	httpClient *http.Client
-	now        func() time.Time
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	mu                 sync.Mutex
+	attempts           map[string]*workBuddyLoginAttempt
+	locks              map[int64]*sync.Mutex
+	verifying          map[string]bool
+	knownInstanceNames map[string]struct{}
+	transport          *workBuddyScopedTransport
+	httpClient         *http.Client
+	now                func() time.Time
+	ctx                context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
 }
 
 const maxWorkBuddyScopedTransports = 64
@@ -134,28 +136,18 @@ func (t *workBuddyScopedTransport) transportFor(proxyURL *url.URL, scope string)
 		}
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	proxyFn := http.ProxyFromEnvironment
-	useSafeProxyDial := false
-	if proxyURL != nil {
-		fixed := *proxyURL
-		proxyFn = http.ProxyURL(&fixed)
-		useSafeProxyDial = true
-	}
-	tr := &http.Transport{
-		Proxy:                 proxyFn,
+	tr := workbuddy.NewNodeTLSTransport(workbuddy.NodeTLSTransportOptions{
+		ProxyURL:   proxyURL,
+		DirectDial: dialer.DialContext,
+		ProxyDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return netproxy.DialProxySafe(ctx, dialer, network, addr)
+		},
 		MaxIdleConns:          8,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: time.Second,
-		ForceAttemptHTTP2:     true,
 		ResponseHeaderTimeout: 30 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if useSafeProxyDial {
-				return netproxy.DialProxySafe(ctx, dialer, network, addr)
-			}
-			return dialer.DialContext(ctx, network, addr)
-		},
-	}
+	})
 	t.entries[key] = &workBuddyTransportEntry{tr: tr, lastUsed: now}
 	return tr
 }
@@ -189,6 +181,16 @@ func newWorkBuddyManager() *workBuddyManager {
 // spawn runs a bounded background task tied to the manager's lifecycle so
 // server shutdown can cancel it and wait for it to finish.
 func (m *workBuddyManager) spawn(fn func(context.Context)) {
+	m.spawnWithTimeout(workBuddyAutomationTimeout, fn)
+}
+
+// spawnLong runs a longer background task (such as downloading the official
+// Turing SDK) tied to the manager's shutdown lifecycle.
+func (m *workBuddyManager) spawnLong(fn func(context.Context)) {
+	m.spawnWithTimeout(10*time.Minute, fn)
+}
+
+func (m *workBuddyManager) spawnWithTimeout(timeout time.Duration, fn func(context.Context)) {
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
 		m.mu.Unlock()
@@ -199,7 +201,7 @@ func (m *workBuddyManager) spawn(fn func(context.Context)) {
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
-		ctx, cancel := context.WithTimeout(base, workBuddyAutomationTimeout)
+		ctx, cancel := context.WithTimeout(base, timeout)
 		defer cancel()
 		fn(ctx)
 	}()
@@ -272,32 +274,37 @@ func (m *workBuddyManager) forgetFinished(instanceID int64) {
 // workBuddyAuthView is the login state surfaced in the instance view.
 type workBuddyAuthView struct {
 	// Status is idle / pending / authenticated / expired / error.
-	Status   string                     `json:"status"`
-	Accounts []workBuddyAccountAuthView `json:"accounts"`
-	Logins   []workBuddyLoginView       `json:"logins,omitempty"`
-	Error    string                     `json:"error,omitempty"`
+	Status      string                           `json:"status"`
+	Accounts    []workBuddyAccountAuthView       `json:"accounts"`
+	Logins      []workBuddyLoginView             `json:"logins,omitempty"`
+	DeviceToken *workbuddy.DeviceTokenStatusView `json:"device_token,omitempty"`
+	Error       string                           `json:"error,omitempty"`
 }
 
 type workBuddyAccountAuthView struct {
-	UID               string                   `json:"uid"`
-	Nickname          string                   `json:"nickname,omitempty"`
-	Type              string                   `json:"type,omitempty"`
-	EnterpriseID      string                   `json:"enterprise_id,omitempty"`
-	ExpiresAt         string                   `json:"expires_at,omitempty"`
-	RefreshExpiresAt  string                   `json:"refresh_expires_at,omitempty"`
-	DeviceID          string                   `json:"device_id,omitempty"`
-	ProxyURL          string                   `json:"proxy_url,omitempty"`
-	ProxyHasAuth      bool                     `json:"proxy_has_auth,omitempty"`
-	SessionDead       bool                     `json:"session_dead,omitempty"`
-	SessionDeadAt     string                   `json:"session_dead_at,omitempty"`
-	SessionDeadReason string                   `json:"session_dead_reason,omitempty"`
-	LastCheckinDate   string                   `json:"last_checkin_date,omitempty"`
-	LastCheckinAt     string                   `json:"last_checkin_at,omitempty"`
-	LastCheckinStatus string                   `json:"last_checkin_status,omitempty"`
-	CheckinStatus     *workbuddy.CheckinStatus `json:"checkin_status,omitempty"`
-	TravelStatus      *workbuddy.TravelStatus  `json:"travel_status,omitempty"`
-	Credits           *workbuddy.CreditsInfo   `json:"credits,omitempty"`
-	Expired           bool                     `json:"expired,omitempty"`
+	UID                string                   `json:"uid"`
+	Nickname           string                   `json:"nickname,omitempty"`
+	Type               string                   `json:"type,omitempty"`
+	EnterpriseID       string                   `json:"enterprise_id,omitempty"`
+	ExpiresAt          string                   `json:"expires_at,omitempty"`
+	RefreshExpiresAt   string                   `json:"refresh_expires_at,omitempty"`
+	DeviceID           string                   `json:"device_id,omitempty"`
+	DeviceTokenProfile string                   `json:"device_token_profile,omitempty"`
+	DeviceTokenReady   bool                     `json:"device_token_ready,omitempty"`
+	DeviceTokenStale   bool                     `json:"device_token_stale,omitempty"`
+	DeviceTokenSource  string                   `json:"device_token_source,omitempty"`
+	ProxyURL           string                   `json:"proxy_url,omitempty"`
+	ProxyHasAuth       bool                     `json:"proxy_has_auth,omitempty"`
+	SessionDead        bool                     `json:"session_dead,omitempty"`
+	SessionDeadAt      string                   `json:"session_dead_at,omitempty"`
+	SessionDeadReason  string                   `json:"session_dead_reason,omitempty"`
+	LastCheckinDate    string                   `json:"last_checkin_date,omitempty"`
+	LastCheckinAt      string                   `json:"last_checkin_at,omitempty"`
+	LastCheckinStatus  string                   `json:"last_checkin_status,omitempty"`
+	CheckinStatus      *workbuddy.CheckinStatus `json:"checkin_status,omitempty"`
+	TravelStatus       *workbuddy.TravelStatus  `json:"travel_status,omitempty"`
+	Credits            *workbuddy.CreditsInfo   `json:"credits,omitempty"`
+	Expired            bool                     `json:"expired,omitempty"`
 }
 
 type workBuddyLoginView struct {
@@ -360,7 +367,21 @@ func (s *Server) workBuddyAccountProxyURL(rec store.InstanceRecord, rawAccountPr
 
 func (s *Server) workBuddyAccountContext(ctx context.Context, rec store.InstanceRecord, account workbuddy.StoredAuth) context.Context {
 	ctx = netproxy.WithURL(ctx, s.workBuddyAccountProxyURL(rec, account.ProxyURL))
-	return workbuddy.WithFingerprint(ctx, account.Fingerprint())
+	ctx = workbuddy.WithFingerprint(ctx, account.Fingerprint())
+	return s.withWorkBuddyDeviceTokenContext(ctx, rec.Name, account.Account.UID, account.DeviceTokenProfile)
+}
+
+func (s *Server) withWorkBuddyDeviceTokenContext(ctx context.Context, instanceName, uid, profile string) context.Context {
+	if s.deviceTokens == nil {
+		return ctx
+	}
+	if platform := s.deviceTokens.ResolveClientPlatform(instanceName); platform != "" {
+		ctx = workbuddy.WithClientPlatform(ctx, platform)
+	}
+	if tok, _ := s.deviceTokens.ResolveDeviceToken(instanceName, uid, profile); tok != "" {
+		ctx = workbuddy.WithDeviceToken(ctx, tok)
+	}
+	return ctx
 }
 
 func (s *Server) workBuddyClient(rec store.InstanceRecord) (*workbuddy.Client, error) {
@@ -534,26 +555,42 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 		for _, auth := range accounts {
 			expired := !auth.RefreshExpiresAt.IsZero() && !now.Before(auth.RefreshExpiresAt)
 			redactedProxy, proxyHasAuth := config.RedactProxyURL(auth.ProxyURL)
+			var dtReady, dtStale bool
+			dtSource := "none"
+			if s.deviceTokens != nil {
+				acctUID := strings.TrimSpace(auth.Account.UID)
+				if acctUID == "" {
+					acctUID = workbuddy.AccountKey(auth)
+				}
+				dt := s.deviceTokens.AccountStatus(rec.Name, acctUID, auth.DeviceTokenProfile)
+				dtReady = dt.Ready
+				dtStale = dt.Stale
+				dtSource = dt.Source
+			}
 			view.Accounts = append(view.Accounts, workBuddyAccountAuthView{
-				UID:               auth.Account.UID,
-				Nickname:          auth.Account.Nickname,
-				Type:              auth.Account.Type,
-				EnterpriseID:      auth.Account.EnterpriseID,
-				ExpiresAt:         formatOptionalTime(auth.ExpiresAt),
-				RefreshExpiresAt:  formatOptionalTime(auth.RefreshExpiresAt),
-				DeviceID:          auth.DeviceID,
-				ProxyURL:          redactedProxy,
-				ProxyHasAuth:      proxyHasAuth,
-				SessionDead:       auth.SessionDead,
-				SessionDeadAt:     auth.SessionDeadAt,
-				SessionDeadReason: auth.SessionDeadReason,
-				LastCheckinDate:   auth.LastCheckinDate,
-				LastCheckinAt:     auth.LastCheckinAt,
-				LastCheckinStatus: auth.LastCheckinStatus,
-				CheckinStatus:     auth.CheckinStatus,
-				TravelStatus:      auth.TravelStatus,
-				Credits:           auth.Credits,
-				Expired:           expired,
+				UID:                auth.Account.UID,
+				Nickname:           auth.Account.Nickname,
+				Type:               auth.Account.Type,
+				EnterpriseID:       auth.Account.EnterpriseID,
+				ExpiresAt:          formatOptionalTime(auth.ExpiresAt),
+				RefreshExpiresAt:   formatOptionalTime(auth.RefreshExpiresAt),
+				DeviceID:           auth.DeviceID,
+				DeviceTokenProfile: auth.DeviceTokenProfile,
+				DeviceTokenReady:   dtReady,
+				DeviceTokenStale:   dtStale,
+				DeviceTokenSource:  dtSource,
+				ProxyURL:           redactedProxy,
+				ProxyHasAuth:       proxyHasAuth,
+				SessionDead:        auth.SessionDead,
+				SessionDeadAt:      auth.SessionDeadAt,
+				SessionDeadReason:  auth.SessionDeadReason,
+				LastCheckinDate:    auth.LastCheckinDate,
+				LastCheckinAt:      auth.LastCheckinAt,
+				LastCheckinStatus:  auth.LastCheckinStatus,
+				CheckinStatus:      auth.CheckinStatus,
+				TravelStatus:       auth.TravelStatus,
+				Credits:            auth.Credits,
+				Expired:            expired,
 			})
 		}
 	}
@@ -621,6 +658,7 @@ func (s *Server) workBuddyAuthView(rec store.InstanceRecord) *workBuddyAuthView 
 	default:
 		view.Status = "idle"
 	}
+	view.DeviceToken = s.workBuddyDeviceTokenStatus(rec)
 	return view
 }
 
@@ -667,6 +705,35 @@ func (s *Server) adminWorkBuddy(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminWorkBuddyLogout(w, r, id, instanceID)
+	case action == "device-token":
+		switch r.Method {
+		case http.MethodGet:
+			s.adminWorkBuddyDeviceTokenStatus(w, r, instanceID)
+		case http.MethodPut:
+			s.adminWorkBuddyDeviceTokenPush(w, r, id, instanceID, "")
+		case http.MethodDelete:
+			s.adminWorkBuddyDeviceTokenClear(w, r, id, instanceID, "")
+		default:
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	case action == "device-token/config":
+		if r.Method != http.MethodPut {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.adminWorkBuddyDeviceTokenConfig(w, r, id, instanceID)
+	case action == "device-token/refresh":
+		if r.Method != http.MethodPost {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.adminWorkBuddyDeviceTokenRefresh(w, r, id, instanceID)
+	case action == "device-token/bootstrap":
+		if r.Method != http.MethodPost {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.adminWorkBuddyDeviceTokenBootstrap(w, r, id, instanceID)
 	case strings.HasPrefix(action, "accounts/"):
 		rest := strings.TrimPrefix(action, "accounts/")
 		if strings.HasSuffix(rest, "/proxy") {
@@ -680,6 +747,35 @@ func (s *Server) adminWorkBuddy(w http.ResponseWriter, r *http.Request, id *admi
 				return
 			}
 			s.adminWorkBuddySetAccountProxy(w, r, id, instanceID, uid)
+			return
+		}
+		if strings.HasSuffix(rest, "/device-token") {
+			uid := strings.TrimSpace(strings.TrimSuffix(rest, "/device-token"))
+			if uid == "" {
+				writeAdminError(w, http.StatusBadRequest, "account id is required")
+				return
+			}
+			switch r.Method {
+			case http.MethodPut:
+				s.adminWorkBuddyDeviceTokenPush(w, r, id, instanceID, uid)
+			case http.MethodDelete:
+				s.adminWorkBuddyDeviceTokenClear(w, r, id, instanceID, uid)
+			default:
+				writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			}
+			return
+		}
+		if strings.HasSuffix(rest, "/device-token-profile") {
+			if r.Method != http.MethodPut && r.Method != http.MethodPatch {
+				writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			uid := strings.TrimSpace(strings.TrimSuffix(rest, "/device-token-profile"))
+			if uid == "" {
+				writeAdminError(w, http.StatusBadRequest, "account id is required")
+				return
+			}
+			s.adminWorkBuddySetAccountProfile(w, r, id, instanceID, uid)
 			return
 		}
 		if r.Method != http.MethodDelete {
@@ -704,7 +800,8 @@ func (s *Server) adminWorkBuddy(w http.ResponseWriter, r *http.Request, id *admi
 }
 
 type workBuddyProxyInput struct {
-	ProxyURL string `json:"proxy_url"`
+	ProxyURL           string `json:"proxy_url"`
+	DeviceTokenProfile string `json:"device_token_profile"`
 }
 
 func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64) {
@@ -730,6 +827,11 @@ func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id 
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	loginProfile := strings.TrimSpace(in.DeviceTokenProfile)
+	if loginProfile != "" && workbuddy.SanitizeDeviceTokenKey(loginProfile) == "" {
+		writeAdminError(w, http.StatusBadRequest, "device_token_profile must contain only [A-Za-z0-9._-] without '..'")
+		return
+	}
 	s.workbuddy.forgetFinished(instanceID)
 
 	effectiveProxy := s.workBuddyAccountProxyURL(*rec, normalizedProxy)
@@ -739,7 +841,9 @@ func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id 
 		writeAdminError(w, http.StatusInternalServerError, "failed to generate WorkBuddy device fingerprint")
 		return
 	}
-	startBase := workbuddy.WithFingerprint(netproxy.WithURL(r.Context(), effectiveProxy), fingerprint)
+	startBase := s.withWorkBuddyDeviceTokenContext(
+		workbuddy.WithFingerprint(netproxy.WithURL(r.Context(), effectiveProxy), fingerprint),
+		rec.Name, "", loginProfile)
 	startCtx, cancelStart := context.WithTimeout(startBase, 15*time.Second)
 	state, err := client.StartAuthWithFingerprint(startCtx, fingerprint)
 	cancelStart()
@@ -749,18 +853,21 @@ func (s *Server) startWorkBuddyLogin(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 
-	pollBase := workbuddy.WithFingerprint(netproxy.WithURL(context.Background(), effectiveProxy), fingerprint)
+	pollBase := s.withWorkBuddyDeviceTokenContext(
+		workbuddy.WithFingerprint(netproxy.WithURL(context.Background(), effectiveProxy), fingerprint),
+		rec.Name, "", loginProfile)
 	pollCtx, cancelPoll := context.WithTimeout(pollBase, workbuddy.LoginTimeout)
 	attempt := &workBuddyLoginAttempt{
-		ID:          newLoginAttemptID(),
-		InstanceID:  instanceID,
-		AuthURL:     state.AuthURL,
-		State:       state.State,
-		StartedAt:   s.workbuddy.now(),
-		ExpiresAt:   s.workbuddy.now().Add(workbuddy.LoginTimeout),
-		Fingerprint: fingerprint,
-		ProxyURL:    normalizedProxy,
-		cancel:      cancelPoll,
+		ID:                 newLoginAttemptID(),
+		InstanceID:         instanceID,
+		AuthURL:            state.AuthURL,
+		State:              state.State,
+		StartedAt:          s.workbuddy.now(),
+		ExpiresAt:          s.workbuddy.now().Add(workbuddy.LoginTimeout),
+		Fingerprint:        fingerprint,
+		ProxyURL:           normalizedProxy,
+		DeviceTokenProfile: loginProfile,
+		cancel:             cancelPoll,
 	}
 	s.workbuddy.mu.Lock()
 	s.workbuddy.attempts[attempt.ID] = attempt
@@ -823,10 +930,14 @@ func (s *Server) pollWorkBuddyLogin(
 			auth.DeviceID = attempt.Fingerprint.DeviceID
 			auth.DeviceName = attempt.Fingerprint.DeviceName
 			auth.ProxyURL = attempt.ProxyURL
+			auth.DeviceTokenProfile = attempt.DeviceTokenProfile
 			for _, existing := range accounts {
 				if existing.Account.UID != "" && existing.Account.UID == auth.Account.UID {
 					if auth.ProxyURL == "" {
 						auth.ProxyURL = existing.ProxyURL
+					}
+					if auth.DeviceTokenProfile == "" {
+						auth.DeviceTokenProfile = existing.DeviceTokenProfile
 					}
 					auth.LastCheckinDate = existing.LastCheckinDate
 					auth.LastCheckinAt = existing.LastCheckinAt
@@ -942,6 +1053,13 @@ func (s *Server) adminWorkBuddyLogout(w http.ResponseWriter, r *http.Request, id
 		writeAdminError(w, http.StatusInternalServerError, "failed to clear WorkBuddy login")
 		return
 	}
+	if s.deviceTokens != nil {
+		for _, acct := range accounts {
+			if acct.Account.UID != "" {
+				s.deviceTokens.ClearPush(rec.Name, acct.Account.UID)
+			}
+		}
+	}
 	s.audit(r, id.Username, "instance.workbuddy_logout", rec.Name, "success")
 	rec.EncryptedWorkBuddyAuth = ""
 	writeJSON(w, http.StatusOK, s.workBuddyAuthView(*rec))
@@ -989,6 +1107,12 @@ func (s *Server) adminWorkBuddyLogoutAccount(w http.ResponseWriter, r *http.Requ
 		s.log.Error("save WorkBuddy accounts after logout", "instance", rec.Name, "err", err)
 		writeAdminError(w, http.StatusInternalServerError, "failed to update WorkBuddy login state")
 		return
+	}
+	if s.deviceTokens != nil {
+		if target.Account.UID != "" {
+			s.deviceTokens.ClearPush(rec.Name, target.Account.UID)
+		}
+		s.deviceTokens.ClearPush(rec.Name, workbuddy.AccountKey(*target))
 	}
 	s.audit(r, id.Username, "instance.workbuddy_logout", rec.Name, "success")
 	if updated, gerr := s.store.GetInstanceRecord(instanceID); gerr == nil {
@@ -1130,7 +1254,7 @@ func (s *Server) refreshWorkBuddyInstance(parent context.Context, instanceID int
 		}
 		accountProxy := s.workBuddyAccountProxyURL(*rec, account.ProxyURL)
 		ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, *rec, *account), 30*time.Second)
-		token, rerr := client.Refresh(ctx, account.RefreshToken)
+		token, rerr := client.RefreshWithAccount(ctx, account.RefreshToken, account.AccessToken, account.Account.UID)
 		if rerr != nil {
 			cancel()
 			sanitized := netproxy.SanitizeError(rerr, accountProxy)

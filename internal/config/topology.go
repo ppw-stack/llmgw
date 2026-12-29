@@ -75,6 +75,9 @@ type AccountCredential struct {
 	// DeviceName is the per-account device name sent in X-Device-Name when
 	// present.
 	DeviceName string
+	// DeviceTokenProfile binds this account to an isolated X-Device-Token
+	// feeder or Wine prefix profile when configured.
+	DeviceTokenProfile string
 	// ProxyURL is the optional per-account outbound proxy URL. When empty, the
 	// account inherits the instance-level ProxyURL.
 	ProxyURL string
@@ -227,11 +230,13 @@ type EffectiveInstance struct {
 	// the transport knows when to aggregate streams or translate /responses.
 	StreamOnly  bool
 	NoResponses bool
-	// Headers, StripClientHeaders and ConversationHeaders mirror the built-in
-	// preset's fixed User-Agent, product and conversation header policies.
+	// Headers, StripClientHeaders, ConversationHeaders and DeviceTokenHeaders
+	// mirror the built-in preset's fixed User-Agent, product, conversation and
+	// risk-control header policies.
 	Headers             map[string]string
 	StripClientHeaders  bool
 	ConversationHeaders bool
+	DeviceTokenHeaders  bool
 }
 
 // EffectiveEndpoint is one protocol entrance of an instance.
@@ -673,6 +678,7 @@ func (c *Config) Effective() (Effective, error) {
 			eff.Headers = pr.Headers
 			eff.StripClientHeaders = pr.StripClientHeaders
 			eff.ConversationHeaders = pr.ConversationHeaders
+			eff.DeviceTokenHeaders = pr.DeviceTokenHeaders
 			if len(endpoints) == 0 {
 				// A preset instance that was not expanded yet still routes.
 				endpoints = presetEndpoints(pr)

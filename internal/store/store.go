@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS instances (
     workbuddy_device_token_enc TEXT NOT NULL DEFAULT '',
     workbuddy_auto_checkin INTEGER NOT NULL DEFAULT 0,
     workbuddy_auto_travel INTEGER NOT NULL DEFAULT 0,
+    minimax_code_auth_enc TEXT NOT NULL DEFAULT '',
     minimax_code_auto_checkin INTEGER NOT NULL DEFAULT 0,
     minimax_code_last_checkin_date TEXT NOT NULL DEFAULT '',
     loomy_auth_enc TEXT NOT NULL DEFAULT '',
@@ -331,6 +332,10 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	if err := migrateInstanceWorkBuddyAutoTravel(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance workbuddy auto travel: %w", err)
+	}
+	if err := migrateInstanceMiniMaxCodeAuth(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance minimax code auth: %w", err)
 	}
 	if err := migrateInstanceMiniMaxCodeAutoCheckin(ctx, db, log); err != nil {
 		db.Close()
@@ -875,6 +880,27 @@ func migrateInstanceWorkBuddyAutoTravel(ctx context.Context, db *sql.DB, log *sl
 		return fmt.Errorf("add instances workbuddy_auto_travel column: %w", err)
 	}
 	log.Info("added the workbuddy_auto_travel column to instances")
+	return nil
+}
+
+// migrateInstanceMiniMaxCodeAuth adds the encrypted MiniMax Code OAuth login
+// session column. Additive and safe to roll back.
+func migrateInstanceMiniMaxCodeAuth(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["minimax_code_auth_enc"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN minimax_code_auth_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances minimax_code_auth_enc column: %w", err)
+	}
+	log.Info("added the minimax_code_auth_enc column to instances")
 	return nil
 }
 

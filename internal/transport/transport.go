@@ -1526,7 +1526,14 @@ func (f *Forwarder) applyUpstreamHeaders(
 		}
 		req.Header.Set("anthropic-version", version)
 		if cred.Token != "" {
-			req.Header.Set("x-api-key", cred.Token)
+			if placeholderKey := target.Headers["x-api-key"]; placeholderKey != "" {
+				// MiniMax Code's mavis gateway expects the OAuth access token
+				// in Authorization: Bearer alongside the SDK's placeholder x-api-key.
+				req.Header.Set("Authorization", "Bearer "+cred.Token)
+				req.Header.Set("x-api-key", placeholderKey)
+			} else {
+				req.Header.Set("x-api-key", cred.Token)
+			}
 		}
 	} else if cred.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+cred.Token)

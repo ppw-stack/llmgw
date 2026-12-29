@@ -98,8 +98,6 @@ func siteFromPlatformURL(raw string) (minimaxcode.Site, error) {
 	switch {
 	case strings.Contains(host, "minimaxi.com"):
 		id = "minimax-code"
-	case strings.Contains(host, "minimax.io"):
-		id = "minimax-code-global"
 	default:
 		return minimaxcode.Site{}, fmt.Errorf("unknown minimax code platform host %q", u.Host)
 	}

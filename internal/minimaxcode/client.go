@@ -41,10 +41,9 @@ const (
 	clientName     = "mcode"
 )
 
-// Site is one MiniMax Code site: the China site and the international site
-// have different hosts and do not accept each other's tokens.
+// Site describes the MiniMax Code site (China).
 type Site struct {
-	// ID is "minimax-code" or "minimax-code-global".
+	// ID is "minimax-code".
 	ID string
 	// Name is the display name.
 	Name string
@@ -76,16 +75,6 @@ func SiteByID(id string) (Site, bool) {
 			Agent:         "https://agent.minimaxi.com",
 			AgentFallback: "https://agent.minimax.cn",
 			Platform:      "https://www.minimaxi.com",
-		}, true
-	case "minimax-code-global":
-		return Site{
-			ID:       "minimax-code-global",
-			Name:     "MiniMax Code (Global)",
-			Lang:     "en",
-			Account:  "https://account.minimax.io",
-			LLM:      "https://agent.minimax.io",
-			Agent:    "https://agent.minimax.io",
-			Platform: "https://platform.minimax.io",
 		}, true
 	default:
 		return Site{}, false

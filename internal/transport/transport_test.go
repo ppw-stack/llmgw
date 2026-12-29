@@ -101,13 +101,13 @@ func TestCopyRequestHeadersDropsAcceptEncoding(t *testing.T) {
 // by exactly that segment.
 func TestPresetUpstreamURLs(t *testing.T) {
 	t.Parallel()
-	goPreset, ok := preset.Lookup("opencode-go")
+	mmPreset, ok := preset.Lookup("minimax-code")
 	if !ok {
-		t.Fatal("missing opencode-go preset")
+		t.Fatal("missing minimax-code preset")
 	}
-	arkPreset, ok := preset.Lookup("ark-coding-plan-cn")
+	wbPreset, ok := preset.Lookup("workbuddy")
 	if !ok {
-		t.Fatal("missing ark-coding-plan-cn preset")
+		t.Fatal("missing workbuddy preset")
 	}
 	cases := []struct {
 		name   string
@@ -115,24 +115,19 @@ func TestPresetUpstreamURLs(t *testing.T) {
 		want   string
 	}{
 		{
-			name:   "opencode go openai",
-			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: goPreset.OpenAIBaseURL},
-			want:   "https://opencode.ai/inference/go/openai/v1/chat/completions",
+			name:   "minimax code openai",
+			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: mmPreset.OpenAIBaseURL},
+			want:   "https://agent.minimax.cn/mavis/api/v1/llm/v1/chat/completions",
 		},
 		{
-			name:   "opencode go anthropic",
-			target: router.Target{Protocol: config.ProtocolAnthropic, BaseURL: goPreset.AnthropicBaseURL},
-			want:   "https://opencode.ai/inference/go/anthropic/v1/messages",
+			name:   "minimax code anthropic",
+			target: router.Target{Protocol: config.ProtocolAnthropic, BaseURL: mmPreset.AnthropicBaseURL},
+			want:   "https://agent.minimax.cn/mavis/api/v1/llm/v1/messages",
 		},
 		{
-			name:   "ark coding openai",
-			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: arkPreset.OpenAIBaseURL},
-			want:   "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions",
-		},
-		{
-			name:   "ark coding anthropic",
-			target: router.Target{Protocol: config.ProtocolAnthropic, BaseURL: arkPreset.AnthropicBaseURL},
-			want:   "https://ark.cn-beijing.volces.com/api/coding/v1/messages",
+			name:   "workbuddy openai",
+			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: wbPreset.OpenAIBaseURL},
+			want:   "https://www.workbuddy.cn/v2/chat/completions",
 		},
 	}
 	for _, tc := range cases {

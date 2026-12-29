@@ -65,9 +65,7 @@ func WorkBuddyControlHeaders() map[string]string {
 type QuotaSpec struct {
 	// Kind selects the reader of the response body.
 	Kind string `json:"kind"`
-	// URL is the full quota endpoint of the vendor. It is empty when the
-	// fetcher addresses the vendor itself, like the Volcengine control
-	// plane does.
+	// URL is the full quota endpoint of the vendor.
 	URL string `json:"url,omitempty"`
 }
 
@@ -142,40 +140,10 @@ type Preset struct {
 }
 
 var all = []Preset{
-	{
-		ID:               "minimax-mplan-global",
-		Family:           "minimax-mplan",
-		FamilyName:       "MiniMax 编码套餐",
-		VariantName:      "国际",
-		DefaultName:      "minimax",
-		DocsURL:          "https://platform.minimax.io/docs/m-plan/other-tools",
-		OpenAIBaseURL:    "https://api.minimax.io/v1",
-		AnthropicBaseURL: "https://api.minimax.io/anthropic",
-		Models:           []string{"MiniMax-M3.1-Flash"},
-		// The international quota endpoint lives on www.minimax.io, not on the
-		// api.minimax.io host the inference base uses, so the URL cannot be
-		// derived from the base URL.
-		Quota: &QuotaSpec{Kind: "minimax", URL: "https://www.minimax.io/v1/token_plan/remains"},
-	},
-	{
-		ID:               "minimax-mplan-cn",
-		Family:           "minimax-mplan",
-		FamilyName:       "MiniMax 编码套餐",
-		VariantName:      "国内",
-		DefaultName:      "minimax-cn",
-		DocsURL:          "https://platform.minimaxi.com/docs/m-plan/other-tools",
-		OpenAIBaseURL:    "https://api.minimax.cn/v1",
-		AnthropicBaseURL: "https://api.minimax.cn/anthropic",
-		Models:           []string{"MiniMax-M3.1-Flash"},
-		Quota:            &QuotaSpec{Kind: "minimax", URL: "https://api.minimax.cn/v1/token_plan/remains"},
-	},
-	// MiniMax Code is MiniMax's own coding agent (desktop / web / CLI). Unlike
-	// the M Plan presets, it is a separate endpoint: the chat API is served
-	// under the "mavis" gateway on the agent hosts, and it authenticates with
-	// the account's OAuth access token (the token issued by MiniMax Code's
-	// device sign-in) rather than an M Plan API key. The two sites are
-	// separate: the China site and the international site do not accept each
-	// other's tokens.
+	// MiniMax Code is MiniMax's own coding agent (desktop / web / CLI). The
+	// chat API is served under the "mavis" gateway on the agent host, and it
+	// authenticates with the account's OAuth access token (the token issued by
+	// MiniMax Code's device sign-in) rather than an M Plan API key.
 	//
 	// The gateway appends /chat/completions to the OpenAI base and /v1/messages
 	// to the Anthropic base, so the OpenAI base is the /v1 path and the
@@ -190,15 +158,10 @@ var all = []Preset{
 	// accept-encoding: identity so the streaming response is not buffered by
 	// a transparent gzip. Session affinity uses X-Mavis-Session-Id; the
 	// gateway derives a stable value when the client omits it.
-	//
-	// No quota declaration: MiniMax Code reports its plan windows and credits
-	// through its own signed account API, which is not the plain
-	// token_plan/remains endpoint the M Plan presets use.
 	{
 		ID:                 "minimax-code",
 		Family:             "minimax-code",
 		FamilyName:         "MiniMax Code",
-		VariantName:        "国内",
 		DefaultName:        "minimax-code",
 		DocsURL:            "https://agent.minimax.cn",
 		OpenAIBaseURL:      "https://agent.minimax.cn/mavis/api/v1/llm/v1",
@@ -216,78 +179,6 @@ var all = []Preset{
 			"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "DeepSeek-Flash",
 		},
 		Quota: &QuotaSpec{Kind: "minimax-code", URL: "https://www.minimaxi.com"},
-	},
-	{
-		ID:                 "minimax-code-global",
-		Family:             "minimax-code",
-		FamilyName:         "MiniMax Code",
-		VariantName:        "国际",
-		DefaultName:        "minimax-code-global",
-		DocsURL:            "https://agent.minimax.io",
-		OpenAIBaseURL:      "https://agent.minimax.io/mavis/api/v1/llm/v1",
-		AnthropicBaseURL:   "https://agent.minimax.io/mavis/api/v1/llm",
-		SessionHeader:      "X-Mavis-Session-Id",
-		StripClientHeaders: true,
-		Headers: map[string]string{
-			"User-Agent":       "MiniMaxAgent",
-			"X-Mavis-Agent-Id": "main",
-			"accept-encoding":  "identity",
-			"x-api-key":        "sk-xxx",
-		},
-		Models: []string{
-			"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",
-			"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "DeepSeek-Flash",
-		},
-		Quota: &QuotaSpec{Kind: "minimax-code", URL: "https://platform.minimax.io"},
-	},
-	// OpenCode Go is the monthly subscription of the OpenCode console. The
-	// gateway appends /chat/completions to the OpenAI base and /v1/messages
-	// to the Anthropic one, so the two bases differ by one path segment.
-	//
-	// Go rejects requests without a stable x-opencode-session header with
-	// "400 MissingSessionID". Coding agents that carry a session header of
-	// their own (Claude Code, Codex, ZCode, Pi, Hermes) pass it through
-	// untouched; for everything else the gateway derives one from the
-	// conversation prefix so prompt caching keeps working.
-	{
-		ID:               "opencode-go",
-		Family:           "opencode-go",
-		FamilyName:       "OpenCode Go",
-		DefaultName:      "opencode-go",
-		DocsURL:          "https://opencode.ai/docs/console/go/",
-		SessionHeader:    "x-opencode-session",
-		OpenAIBaseURL:    "https://opencode.ai/inference/go/openai/v1",
-		AnthropicBaseURL: "https://opencode.ai/inference/go/anthropic",
-		Models: []string{
-			"glm-5.3", "glm-5.3-flash", "kimi-k3", "kimi-k3.1-pro",
-			"deepseek-v4-pro", "mimo-v2.6-pro", "minimax-m3.1-flash", "longcat-2.5",
-		},
-		// Go reports the rolling 5 hour, weekly and monthly allowances of the
-		// subscription. The endpoint only accepts the Go API key itself.
-		Quota: &QuotaSpec{Kind: "opencode-go", URL: "https://opencode.ai/zen/go/v1/usage"},
-	},
-	// Volcengine Ark Coding Plan. The subscription is only served on the
-	// /api/coding bases: the regular /api/v3 base does not draw from the
-	// plan and is billed separately.
-	//
-	// The plan windows live on the account control plane, which needs a
-	// signed request with an AccessKey pair instead of the inference key,
-	// so the quota entry has no URL: the fetcher addresses the control
-	// plane itself.
-	{
-		ID:               "ark-coding-plan-cn",
-		Family:           "ark",
-		FamilyName:       "火山方舟",
-		VariantName:      "Coding Plan",
-		DefaultName:      "ark-coding",
-		DocsURL:          "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview",
-		OpenAIBaseURL:    "https://ark.cn-beijing.volces.com/api/coding/v3",
-		AnthropicBaseURL: "https://ark.cn-beijing.volces.com/api/coding",
-		Models: []string{
-			"ark-code-latest", "doubao-seed-2.1-pro", "doubao-seed-evolving",
-			"glm-5.3", "kimi-k3.1-pro",
-		},
-		Quota: &QuotaSpec{Kind: "ark"},
 	},
 	// Magpie is a self-hosted gateway that pools several subscriptions behind
 	// one OpenAI/Anthropic-compatible address. It is not a vendor with a fixed

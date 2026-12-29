@@ -55,11 +55,6 @@ interface InstanceForm {
   preset: string;
   apiKey: string;
   keyHint: string;
-  quotaAccessKeyId: string;
-  /** 存量的 Access Key ID：留空 Secret 时靠它判断用户是否改过这对凭证。 */
-  quotaAccessKeyIdStored: string;
-  quotaSecretKey: string;
-  quotaSecretHint: string;
   endpoints: EndpointRow[];
   modelsText: string;
   /** 是否放行指向 loopback / 内网 / 云元数据地址的上游 */
@@ -310,17 +305,10 @@ const isMagpiePreset = computed<boolean>(() => selectedPreset.value?.id === 'mag
 const isWorkBuddyPreset = computed<boolean>(() => selectedPreset.value?.id === 'workbuddy');
 
 /** 该预设是 MiniMax Code：支持每日签到与自动签到。 */
-const isMiniMaxCodePreset = computed<boolean>(
-  () =>
-    selectedPreset.value?.id === 'minimax-code' ||
-    selectedPreset.value?.id === 'minimax-code-global',
-);
+const isMiniMaxCodePreset = computed<boolean>(() => selectedPreset.value?.id === 'minimax-code');
 
 /** 该预设是 Loomy：API Key 可留空，创建后在卡片上通过短信登录维护账号池。 */
 const isLoomyPreset = computed<boolean>(() => selectedPreset.value?.id === 'loomy');
-
-/** 该预设需要单独配置额度查询凭证：火山方舟读套餐额度要用 Access Key 对。 */
-const needsQuotaCredential = computed<boolean>(() => selectedPreset.value?.quota?.kind === 'ark');
 
 /** 内置模式下只读展示的端点：优先取预设自带的地址。 */
 const builtinEndpoints = computed<InstanceEndpoint[]>(() => {
@@ -446,10 +434,6 @@ function newForm(): InstanceForm {
     preset: first ? first.id : '',
     apiKey: '',
     keyHint: '',
-    quotaAccessKeyId: '',
-    quotaAccessKeyIdStored: '',
-    quotaSecretKey: '',
-    quotaSecretHint: '',
     endpoints: initialEndpoints(first),
     modelsText: first ? first.models.join('\n') : '',
     allowPrivateUpstream: first?.self_hosted === true && first.private_upstream === true,
@@ -821,10 +805,6 @@ function openEdit(inst: Instance) {
     preset: inst.preset ?? '',
     apiKey: '',
     keyHint: inst.key_hint,
-    quotaAccessKeyId: inst.quota_credential?.access_key_id ?? '',
-    quotaAccessKeyIdStored: inst.quota_credential?.access_key_id ?? '',
-    quotaSecretKey: '',
-    quotaSecretHint: inst.quota_credential?.secret_hint ?? '',
     endpoints: inst.endpoints.map((ep) => ({
       protocol: ep.protocol,
       base_url: ep.base_url,
@@ -1058,26 +1038,6 @@ async function save() {
     payload.loomy_auto_checkin = f.loomyAutoCheckin;
   }
 
-  const quotaAccessKeyId = f.quotaAccessKeyId.trim();
-  const quotaSecretKey = f.quotaSecretKey.trim();
-  const storedAccessKeyId = f.quotaAccessKeyIdStored.trim();
-  if (quotaSecretKey) {
-    if (!quotaAccessKeyId) {
-      error.value = '额度查询凭证需要同时填写 Access Key ID 与 Secret Access Key';
-      return;
-    }
-    payload.quota_credential = {
-      access_key_id: quotaAccessKeyId,
-      secret_access_key: quotaSecretKey,
-    };
-  } else if (quotaAccessKeyId && quotaAccessKeyId !== storedAccessKeyId) {
-    error.value =
-      f.id === null
-        ? '额度查询凭证需要同时填写 Access Key ID 与 Secret Access Key'
-        : 'Access Key ID 改了，必须同时填写新的 Secret Access Key';
-    return;
-  }
-
   payload.max_fails = maxFails;
   payload.cooldown_secs = cooldownSecs;
   payload.timeout_secs = timeoutSecs;
@@ -1179,7 +1139,7 @@ function onLoomyUpdated(instanceId: number, auth: LoomyAuthView): void {
 }
 
 function isMiniMaxCodeInstance(inst: Instance): boolean {
-  return inst.preset === 'minimax-code' || inst.preset === 'minimax-code-global';
+  return inst.preset === 'minimax-code';
 }
 
 /** 手动触发 MiniMax Code 每日签到。 */
@@ -3387,44 +3347,6 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 火山方舟额度凭证 -->
-        <div v-if="needsQuotaCredential" class="form-section">
-          <span class="form-section-title">套餐额度查询凭证（可选）</span>
-          <p class="field-hint">
-            火山方舟的套餐额度位于账号管控面，需配置火山引擎 Access Key 对查询；推理 API Key
-            无法读取额度。
-          </p>
-          <div class="form-grid">
-            <div class="field">
-              <label for="instance-quota-ak">
-                Access Key ID
-                <span v-if="editing.quotaAccessKeyIdStored" class="muted">（留空保留）</span>
-              </label>
-              <input
-                id="instance-quota-ak"
-                v-model="editing.quotaAccessKeyId"
-                autocomplete="off"
-                placeholder="AKLT..."
-              />
-            </div>
-            <div class="field">
-              <label for="instance-quota-sk">
-                Secret Access Key
-                <span v-if="editing.id !== null && editing.quotaSecretHint" class="muted">
-                  （留空保留 {{ editing.quotaSecretHint }}）
-                </span>
-              </label>
-              <input
-                id="instance-quota-sk"
-                v-model="editing.quotaSecretKey"
-                type="password"
-                autocomplete="off"
-                :placeholder="editing.id === null ? '填写后即可显示额度' : '留空则不修改'"
-              />
-            </div>
-          </div>
-        </div>
-
         <!-- 3. 自定义端点 / 自托管端点配置 -->
         <div v-if="editing.mode === 'custom' || isSelfHostedPreset" class="form-section">
           <div class="row space-between">
@@ -3710,7 +3632,7 @@ onUnmounted(() => {
                   id="instance-session-header"
                   v-model="editing.sessionHeader"
                   type="text"
-                  placeholder="例如 x-opencode-session（内置端点留空用默认值）"
+                  placeholder="例如 X-Mavis-Session-Id（内置端点留空用默认值）"
                 />
                 <p class="field-hint">
                   客户端未携带该头时，网关按「系统提示 + 首条用户消息」派生稳定值以提升 Prompt

@@ -516,9 +516,9 @@ export interface InstancePreset {
 
 /** 内置端点的额度查询声明 */
 export interface PresetQuota {
-  /** 额度接口的类型：opencode-go / minimax / ark */
+  /** 额度接口的类型：minimax-code */
   kind: string;
-  /** 额度接口地址；ark 由网关自己寻址，没有该字段 */
+  /** 额度接口地址 */
   url?: string;
 }
 

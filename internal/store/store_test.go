@@ -1007,9 +1007,9 @@ func TestInstanceSessionHeaderFallsBackToPreset(t *testing.T) {
 	t.Parallel()
 	st := testStore(t)
 	if _, err := st.CreateInstance(InstanceSpec{
-		Name:   "go",
-		Preset: "opencode-go",
-		Models: []string{"glm-5.3-flash"},
+		Name:   "mm",
+		Preset: "minimax-code",
+		Models: []string{"MiniMax-M4"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1024,7 +1024,7 @@ func TestInstanceSessionHeaderFallsBackToPreset(t *testing.T) {
 	if len(instances) != 1 {
 		t.Fatalf("instances = %+v", instances)
 	}
-	if instances[0].SessionHeader != "x-opencode-session" {
+	if instances[0].SessionHeader != "X-Mavis-Session-Id" {
 		t.Fatalf("session header = %q, want the preset default", instances[0].SessionHeader)
 	}
 }

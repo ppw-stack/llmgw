@@ -232,7 +232,10 @@ func TestCrossHostRedirectReturnsOtherSiteError(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	site, _ := SiteByID("minimax-code-global")
+	site, ok := SiteByID("minimax-code")
+	if !ok {
+		t.Fatal("minimax-code site not found")
+	}
 	c := NewClient()
 	pointClientAt(c, ts)
 
@@ -241,7 +244,7 @@ func TestCrossHostRedirectReturnsOtherSiteError(t *testing.T) {
 	if !errors.As(err, &oe) {
 		t.Fatalf("expected OtherSiteError, got %T: %v", err, err)
 	}
-	if !strings.Contains(oe.Error(), "proxy outside mainland China") {
+	if !strings.Contains(oe.Error(), "set a proxy for "+site.Name) {
 		t.Fatalf("unexpected message: %s", oe.Error())
 	}
 }

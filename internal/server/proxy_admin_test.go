@@ -158,7 +158,7 @@ func TestPresetModelsUsesSubmittedProxy(t *testing.T) {
 	t.Cleanup(func() { presetModelsEndpoint = origEndpoint })
 
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
-	body := `{"preset":"minimax-mplan-cn","api_key":"sk-test-placeholder","proxy_url":"` + proxySrv.URL + `"}`
+	body := `{"preset":"magpie","api_key":"sk-test-placeholder","endpoints":[{"protocol":"openai","base_url":"http://preset.example.test/v1"}],"proxy_url":"` + proxySrv.URL + `"}`
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", body)
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
@@ -178,7 +178,7 @@ func TestPresetModelsUsesSubmittedProxy(t *testing.T) {
 	}
 
 	// Invalid proxy_url returns 400.
-	bad := `{"preset":"minimax-mplan-cn","api_key":"sk-test-placeholder","proxy_url":"ftp://127.0.0.1:21"}`
+	bad := `{"preset":"magpie","api_key":"sk-test-placeholder","endpoints":[{"protocol":"openai","base_url":"http://preset.example.test/v1"}],"proxy_url":"ftp://127.0.0.1:21"}`
 	resp2 := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/preset-models", bad)
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusBadRequest {

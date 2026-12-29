@@ -28,6 +28,7 @@ import (
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/health"
 	"github.com/pw/llmgw/internal/ingress"
+	"github.com/pw/llmgw/internal/loomy"
 	"github.com/pw/llmgw/internal/netproxy"
 	"github.com/pw/llmgw/internal/observ"
 	"github.com/pw/llmgw/internal/preset"
@@ -1174,12 +1175,134 @@ func (f *Forwarder) sendAccountRequest(
 		}
 		workbuddy.NormalizeWireHeaderCase(req.Header)
 	}
+	if target.LoomyCompat {
+		req.Header.Del("X-User-Id")
+		req.Header.Del("X-Enterprise-Id")
+		req.Header.Del("X-Tenant-Id")
+		req.Header.Del("X-Domain")
+		req.Header.Del("X-Device-Id")
+		req.Header.Del("X-Channel-Device-Id")
+		req.Header.Del("X-Device-Name")
+		req.Header.Set("Content-Type", "application/json;charset=utf-8")
+		if cred.Token != "" {
+			req.Header.Set("token", cred.Token)
+			req.Header.Set("Authorization", "Bearer "+cred.Token)
+		}
+		req.Header.Set("traceparent", "00-"+randomHex(16)+"-"+randomHex(8)+"-01")
+		req.Header.Set("TurnId", loomy.RandomUUID())
+		if id := strings.TrimSpace(cred.DeviceID); id != "" {
+			req.Header.Set("X-Loomy-Device-ID", id)
+		}
+		if strings.HasSuffix(req.URL.Path, "/chat/completions") {
+			payload = loomy.AdaptChatBody(payload)
+		}
+	}
+	sentBytes := len(payload)
 	req.Body = io.NopCloser(bytes.NewReader(payload))
-	req.ContentLength = int64(len(payload))
+	req.ContentLength = int64(sentBytes)
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(payload)), nil
 	}
-	return f.clientFor(target.Instance, proxyURL, cred, target.DeviceTokenHeaders).Do(req)
+	resp, err := f.clientFor(target.Instance, proxyURL, cred, target.DeviceTokenHeaders).Do(req)
+	if err != nil || !target.LoomyCompat {
+		return resp, err
+	}
+	return rewriteLoomyResponse(resp, sentBytes, f.log), nil
+}
+
+// rewindBody replays a prefix that was already read from an upstream response
+// and then streams the remainder of the original body. Close propagates to the
+// wrapped body so the underlying connection is not leaked.
+type rewindBody struct {
+	io.Reader
+	src io.ReadCloser
+}
+
+func (b *rewindBody) Close() error {
+	return b.src.Close()
+}
+
+// rewriteLoomyResponse converts Loomy HTTP 200 business-code refusals, bare
+// proxy 401/403 responses, and ~3 MiB generic 400 errors into standard HTTP
+// error responses so account failover and quarantine behave accurately.
+func rewriteLoomyResponse(resp *http.Response, sentBytes int, log *slog.Logger) *http.Response {
+	if resp == nil {
+		return nil
+	}
+	logReadErr := func(err error) {
+		if log == nil {
+			return
+		}
+		method, path := "", ""
+		if resp.Request != nil {
+			method, path = resp.Request.Method, resp.Request.URL.Path
+		}
+		log.Warn("read loomy response body failed", "method", method, "path", path, "err", err)
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if resp.StatusCode == http.StatusOK {
+		if !strings.Contains(ct, "json") || strings.Contains(ct, "event-stream") {
+			return resp
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, loomy.MaxBusinessRefusalBytes+1))
+		if err != nil {
+			logReadErr(err)
+			return resp
+		}
+		if len(raw) <= loomy.MaxBusinessRefusalBytes {
+			resp.Body.Close()
+			if act := loomy.InspectBusiness200(raw); act.Rewrite {
+				return &http.Response{
+					StatusCode: act.Status,
+					Status:     fmt.Sprintf("%d %s", act.Status, http.StatusText(act.Status)),
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(act.Body)),
+					Request:    resp.Request,
+				}
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			resp.ContentLength = int64(len(raw))
+			resp.Header.Del("Content-Length")
+			resp.Header.Del("Content-Encoding")
+			return resp
+		}
+		// Oversized body: it cannot be a business refusal, so rewind the bytes
+		// already consumed and stream the original body through untouched
+		// instead of buffering it fully. The body is forwarded byte-for-byte,
+		// so Content-Encoding (if the upstream response still carries it) is
+		// left intact: deleting it would make clients parse encoded bytes as
+		// plain text.
+		resp.ContentLength = -1
+		resp.Header.Del("Content-Length")
+		resp.Body = &rewindBody{Reader: io.MultiReader(bytes.NewReader(raw), resp.Body), src: resp.Body}
+		return resp
+	}
+	if resp.StatusCode == http.StatusUnauthorized ||
+		resp.StatusCode == http.StatusForbidden ||
+		resp.StatusCode == http.StatusBadRequest ||
+		resp.StatusCode == http.StatusRequestEntityTooLarge ||
+		resp.StatusCode == http.StatusUnprocessableEntity {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, loomy.MaxBusinessRefusalBytes))
+		if err != nil {
+			logReadErr(err)
+			return resp
+		}
+		resp.Body.Close()
+		if act := loomy.InspectErrorResponse(resp.StatusCode, raw, sentBytes); act.Rewrite {
+			return &http.Response{
+				StatusCode: act.Status,
+				Status:     fmt.Sprintf("%d %s", act.Status, http.StatusText(act.Status)),
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(act.Body)),
+				Request:    resp.Request,
+			}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		resp.ContentLength = int64(len(raw))
+		resp.Header.Del("Content-Length")
+		resp.Header.Del("Content-Encoding")
+	}
+	return resp
 }
 
 func (f *Forwarder) selectAccounts(

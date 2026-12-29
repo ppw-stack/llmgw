@@ -237,9 +237,9 @@ func TestWorkBuddyPreset(t *testing.T) {
 	if again.Headers["User-Agent"] != WorkBuddyChatUserAgent {
 		t.Fatalf("workbuddy preset headers were mutated: %q", again.Headers["User-Agent"])
 	}
-	// Other presets stay untouched until opted in explicitly. WorkBuddy and
-	// MiniMax Code are the ones that pin fixed headers.
-	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true}
+	// Other presets stay untouched until opted in explicitly. WorkBuddy,
+	// MiniMax Code, and Loomy are the ones that pin fixed headers.
+	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true, "loomy": true}
 	for _, other := range All() {
 		if optedIn[other.ID] {
 			continue

@@ -15,6 +15,8 @@ import (
 const (
 	// KindMiniMaxCode identifies quota requests for the MiniMax Code endpoint.
 	KindMiniMaxCode = "minimax-code"
+	// KindLoomy identifies quota requests for the Loomy (讯飞) endpoint.
+	KindLoomy = "loomy"
 )
 
 // HTTPError is an upstream answer that is not a successful one.
@@ -59,6 +61,8 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 	switch spec.Kind {
 	case KindMiniMaxCode:
 		return c.fetchMiniMaxCode(ctx, spec.URL, apiKey)
+	case KindLoomy:
+		return c.fetchLoomy(ctx, apiKey)
 	default:
 		return nil, nil, fmt.Errorf("unknown quota kind %q", spec.Kind)
 	}
@@ -75,4 +79,15 @@ func sanitize(msg, apiKey string) string {
 		msg = msg[:200] + "…"
 	}
 	return msg
+}
+
+// clampPercent keeps a percentage inside 0 to 100.
+func clampPercent(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }

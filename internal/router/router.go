@@ -78,6 +78,9 @@ type Target struct {
 	// DeviceTokenHeaders enables X-Device-Token injection and conflicting
 	// device-header stripping on outbound requests.
 	DeviceTokenHeaders bool
+	// LoomyCompat enables Loomy gateway compatibility (dual auth headers,
+	// charset=utf-8, X-Loomy-* headers, body/response adaptation).
+	LoomyCompat bool
 }
 
 // ModelInfo is one model visible on a protocol endpoint together with the
@@ -260,6 +263,7 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 					StripClientHeaders:  inst.StripClientHeaders,
 					ConversationHeaders: inst.ConversationHeaders,
 					DeviceTokenHeaders:  inst.DeviceTokenHeaders,
+					LoomyCompat:         inst.LoomyCompat,
 				})
 				if models[ingressProto] == nil {
 					models[ingressProto] = map[string]struct{}{}

@@ -133,6 +133,10 @@ type Preset struct {
 	// (and strips conflicting X-Machine-ID / X-Session-ID / caller-supplied
 	// X-Device-Token headers) for presets such as WorkBuddy.
 	DeviceTokenHeaders bool `json:"-"`
+	// LoomyCompat enables Loomy gateway compatibility: charset=utf-8, dual
+	// token/Bearer auth headers, X-Loomy-* client identity headers, chat body
+	// adaptation, and business-code/body-cap response rewriting.
+	LoomyCompat bool `json:"-"`
 }
 
 var all = []Preset{
@@ -277,6 +281,37 @@ var all = []Preset{
 			"step-5":               "0.33",
 			"mimo-v2.6-pro":        "0.13",
 		},
+	},
+	// Loomy is iFlytek's desktop agent (loomyad.xunfei.cn). It exposes an
+	// OpenAI-compatible /api/v1/chat/completions endpoint and authenticates
+	// with a 14-day gateway session obtained via SMS login.
+	{
+		ID:                 "loomy",
+		Family:             "loomy",
+		FamilyName:         "Loomy（讯飞）",
+		DefaultName:        "loomy",
+		DocsURL:            "https://loomy.xunfei.cn",
+		OpenAIBaseURL:      "https://loomyad.xunfei.cn/api/v1",
+		NoResponses:        true,
+		StripClientHeaders: true,
+		LoomyCompat:        true,
+		Headers: map[string]string{
+			"X-Loomy-Client": "loomy-desktop/2.0.2",
+			"X-Loomy-Kernel": "pi/1.4.0",
+		},
+		Models: []string{
+			"DeepSeek-V4.1-Flash",
+			"deepseek-v4-flash-0731",
+			"MiniMax-M3",
+			"Kimi-k2.6",
+			"qwen-3.8-max",
+			"GLM-5.3-Flash",
+			"qwen3.8-flash",
+			"spark-x",
+			"mimo-v2.5",
+			"auto",
+		},
+		Quota: &QuotaSpec{Kind: "loomy", URL: "https://loomyad.xunfei.cn"},
 	},
 }
 

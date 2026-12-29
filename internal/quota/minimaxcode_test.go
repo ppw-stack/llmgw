@@ -12,6 +12,14 @@ import (
 	"github.com/pw/llmgw/internal/preset"
 )
 
+// encodeJSON writes a JSON test response and fails the test if encoding fails.
+func encodeJSON(t *testing.T, w http.ResponseWriter, body any) {
+	t.Helper()
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		t.Fatalf("encode response: %v", err)
+	}
+}
+
 func TestFetchMiniMaxCode(t *testing.T) {
 	t.Parallel()
 	now := int64(1795417200000)
@@ -19,17 +27,17 @@ func TestFetchMiniMaxCode(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/api/user/info":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			encodeJSON(t, w, map[string]any{
 				"data": map[string]any{"userInfo": map[string]any{"realUserID": "u-1"}},
 			})
 		case "/matrix/api/v1/user/get_user_extra_info":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			encodeJSON(t, w, map[string]any{
 				"workspaces": []map[string]any{{"workspace_id": 7, "workspace_type": 0, "has_token_plan": true, "op_group_id": "g-1"}},
 			})
 		case "/matrix/api/v1/commerce/get_membership_info":
-			_ = json.NewEncoder(w).Encode(map[string]any{"has_token_plan": true, "op_group_id": "g-1"})
+			encodeJSON(t, w, map[string]any{"has_token_plan": true, "op_group_id": "g-1"})
 		case "/backend/account/token_plan/remains_percent":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			encodeJSON(t, w, map[string]any{
 				"model_remains": []map[string]any{{
 					"model_name":                         "general",
 					"current_interval_status":            1,
@@ -42,7 +50,7 @@ func TestFetchMiniMaxCode(t *testing.T) {
 				"base_resp": map[string]any{"status_code": 0},
 			})
 		case "/minimax-cloud/api/v1/credit/details":
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			encodeJSON(t, w, map[string]any{
 				"details": []map[string]any{{
 					"credit_type": 1, "granted_amount": "100", "remaining_amount": "40",
 					"expire_at_ms": time.Now().UnixMilli() + 86400000,
@@ -71,7 +79,7 @@ func TestFetchMiniMaxCode(t *testing.T) {
 	}
 
 	windows, credits, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindMiniMaxCode, URL: "https://www.minimaxi.com"}, "tok", Credential{})
+		preset.QuotaSpec{Kind: KindMiniMaxCode, URL: "https://www.minimaxi.com"}, testQuotaKey(), Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}

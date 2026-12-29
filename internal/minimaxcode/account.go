@@ -281,7 +281,11 @@ func (c *Client) planQuota(ctx context.Context, site Site, access, groupID, rawU
 		req.Header.Set("X-Group-Id", groupID)
 	}
 	if c.ResolveURL != nil {
-		req.URL = mustParseURL(c.ResolveURL(req.URL.String()))
+		u, err := url.Parse(c.ResolveURL(req.URL.String()))
+		if err != nil {
+			return nil, fmt.Errorf("parse M Plan request URL: %w", err)
+		}
+		req.URL = u
 	}
 	if timeout > 0 {
 		var cancel context.CancelFunc

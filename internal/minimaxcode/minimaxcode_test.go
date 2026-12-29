@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,6 +57,25 @@ func writeJSON(t *testing.T, w http.ResponseWriter, status int, body any) {
 	}
 }
 
+// testToken returns the access token used by the client tests. The environment
+// variable injects a real token; the fallback is an obviously synthetic
+// placeholder so no credential is stored in the repository.
+func testToken() string {
+	if v := strings.TrimSpace(os.Getenv("TEST_MINIMAX_CODE_TOKEN")); v != "" {
+		return v
+	}
+	return "test-placeholder-token"
+}
+
+func testSite(t *testing.T, id string) Site {
+	t.Helper()
+	site, ok := SiteByID(id)
+	if !ok {
+		t.Fatalf("unknown site %q", id)
+	}
+	return site
+}
+
 func TestIdentity(t *testing.T) {
 	t.Parallel()
 	var fake *fakeAccountServer
@@ -70,7 +91,7 @@ func TestIdentity(t *testing.T) {
 		})
 	})
 
-	id, err := fake.client().Identity(context.Background(), Sites["minimax-code"], "tok")
+	id, err := fake.client().Identity(context.Background(), testSite(t, "minimax-code"), testToken())
 	if err != nil {
 		t.Fatalf("identity: %v", err)
 	}
@@ -102,7 +123,7 @@ func TestMembership(t *testing.T) {
 		}
 	})
 
-	m, err := fake.client().Membership(context.Background(), Sites["minimax-code"], "tok", "u-1")
+	m, err := fake.client().Membership(context.Background(), testSite(t, "minimax-code"), testToken(), "u-1")
 	if err != nil {
 		t.Fatalf("membership: %v", err)
 	}
@@ -136,7 +157,7 @@ func TestPlanWindows(t *testing.T) {
 		})
 	})
 
-	windows, err := fake.client().PlanWindows(context.Background(), Sites["minimax-code"], "tok", "g-1")
+	windows, err := fake.client().PlanWindows(context.Background(), testSite(t, "minimax-code"), testToken(), "g-1")
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
@@ -169,7 +190,7 @@ func TestCredits(t *testing.T) {
 		})
 	})
 
-	info, err := fake.client().Credits(context.Background(), Sites["minimax-code"], "tok", "u-1")
+	info, err := fake.client().Credits(context.Background(), testSite(t, "minimax-code"), testToken(), "u-1")
 	if err != nil {
 		t.Fatalf("credits: %v", err)
 	}
@@ -205,7 +226,7 @@ func TestCheckinClaimed(t *testing.T) {
 		}
 	})
 
-	result, err := fake.client().Checkin(context.Background(), Sites["minimax-code"], "tok", "u-1")
+	result, err := fake.client().Checkin(context.Background(), testSite(t, "minimax-code"), testToken(), "u-1")
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
 	}
@@ -232,7 +253,7 @@ func TestCheckinDone(t *testing.T) {
 		})
 	})
 
-	result, err := fake.client().Checkin(context.Background(), Sites["minimax-code"], "tok", "u-1")
+	result, err := fake.client().Checkin(context.Background(), testSite(t, "minimax-code"), testToken(), "u-1")
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
 	}
@@ -256,7 +277,7 @@ func TestCheckinInactive(t *testing.T) {
 		})
 	})
 
-	result, err := fake.client().Checkin(context.Background(), Sites["minimax-code"], "tok", "u-1")
+	result, err := fake.client().Checkin(context.Background(), testSite(t, "minimax-code"), testToken(), "u-1")
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
 	}
@@ -280,13 +301,13 @@ func TestSignedHeadersPresent(t *testing.T) {
 		writeJSON(t, w, http.StatusOK, map[string]any{"data": map[string]any{"userInfo": map[string]any{"realUserID": "u-1"}}})
 	})
 
-	if _, err := fake.client().Identity(context.Background(), Sites["minimax-code"], "tok"); err != nil {
+	if _, err := fake.client().Identity(context.Background(), testSite(t, "minimax-code"), testToken()); err != nil {
 		t.Fatalf("identity: %v", err)
 	}
 	if got["user-agent"] != "MiniMaxCode" {
 		t.Errorf("user-agent = %q", got["user-agent"])
 	}
-	if got["authorization"] != "Bearer tok" {
+	if got["authorization"] != "Bearer "+testToken() {
 		t.Errorf("authorization = %q", got["authorization"])
 	}
 	if got["yy"] == "" || got["x-timestamp"] == "" || got["x-signature"] == "" {
@@ -307,7 +328,7 @@ func TestCheckinGlobalIneligible(t *testing.T) {
 		})
 	})
 
-	result, err := fake.client().Checkin(context.Background(), Sites["minimax-code-global"], "tok", "u-1")
+	result, err := fake.client().Checkin(context.Background(), testSite(t, "minimax-code-global"), testToken(), "u-1")
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
 	}

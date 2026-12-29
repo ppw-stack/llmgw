@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,14 +16,7 @@ import (
 
 // miniMaxCodeSite returns the MiniMax Code site of an instance preset.
 func miniMaxCodeSite(presetID string) (minimaxcode.Site, bool) {
-	switch presetID {
-	case "minimax-code":
-		return minimaxcode.Sites["minimax-code"], true
-	case "minimax-code-global":
-		return minimaxcode.Sites["minimax-code-global"], true
-	default:
-		return minimaxcode.Site{}, false
-	}
+	return minimaxcode.SiteByID(presetID)
 }
 
 // miniMaxCodeContext attaches the instance's proxy and a deadline to ctx.
@@ -75,7 +69,7 @@ func (s *Server) adminMiniMaxCodeCheckin(w http.ResponseWriter, r *http.Request,
 	result, err := s.runMiniMaxCodeCheckin(r.Context(), *rec, true)
 	if err != nil {
 		s.log.Warn("MiniMax Code check-in failed", "instance", rec.Name, "err", err)
-		writeAdminError(w, http.StatusBadGateway, err.Error())
+		writeAdminError(w, http.StatusBadGateway, "MiniMax Code check-in failed")
 		return
 	}
 	s.audit(r, id.Username, "instance.minimax_code_checkin", rec.Name, result.Outcome)
@@ -99,11 +93,11 @@ func (s *Server) runMiniMaxCodeCheckin(parent context.Context, rec store.Instanc
 	}
 	access, err := s.box.Decrypt(rec.EncryptedKey)
 	if err != nil {
-		return minimaxcode.CheckinResult{}, err
+		return minimaxcode.CheckinResult{}, fmt.Errorf("decrypt access token: %w", err)
 	}
 	ctx, cancel, err := s.miniMaxCodeContext(parent, rec)
 	if err != nil {
-		return minimaxcode.CheckinResult{}, err
+		return minimaxcode.CheckinResult{}, fmt.Errorf("prepare MiniMax Code request: %w", err)
 	}
 	defer cancel()
 
@@ -114,11 +108,11 @@ func (s *Server) runMiniMaxCodeCheckin(parent context.Context, rec store.Instanc
 	client.ResolveURL = s.miniMaxCodeResolveURL
 	result, err := client.Checkin(ctx, site, access, "")
 	if err != nil {
-		return minimaxcode.CheckinResult{}, err
+		return minimaxcode.CheckinResult{}, fmt.Errorf("minimax code check-in: %w", err)
 	}
 	if update && (result.Outcome == "claimed" || result.Outcome == "done") {
 		if err := s.store.SetInstanceMiniMaxCodeLastCheckinDate(rec.ID, workBuddyCheckinDay(time.Now())); err != nil {
-			s.log.Warn("MiniMax Code check-in: save date failed", "instance", rec.Name, "err", err)
+			return minimaxcode.CheckinResult{}, fmt.Errorf("save MiniMax Code check-in date for instance %d: %w", rec.ID, err)
 		}
 	}
 	return result, nil

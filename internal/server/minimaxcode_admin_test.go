@@ -14,8 +14,9 @@ import (
 // API and returns its id.
 func createMiniMaxCodeInstance(t *testing.T, baseURL, presetID string) int64 {
 	t.Helper()
+	key := testAPIKey("TEST_MINIMAX_CODE_API_KEY", "minimax-code")
 	resp := adminRequest(t, http.MethodPost, baseURL+"/admin/api/instances",
-		`{"name":"mm","api_key":"tok","preset":"`+presetID+`","models":["MiniMax-M4"],"minimax_code_auto_checkin":true}`)
+		`{"name":"mm","api_key":"`+key+`","preset":"`+presetID+`","models":["MiniMax-M4"],"minimax_code_auto_checkin":true}`)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
@@ -101,8 +102,9 @@ func TestMiniMaxCodeAutoCheckin(t *testing.T) {
 func TestMiniMaxCodeAutoCheckinRejectedOnOtherPresets(t *testing.T) {
 	t.Parallel()
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+	key := testAPIKey("TEST_OPENCODE_API_KEY", "opencode")
 	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
-		`{"name":"go","api_key":"sk-test","preset":"opencode-go","models":["glm-5.3"],"minimax_code_auto_checkin":true}`)
+		`{"name":"go","api_key":"`+key+`","preset":"opencode-go","models":["glm-5.3"],"minimax_code_auto_checkin":true}`)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		body, _ := io.ReadAll(resp.Body)

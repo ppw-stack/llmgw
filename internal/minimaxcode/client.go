@@ -27,7 +27,8 @@ import (
 )
 
 // The fixed client identity and signing secret, as MiniMax Code's client sends
-// them.
+// them. These are public protocol constants of the MiniMax Code client, not
+// user credentials.
 const (
 	clientID       = "mcode-public"
 	signSecret     = "I*7Cf%WZ#S&%1RlZJ&C2"
@@ -62,27 +63,33 @@ type Site struct {
 	Platform string
 }
 
-// Sites is the compiled-in site catalog.
-var Sites = map[string]Site{
-	"minimax-code": {
-		ID:            "minimax-code",
-		Name:          "MiniMax Code",
-		Lang:          "zh",
-		Account:       "https://account.minimax.cn",
-		LLM:           "https://agent.minimax.cn",
-		Agent:         "https://agent.minimaxi.com",
-		AgentFallback: "https://agent.minimax.cn",
-		Platform:      "https://www.minimaxi.com",
-	},
-	"minimax-code-global": {
-		ID:       "minimax-code-global",
-		Name:     "MiniMax Code (Global)",
-		Lang:     "en",
-		Account:  "https://account.minimax.io",
-		LLM:      "https://agent.minimax.io",
-		Agent:    "https://agent.minimax.io",
-		Platform: "https://platform.minimax.io",
-	},
+// SiteByID returns the compiled-in catalog entry for a MiniMax Code site id.
+func SiteByID(id string) (Site, bool) {
+	switch id {
+	case "minimax-code":
+		return Site{
+			ID:            "minimax-code",
+			Name:          "MiniMax Code",
+			Lang:          "zh",
+			Account:       "https://account.minimax.cn",
+			LLM:           "https://agent.minimax.cn",
+			Agent:         "https://agent.minimaxi.com",
+			AgentFallback: "https://agent.minimax.cn",
+			Platform:      "https://www.minimaxi.com",
+		}, true
+	case "minimax-code-global":
+		return Site{
+			ID:       "minimax-code-global",
+			Name:     "MiniMax Code (Global)",
+			Lang:     "en",
+			Account:  "https://account.minimax.io",
+			LLM:      "https://agent.minimax.io",
+			Agent:    "https://agent.minimax.io",
+			Platform: "https://platform.minimax.io",
+		}, true
+	default:
+		return Site{}, false
+	}
 }
 
 // Client queries the MiniMax Code account API.
@@ -276,12 +283,18 @@ func errorsAs(err error, target **accountError) bool {
 
 // do sends one signed account request and decodes its JSON body.
 func (c *Client) do(ctx context.Context, site Site, path, access, userID string, query url.Values, body any, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	req, err := signed(site, path, access, userID, query, body, time.Now())
 	if err != nil {
 		return err
 	}
+	resolved, err := url.Parse(c.resolve(req.URL.String()))
+	if err != nil {
+		return fmt.Errorf("parse minimax code account URL: %w", err)
+	}
 	req = req.WithContext(ctx)
-	req.URL = mustParseURL(c.resolve(req.URL.String()))
+	req.URL = resolved
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
@@ -408,12 +421,4 @@ func bodyCodes(raw []byte) []string {
 		}
 	}
 	return out
-}
-
-func mustParseURL(raw string) *url.URL {
-	u, err := url.Parse(raw)
-	if err != nil {
-		panic(fmt.Sprintf("invalid url %q: %v", raw, err))
-	}
-	return u
 }

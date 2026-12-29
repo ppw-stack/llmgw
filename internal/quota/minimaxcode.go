@@ -77,12 +77,18 @@ func siteFromPlatformURL(raw string) (minimaxcode.Site, error) {
 		return minimaxcode.Site{}, fmt.Errorf("parse minimax code quota url: %w", err)
 	}
 	host := strings.ToLower(u.Host)
+	id := ""
 	switch {
 	case strings.Contains(host, "minimaxi.com"):
-		return minimaxcode.Sites["minimax-code"], nil
+		id = "minimax-code"
 	case strings.Contains(host, "minimax.io"):
-		return minimaxcode.Sites["minimax-code-global"], nil
+		id = "minimax-code-global"
 	default:
 		return minimaxcode.Site{}, fmt.Errorf("unknown minimax code platform host %q", u.Host)
 	}
+	site, ok := minimaxcode.SiteByID(id)
+	if !ok {
+		return minimaxcode.Site{}, fmt.Errorf("unknown minimax code site %q", id)
+	}
+	return site, nil
 }

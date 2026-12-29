@@ -44,7 +44,7 @@ func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) 
 	if strings.TrimSpace(userID) == "" {
 		id, err := c.Identity(ctx, site, access)
 		if err != nil {
-			return CheckinResult{}, err
+			return CheckinResult{}, fmt.Errorf("minimax code identity: %w", err)
 		}
 		userID = id.RealUserID
 	}
@@ -106,7 +106,7 @@ func (c *Client) Checkin(ctx context.Context, site Site, access, userID string) 
 	case 2:
 		claim, err := c.checkinCall(ctx, site, access, userID, checkinClaimPath, map[string]any{})
 		if err != nil {
-			return CheckinResult{}, err
+			return CheckinResult{}, fmt.Errorf("minimax code check-in claim: %w", err)
 		}
 		result, _ := claim.Data.ClaimResult.Int64()
 		credit, _ := claim.Data.Points.Int64()

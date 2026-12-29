@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,16 @@ import (
 
 	"github.com/pw/llmgw/internal/preset"
 )
+
+// testQuotaKey returns the vendor key used by the quota tests. The environment
+// variable injects a real key; the fallback is an obviously synthetic
+// placeholder so no credential is stored in the repository.
+func testQuotaKey() string {
+	if v := strings.TrimSpace(os.Getenv("TEST_QUOTA_API_KEY")); v != "" {
+		return v
+	}
+	return "sk-test-placeholder"
+}
 
 // quotaServer starts a fake vendor endpoint and returns a client that talks
 // to it instead of the compiled-in URL.
@@ -43,7 +54,7 @@ func TestFetchOpenCodeGo(t *testing.T) {
 		"monthly":{"status":"ok","percent":94,"resetsAt":"2026-12-20T14:43:31.000Z"}}}`)
 
 	windows, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://opencode.ai/zen/go/v1/usage"}, "sk-test", Credential{})
+		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://opencode.ai/zen/go/v1/usage"}, testQuotaKey(), Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -70,7 +81,7 @@ func TestFetchOpenCodeGoDropsPlaceholderReset(t *testing.T) {
 		`{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-01T00:00:00.000Z"}}}`)
 
 	windows, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, "sk-test", Credential{})
+		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, testQuotaKey(), Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -90,7 +101,7 @@ func TestFetchOpenCodeGoRateLimited(t *testing.T) {
 		`{"usage":{"rolling":{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T04:23:18.000Z"}}}`)
 
 	windows, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, "sk-test", Credential{})
+		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, testQuotaKey(), Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -104,7 +115,7 @@ func TestFetchOpenCodeGoUnexpectedShape(t *testing.T) {
 	client, _ := quotaServer(t, http.StatusOK, `{"unexpected":true}`)
 
 	if _, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, "sk-test", Credential{}); err == nil {
+		preset.QuotaSpec{Kind: KindOpenCodeGo, URL: "https://example.test/usage"}, testQuotaKey(), Credential{}); err == nil {
 		t.Fatal("expected an error for an unknown response shape")
 	}
 }
@@ -124,7 +135,7 @@ func TestFetchMiniMax(t *testing.T) {
 		"base_resp":{"status_code":0,"status_msg":"success"}}`)
 
 	windows, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://api.minimax.cn/v1/token_plan/remains"}, "sk-test", Credential{})
+		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://api.minimax.cn/v1/token_plan/remains"}, testQuotaKey(), Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -155,7 +166,7 @@ func TestFetchMiniMaxWithoutWeeklyWindow(t *testing.T) {
 		"base_resp":{"status_code":0,"status_msg":"success"}}`)
 
 	windows, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://example.test/remains"}, "sk-test", Credential{})
+		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://example.test/remains"}, testQuotaKey(), Credential{})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
@@ -170,7 +181,7 @@ func TestFetchMiniMaxRejectedKey(t *testing.T) {
 		`{"base_resp":{"status_code":2049,"status_msg":"invalid api key"}}`)
 
 	_, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://example.test/remains"}, "sk-test", Credential{})
+		preset.QuotaSpec{Kind: KindMiniMax, URL: "https://example.test/remains"}, testQuotaKey(), Credential{})
 	if err == nil {
 		t.Fatal("expected an error for a rejected key")
 	}
@@ -202,7 +213,7 @@ func TestFetchUnknownKind(t *testing.T) {
 	client, calls := quotaServer(t, http.StatusOK, `{}`)
 
 	if _, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: "nope", URL: "https://example.test/usage"}, "sk-test", Credential{}); err == nil {
+		preset.QuotaSpec{Kind: "nope", URL: "https://example.test/usage"}, testQuotaKey(), Credential{}); err == nil {
 		t.Fatal("expected an error for an unknown kind")
 	}
 	if calls.Load() != 0 {
@@ -216,7 +227,7 @@ func TestServiceCachesReports(t *testing.T) {
 		"rolling":{"status":"ok","percent":12,"resetsAt":"2026-11-23T04:23:18.000Z"}}}`)
 
 	svc := NewServiceWithClient(client, time.Minute)
-	target := Target{ID: 7, Name: "go", PresetID: "opencode-go", APIKey: "sk-test"}
+	target := Target{ID: 7, Name: "go", PresetID: "opencode-go", APIKey: testQuotaKey()}
 	first := svc.Report(context.Background(), target)
 	second := svc.Report(context.Background(), target)
 	if calls.Load() != 1 {
@@ -291,7 +302,7 @@ func TestServiceTurnsUpstreamStatusIntoAMessage(t *testing.T) {
 
 	svc := NewServiceWithClient(client, time.Minute)
 	report := svc.Report(context.Background(),
-		Target{ID: 1, Name: "go", PresetID: "opencode-go", APIKey: "sk-test"})
+		Target{ID: 1, Name: "go", PresetID: "opencode-go", APIKey: testQuotaKey()})
 	if report.Error != "上游 API Key 无效" {
 		t.Fatalf("error = %q", report.Error)
 	}

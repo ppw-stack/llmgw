@@ -85,39 +85,42 @@ func (c *Client) fetchArk(ctx context.Context, cred Credential) ([]Window, *Cred
 	}
 	// The Coding Plan is the common case; the Agent Plan answers with
 	// absolute values instead of percentages.
-	windows, _, err := c.arkAction(ctx, host, cred, arkActionCodingPlan)
+	windows, err := c.arkAction(ctx, host, cred, arkActionCodingPlan)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("fetch ark coding plan quota: %w", err)
 	}
 	if len(windows) > 0 {
 		return windows, nil, nil
 	}
-	windows, _, err = c.arkAction(ctx, host, cred, arkActionAgentPlan)
-	return windows, nil, err
+	windows, err = c.arkAction(ctx, host, cred, arkActionAgentPlan)
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetch ark agent plan quota: %w", err)
+	}
+	return windows, nil, nil
 }
 
 // arkAction calls one control plane action and turns its answer into windows.
-func (c *Client) arkAction(ctx context.Context, host string, cred Credential, action string) ([]Window, *Credits, error) {
+func (c *Client) arkAction(ctx context.Context, host string, cred Credential, action string) ([]Window, error) {
 	endpoint, headers, err := signArkRequest(host, cred, action, arkOpenAPIRegion, time.Now())
 	if err != nil {
-		return nil, nil, err
+		return nil, fmt.Errorf("sign ark request: %w", err)
 	}
 	var body arkQuotaResponse
 	if err := c.postJSON(ctx, endpoint, headers, &body); err != nil {
-		return nil, nil, err
+		return nil, fmt.Errorf("ark %s: %w", action, err)
 	}
 	if body.ResponseMetadata.Error != nil {
 		code := body.ResponseMetadata.Error.Code
 		message := sanitize(body.ResponseMetadata.Error.Message, cred.SecretAccessKey)
 		switch code {
 		case "InvalidAccessKey", "InvalidAuthorization", "SignatureDoesNotMatch":
-			return nil, nil, &HTTPError{Status: http.StatusUnauthorized, Detail: message}
+			return nil, &HTTPError{Status: http.StatusUnauthorized, Detail: message}
 		case "AccessDenied", "Forbidden":
-			return nil, nil, &HTTPError{Status: http.StatusForbidden, Detail: message}
+			return nil, &HTTPError{Status: http.StatusForbidden, Detail: message}
 		}
-		return nil, nil, fmt.Errorf("volcengine %s failed: %s: %s", action, code, message)
+		return nil, fmt.Errorf("volcengine %s failed: %s: %s", action, code, message)
 	}
-	return arkWindows(body.Result), nil, nil
+	return arkWindows(body.Result), nil
 }
 
 // arkWindows turns the result of a control plane action into windows.

@@ -30,7 +30,7 @@ type openCodeWindow struct {
 func (c *Client) fetchOpenCodeGo(ctx context.Context, url, apiKey string) ([]Window, *Credits, error) {
 	var body openCodeUsage
 	if err := c.getJSON(ctx, url, apiKey, &body); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("fetch opencode-go quota: %w", err)
 	}
 	windows := make([]Window, 0, 3)
 	for _, source := range []struct {

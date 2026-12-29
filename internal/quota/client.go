@@ -15,9 +15,10 @@ import (
 
 // The kinds of quota endpoint the gateway knows how to read.
 const (
-	KindOpenCodeGo  = "opencode-go"
-	KindMiniMax     = "minimax"
-	KindArk         = "ark"
+	KindOpenCodeGo = "opencode-go"
+	KindMiniMax    = "minimax"
+	KindArk        = "ark"
+	// KindMiniMaxCode identifies quota requests for the MiniMax Code endpoint.
 	KindMiniMaxCode = "minimax-code"
 )
 

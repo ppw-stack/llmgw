@@ -14,6 +14,14 @@ import (
 	"github.com/pw/llmgw/internal/store"
 )
 
+// miniMaxCodeCheckinDay renders the stored check-in day for the admin API.
+func miniMaxCodeCheckinDay(day time.Time) string {
+	if day.IsZero() {
+		return ""
+	}
+	return workBuddyCheckinDay(day)
+}
+
 // miniMaxCodeSite returns the MiniMax Code site of an instance preset.
 func miniMaxCodeSite(presetID string) (minimaxcode.Site, bool) {
 	return minimaxcode.SiteByID(presetID)
@@ -28,12 +36,12 @@ func (s *Server) miniMaxCodeContext(parent context.Context, rec store.InstanceRe
 	plain, err := s.box.Decrypt(rec.EncryptedProxyURL)
 	if err != nil {
 		cancel()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("decrypt proxy URL: %w", err)
 	}
 	parsed, err := url.Parse(strings.TrimSpace(plain))
 	if err != nil {
 		cancel()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("parse proxy URL: %w", err)
 	}
 	return netproxy.WithURL(ctx, parsed), cancel, nil
 }
@@ -43,12 +51,15 @@ func (s *Server) miniMaxCodeContext(parent context.Context, rec store.InstanceRe
 func (s *Server) checkinMiniMaxCodeInstance(parent context.Context, instanceID int64) {
 	rec, err := s.findInstanceRecord(instanceID)
 	if err != nil {
+		s.log.Warn("MiniMax Code auto check-in: instance lookup failed", "instance_id", instanceID, "err", err)
 		return
 	}
 	if !rec.MiniMaxCodeAutoCheckin {
 		return
 	}
-	s.runMiniMaxCodeCheckin(parent, *rec, false)
+	if _, err := s.runMiniMaxCodeCheckin(parent, *rec, false); err != nil {
+		s.log.Warn("MiniMax Code auto check-in failed", "instance", rec.Name, "err", err)
+	}
 }
 
 // adminMiniMaxCodeCheckin is the manual check-in endpoint.
@@ -68,7 +79,7 @@ func (s *Server) adminMiniMaxCodeCheckin(w http.ResponseWriter, r *http.Request,
 	}
 	result, err := s.runMiniMaxCodeCheckin(r.Context(), *rec, true)
 	if err != nil {
-		s.log.Warn("MiniMax Code check-in failed", "instance", rec.Name, "err", err)
+		s.log.Warn("MiniMax Code check-in failed", "method", r.Method, "path", r.URL.Path, "request_id", requestID(r), "instance", rec.Name, "err", err)
 		writeAdminError(w, http.StatusBadGateway, "MiniMax Code check-in failed")
 		return
 	}
@@ -111,7 +122,7 @@ func (s *Server) runMiniMaxCodeCheckin(parent context.Context, rec store.Instanc
 		return minimaxcode.CheckinResult{}, fmt.Errorf("minimax code check-in: %w", err)
 	}
 	if update && (result.Outcome == "claimed" || result.Outcome == "done") {
-		if err := s.store.SetInstanceMiniMaxCodeLastCheckinDate(rec.ID, workBuddyCheckinDay(time.Now())); err != nil {
+		if err := s.store.SetInstanceMiniMaxCodeLastCheckinDate(rec.ID, time.Now()); err != nil {
 			return minimaxcode.CheckinResult{}, fmt.Errorf("save MiniMax Code check-in date for instance %d: %w", rec.ID, err)
 		}
 	}
@@ -134,7 +145,7 @@ func (s *Server) checkinMiniMaxCodeOnce(parent context.Context) {
 		if !isMiniMaxCodePreset(rec.Preset) || !rec.MiniMaxCodeAutoCheckin {
 			continue
 		}
-		if rec.MiniMaxCodeLastCheckinDate == today {
+		if !rec.MiniMaxCodeLastCheckinDate.IsZero() && workBuddyCheckinDay(rec.MiniMaxCodeLastCheckinDate) == today {
 			continue
 		}
 		if _, err := s.runMiniMaxCodeCheckin(parent, rec, true); err != nil {

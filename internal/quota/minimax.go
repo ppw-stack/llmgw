@@ -49,7 +49,7 @@ type miniMaxModel struct {
 func (c *Client) fetchMiniMax(ctx context.Context, url, apiKey string) ([]Window, *Credits, error) {
 	var body miniMaxRemains
 	if err := c.getJSON(ctx, url, apiKey, &body); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("fetch minimax quota: %w", err)
 	}
 	if body.BaseResp.StatusCode != 0 {
 		// The endpoint answers 200 with a business error: 1004 means the

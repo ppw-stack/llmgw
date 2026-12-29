@@ -71,7 +71,7 @@ func TestMiniMaxCodeManualCheckin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.MiniMaxCodeLastCheckinDate == "" {
+	if got.MiniMaxCodeLastCheckinDate.IsZero() {
 		t.Fatal("last check-in date was not recorded")
 	}
 }
@@ -88,7 +88,7 @@ func TestMiniMaxCodeAutoCheckin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.MiniMaxCodeLastCheckinDate == "" {
+	if got.MiniMaxCodeLastCheckinDate.IsZero() {
 		t.Fatal("auto check-in did not record the date")
 	}
 	// A second run on the same day skips the instance.

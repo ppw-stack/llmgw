@@ -2191,8 +2191,8 @@ onUnmounted(() => {
             v-model="editing.miniMaxCodeAutoCheckin"
             type="checkbox"
           />
-          <div class="stack" style="gap: 4px">
-            <label for="instance-mm-auto-checkin" style="font-weight: 600; cursor: pointer">
+          <div class="stack mm-auto-checkin-content">
+            <label for="instance-mm-auto-checkin" class="mm-auto-checkin-label">
               每日自动签到
             </label>
             <p class="field-hint">
@@ -2656,5 +2656,14 @@ onUnmounted(() => {
   min-height: 320px;
   border: 0;
   background: var(--bg-elevated);
+}
+
+.mm-auto-checkin-content {
+  gap: 4px;
+}
+
+.mm-auto-checkin-label {
+  font-weight: 600;
+  cursor: pointer;
 }
 </style>

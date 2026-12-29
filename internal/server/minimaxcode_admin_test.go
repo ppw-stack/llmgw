@@ -198,7 +198,7 @@ func TestMiniMaxCodeKeylessCreateAndOAuthFlow(t *testing.T) {
 	if err := json.NewDecoder(loginResp.Body).Decode(&authView); err != nil {
 		t.Fatal(err)
 	}
-	if authView.Status != "pending" || authView.Login == nil || authView.Login.UserCode != "CODE-1234" {
+	if authView.Status != "pending" || len(authView.Logins) != 1 || authView.Logins[0].UserCode != "CODE-1234" {
 		t.Fatalf("pending auth view = %+v", authView)
 	}
 
@@ -249,6 +249,133 @@ func TestMiniMaxCodeKeylessCreateAndOAuthFlow(t *testing.T) {
 	rec, _ = st.GetInstanceRecord(view.ID)
 	if rec.EncryptedMiniMaxCodeAuth != "" {
 		t.Fatalf("auth not cleared on logout")
+	}
+}
+
+func TestMiniMaxCodeMultiAccountPool(t *testing.T) {
+	t.Parallel()
+	var loginSeq atomic.Int32
+	fakeOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth2/device/code":
+			n := loginSeq.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-" + itoa(int64(n)),
+				"user_code":        "CODE-" + itoa(int64(n)),
+				"verification_uri": "https://account.minimax.cn/device",
+				"expires_in":       60,
+				"interval":         1,
+			})
+		case "/oauth2/token":
+			_ = r.ParseForm()
+			dev := r.Form.Get("device_code")
+			suffix := "1"
+			if dev == "dev-2" {
+				suffix = "2"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "tok-" + suffix,
+				"refresh_token": "ref-" + suffix,
+				"expires_in":    3600,
+			})
+		case "/v1/api/user/info":
+			auth := r.Header.Get("Authorization")
+			if auth == "Bearer tok-2" {
+				_, _ = io.WriteString(w, `{"data":{"userInfo":{"realUserID":"u-2","name":"Bob"}}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"data":{"userInfo":{"realUserID":"u-1","name":"Alice"}}}`)
+			}
+		case "/v1/api/user/workspace":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/api/user/membership":
+			w.WriteHeader(http.StatusNotFound)
+		case "/minimax-cloud/api/v1/credit/details":
+			_, _ = io.WriteString(w, `{"data":{"total_count":0,"details":[]}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fakeOAuth.Close()
+
+	gw, st, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	base, _ := url.Parse(fakeOAuth.URL)
+	srv.miniMaxCodeHTTP = fakeOAuth.Client()
+	srv.miniMaxCodeResolveURL = func(raw string) string {
+		in, err := url.Parse(raw)
+		if err != nil {
+			return raw
+		}
+		in.Scheme = base.Scheme
+		in.Host = base.Host
+		return in.String()
+	}
+
+	createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"mm-pool","preset":"minimax-code","models":["MiniMax-M4"]}`)
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createResp.Body)
+		t.Fatalf("create = %d %s", createResp.StatusCode, body)
+	}
+	var view instanceView
+	if err := json.NewDecoder(createResp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start two concurrent logins.
+	r1 := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(view.ID)+"/minimax-code/login", "")
+	r1.Body.Close()
+	r2 := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(view.ID)+"/minimax-code/login", "")
+	defer r2.Body.Close()
+	var av miniMaxCodeAuthView
+	if err := json.NewDecoder(r2.Body).Decode(&av); err != nil {
+		t.Fatal(err)
+	}
+	if len(av.Logins) != 2 {
+		t.Fatalf("expected 2 concurrent pending logins, got %d", len(av.Logins))
+	}
+
+	// Wait for both accounts to persist.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, err := st.GetInstanceRecord(view.ID)
+		if err == nil {
+			accts, _ := srv.decryptMiniMaxCodeAccounts(*rec)
+			if len(accts) == 2 {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	rec, _ := st.GetInstanceRecord(view.ID)
+	accts, _ := srv.decryptMiniMaxCodeAccounts(*rec)
+	if len(accts) != 2 {
+		t.Fatalf("expected 2 persisted accounts, got %d", len(accts))
+	}
+
+	// Set proxy for u-1 only.
+	pxResp := adminRequest(t, http.MethodPut, gw.URL+"/admin/api/instances/"+itoa(view.ID)+"/minimax-code/accounts/u-1/proxy",
+		`{"proxy_url":"http://127.0.0.1:7890"}`)
+	defer pxResp.Body.Close()
+	if pxResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(pxResp.Body)
+		t.Fatalf("set proxy = %d %s", pxResp.StatusCode, body)
+	}
+
+	// Delete u-1 and keep u-2.
+	delResp := adminRequest(t, http.MethodDelete, gw.URL+"/admin/api/instances/"+itoa(view.ID)+"/minimax-code/accounts/u-1", "")
+	defer delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(delResp.Body)
+		t.Fatalf("delete u-1 = %d %s", delResp.StatusCode, body)
+	}
+	var after miniMaxCodeAuthView
+	if err := json.NewDecoder(delResp.Body).Decode(&after); err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Accounts) != 1 || after.Accounts[0].ID != "u-2" {
+		t.Fatalf("after remove = %+v", after.Accounts)
 	}
 }
 

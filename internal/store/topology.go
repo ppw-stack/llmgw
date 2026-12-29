@@ -650,12 +650,33 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 			if err != nil {
 				return nil, nil, fmt.Errorf("instance %q: cannot decrypt MiniMax Code auth: %w", rec.Name, err)
 			}
-			auth, err := minimaxcode.DecodeStoredAuth(plain)
+			accounts, err := minimaxcode.DecodeStoredAccounts(plain)
 			if err != nil {
 				return nil, nil, fmt.Errorf("instance %q: decode MiniMax Code auth: %w", rec.Name, err)
 			}
-			if !auth.SessionDead && strings.TrimSpace(auth.AccessToken) != "" {
-				key = strings.TrimSpace(auth.AccessToken)
+			for _, auth := range accounts {
+				tok := strings.TrimSpace(auth.AccessToken)
+				if tok == "" {
+					continue
+				}
+				var creditsExpire time.Time
+				if auth.Credits != nil && auth.Credits.RunsOutAt != "" {
+					if parsed, parseErr := time.Parse(time.RFC3339, auth.Credits.RunsOutAt); parseErr == nil {
+						creditsExpire = parsed
+					}
+				}
+				if !auth.SessionDead {
+					apiKeys = append(apiKeys, tok)
+				}
+				accountCredentials = append(accountCredentials, config.AccountCredential{
+					Token:           tok,
+					ProxyURL:        auth.ProxyURL,
+					SessionDead:     auth.SessionDead,
+					CreditsExpireAt: creditsExpire,
+				})
+			}
+			if len(apiKeys) > 0 {
+				key = apiKeys[0]
 			}
 		}
 		credential, err := decryptQuotaCredential(box, rec.EncryptedQuotaCredential)

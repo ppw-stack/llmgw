@@ -351,21 +351,43 @@ export interface MiniMaxCodeLoginView {
   status: 'pending' | 'error';
   verification_url?: string;
   user_code?: string;
+  proxy_url?: string;
   expires_at?: string;
   error?: string;
 }
 
-/** MiniMax Code 预设接入点的 OAuth 登录状态 */
-export interface MiniMaxCodeAuthView {
-  status: 'logged_out' | 'pending' | 'logged_in' | 'expired';
+/** MiniMax Code 账号池中的单个账号 */
+export interface MiniMaxCodeAccountView {
+  id: string;
   user_id?: string;
   name?: string;
   email?: string;
+  plan_tier?: string;
+  has_token_plan?: boolean;
   expires_at?: string;
   logged_in_at?: string;
+  last_checkin_date?: string;
+  session_dead?: boolean;
+  error?: string;
+  proxy_url?: string;
+  credits?: {
+    Balance: string;
+    UsedPct: number;
+    Used: number;
+    Total: number;
+    RunsOutAt?: string;
+    Free?: boolean;
+  };
+  credits_updated_at?: string;
+}
+
+/** MiniMax Code 预设接入点的 OAuth 多账号池状态 */
+export interface MiniMaxCodeAuthView {
+  status: 'logged_out' | 'pending' | 'logged_in' | 'expired';
+  accounts: MiniMaxCodeAccountView[];
+  logins?: MiniMaxCodeLoginView[];
   error?: string;
   has_legacy_key?: boolean;
-  login?: MiniMaxCodeLoginView;
 }
 
 /** magpie 管理页面的读形式：地址可见，Key 只回显脱敏提示 */

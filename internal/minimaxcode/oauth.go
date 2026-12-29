@@ -48,41 +48,131 @@ type Token struct {
 	AccountID    string
 }
 
-// StoredAuth is the encrypted JSON payload stored in
-// instances.minimax_code_auth_enc for a minimax-code preset instance.
+// StoredAuth is one MiniMax Code OAuth account stored inside
+// instances.minimax_code_auth_enc.
 type StoredAuth struct {
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token"`
-	ExpiresAt    time.Time `json:"expires_at"`
-	Subject      string    `json:"subject,omitempty"`
-	AccountID    string    `json:"account_id,omitempty"`
-	UserID       string    `json:"user_id,omitempty"`
-	Name         string    `json:"name,omitempty"`
-	Email        string    `json:"email,omitempty"`
-	LoggedInAt   time.Time `json:"logged_in_at"`
-	SessionDead  bool      `json:"session_dead,omitempty"`
-	LastError    string    `json:"last_error,omitempty"`
+	AccessToken      string       `json:"access_token"`
+	RefreshToken     string       `json:"refresh_token"`
+	ExpiresAt        time.Time    `json:"expires_at"`
+	Subject          string       `json:"subject,omitempty"`
+	AccountID        string       `json:"account_id,omitempty"`
+	UserID           string       `json:"user_id,omitempty"`
+	Name             string       `json:"name,omitempty"`
+	Email            string       `json:"email,omitempty"`
+	PlanTier         string       `json:"plan_tier,omitempty"`
+	HasTokenPlan     *bool        `json:"has_token_plan,omitempty"`
+	LoggedInAt       time.Time    `json:"logged_in_at"`
+	LastCheckinDate  string       `json:"last_checkin_date,omitempty"`
+	SessionDead      bool         `json:"session_dead,omitempty"`
+	LastError        string       `json:"last_error,omitempty"`
+	ProxyURL         string       `json:"proxy_url,omitempty"`
+	Credits          *CreditsInfo `json:"credits,omitempty"`
+	CreditsUpdatedAt time.Time    `json:"credits_updated_at,omitempty"`
 }
 
-// EncodeStoredAuth serializes a StoredAuth for encryption.
+// AccountKey returns a stable identifier for deduplicating and addressing this
+// account inside an instance's multi-account pool.
+func (a StoredAuth) AccountKey() string {
+	for _, candidate := range []string{a.UserID, a.Subject, a.AccountID, a.Email, a.Name} {
+		if s := strings.TrimSpace(candidate); s != "" {
+			return s
+		}
+	}
+	if tok := strings.TrimSpace(a.AccessToken); tok != "" {
+		sum := sha256.Sum256([]byte(tok))
+		return fmt.Sprintf("tok-%x", sum[:6])
+	}
+	return ""
+}
+
+// EncodeStoredAuth serializes a single StoredAuth for encryption (kept for
+// compatibility with single-account callers).
 func EncodeStoredAuth(a *StoredAuth) (string, error) {
 	if a == nil {
 		return "", errors.New("minimax code auth is nil")
 	}
-	raw, err := json.Marshal(a)
+	return EncodeStoredAccounts([]StoredAuth{*a})
+}
+
+// DecodeStoredAuth deserializes the first StoredAuth from storage.
+func DecodeStoredAuth(raw string) (*StoredAuth, error) {
+	accounts, err := DecodeStoredAccounts(raw)
 	if err != nil {
-		return "", fmt.Errorf("encode minimax code auth: %w", err)
+		return nil, err
+	}
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	first := accounts[0]
+	return &first, nil
+}
+
+// EncodeStoredAccounts serializes a pool of MiniMax Code accounts for
+// encryption.
+func EncodeStoredAccounts(accounts []StoredAuth) (string, error) {
+	raw, err := json.Marshal(accounts)
+	if err != nil {
+		return "", fmt.Errorf("encode minimax code accounts: %w", err)
 	}
 	return string(raw), nil
 }
 
-// DecodeStoredAuth deserializes a StoredAuth decrypted from storage.
-func DecodeStoredAuth(raw string) (*StoredAuth, error) {
-	var a StoredAuth
-	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+// DecodeStoredAccounts deserializes either a JSON array of accounts or a
+// legacy single StoredAuth JSON object into a slice.
+func DecodeStoredAccounts(raw string) ([]StoredAuth, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var accounts []StoredAuth
+		if err := json.Unmarshal([]byte(trimmed), &accounts); err != nil {
+			return nil, fmt.Errorf("decode minimax code accounts: %w", err)
+		}
+		return accounts, nil
+	}
+	var single StoredAuth
+	if err := json.Unmarshal([]byte(trimmed), &single); err != nil {
 		return nil, fmt.Errorf("decode minimax code auth: %w", err)
 	}
-	return &a, nil
+	if single.AccessToken == "" && single.RefreshToken == "" && single.AccountKey() == "" {
+		return nil, nil
+	}
+	return []StoredAuth{single}, nil
+}
+
+// UpsertAccount inserts or updates next in accounts matched by AccountKey(),
+// preserving per-account settings (ProxyURL, LastCheckinDate, Credits) when
+// omitted on next.
+func UpsertAccount(accounts []StoredAuth, next StoredAuth) []StoredAuth {
+	key := next.AccountKey()
+	out := make([]StoredAuth, len(accounts))
+	copy(out, accounts)
+	if key != "" {
+		for i := range out {
+			if out[i].AccountKey() == key {
+				if next.ProxyURL == "" {
+					next.ProxyURL = out[i].ProxyURL
+				}
+				if next.LastCheckinDate == "" {
+					next.LastCheckinDate = out[i].LastCheckinDate
+				}
+				if next.Credits == nil && out[i].Credits != nil {
+					next.Credits = out[i].Credits
+					next.CreditsUpdatedAt = out[i].CreditsUpdatedAt
+				}
+				if next.HasTokenPlan == nil && out[i].HasTokenPlan != nil {
+					next.HasTokenPlan = out[i].HasTokenPlan
+				}
+				if next.PlanTier == "" {
+					next.PlanTier = out[i].PlanTier
+				}
+				out[i] = next
+				return out
+			}
+		}
+	}
+	return append(out, next)
 }
 
 // NeedsRefresh reports whether the stored auth has a refresh token and its

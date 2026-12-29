@@ -265,3 +265,49 @@ func TestNeedsRefresh(t *testing.T) {
 		t.Fatal("dead session must not refresh")
 	}
 }
+
+func TestDecodeStoredAccountsLegacyAndPool(t *testing.T) {
+	t.Parallel()
+	// Legacy single-object JSON migrates seamlessly to a 1-element slice.
+	legacy := `{"access_token":"tok-1","refresh_token":"ref-1","user_id":"u-1","name":"Alice"}`
+	accounts, err := DecodeStoredAccounts(legacy)
+	if err != nil {
+		t.Fatalf("DecodeStoredAccounts legacy: %v", err)
+	}
+	if len(accounts) != 1 || accounts[0].AccountKey() != "u-1" {
+		t.Fatalf("accounts = %+v", accounts)
+	}
+
+	// Upsert replaces matching account while preserving proxy and checkin date.
+	accounts[0].ProxyURL = "http://127.0.0.1:7890"
+	accounts[0].LastCheckinDate = "2026-12-30"
+	accounts = UpsertAccount(accounts, StoredAuth{
+		AccessToken: "tok-1-new",
+		UserID:      "u-1",
+		Name:        "Alice",
+	})
+	if len(accounts) != 1 {
+		t.Fatalf("expected 1 account after upsert, got %d", len(accounts))
+	}
+	if accounts[0].AccessToken != "tok-1-new" || accounts[0].ProxyURL != "http://127.0.0.1:7890" || accounts[0].LastCheckinDate != "2026-12-30" {
+		t.Fatalf("upsert did not preserve fields: %+v", accounts[0])
+	}
+
+	// Adding a second account grows the pool.
+	accounts = UpsertAccount(accounts, StoredAuth{
+		AccessToken: "tok-2",
+		UserID:      "u-2",
+		Name:        "Bob",
+	})
+	encoded, err := EncodeStoredAccounts(accounts)
+	if err != nil {
+		t.Fatalf("EncodeStoredAccounts: %v", err)
+	}
+	decoded, err := DecodeStoredAccounts(encoded)
+	if err != nil {
+		t.Fatalf("DecodeStoredAccounts pool: %v", err)
+	}
+	if len(decoded) != 2 || decoded[0].AccountKey() != "u-1" || decoded[1].AccountKey() != "u-2" {
+		t.Fatalf("decoded = %+v", decoded)
+	}
+}

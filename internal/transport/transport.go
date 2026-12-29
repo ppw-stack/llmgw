@@ -1268,10 +1268,12 @@ func rewriteLoomyResponse(resp *http.Response, sentBytes int, log *slog.Logger) 
 		}
 		// Oversized body: it cannot be a business refusal, so rewind the bytes
 		// already consumed and stream the original body through untouched
-		// instead of buffering it fully.
+		// instead of buffering it fully. The body is forwarded byte-for-byte,
+		// so Content-Encoding (if the upstream response still carries it) is
+		// left intact: deleting it would make clients parse encoded bytes as
+		// plain text.
 		resp.ContentLength = -1
 		resp.Header.Del("Content-Length")
-		resp.Header.Del("Content-Encoding")
 		resp.Body = &rewindBody{Reader: io.MultiReader(bytes.NewReader(raw), resp.Body), src: resp.Body}
 		return resp
 	}

@@ -890,6 +890,7 @@ func (b *trackedBody) Close() error {
 // MaxBusinessRefusalBytes, while oversized bodies are still streamed to the
 // client untouched instead of being buffered or truncated.
 func TestRewriteLoomyResponseBoundedRead(t *testing.T) {
+	t.Parallel()
 	const boundary = loomy.MaxBusinessRefusalBytes
 
 	base := &http.Response{
@@ -905,11 +906,18 @@ func TestRewriteLoomyResponseBoundedRead(t *testing.T) {
 		payload := `{"choices":[{"message":{"content":"` + strings.Repeat("x", boundary*2) + `"}}]}`
 		src := &trackedBody{Reader: strings.NewReader(payload)}
 		resp := *base
+		// The body is streamed untouched, so an upstream Content-Encoding
+		// must survive the rewind; deleting it would corrupt encoded bodies.
+		resp.Header = base.Header.Clone()
+		resp.Header.Set("Content-Encoding", "gzip")
 		resp.Body = src
 
 		out := rewriteLoomyResponse(&resp, 0, slog.Default())
 		if out.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d, want 200", out.StatusCode)
+		}
+		if ce := out.Header.Get("Content-Encoding"); ce != "gzip" {
+			t.Fatalf("Content-Encoding header = %q, want %q", ce, "gzip")
 		}
 		got, err := io.ReadAll(out.Body)
 		if err != nil {

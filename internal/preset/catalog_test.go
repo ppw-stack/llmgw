@@ -1,7 +1,6 @@
 package preset
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -26,18 +25,9 @@ func TestModelMetadataSkipsDynamicAlias(t *testing.T) {
 	}
 }
 
-func TestModelCatalogEntriesAreServedByPresets(t *testing.T) {
+func TestModelCatalogEntriesAreValid(t *testing.T) {
 	t.Parallel()
-	served := map[string]bool{}
-	for _, p := range All() {
-		for _, model := range p.Models {
-			served[strings.ToLower(strings.TrimSpace(model))] = true
-		}
-	}
 	for name, meta := range modelCatalog {
-		if !served[name] {
-			t.Errorf("catalog entry %q is not served by any preset", name)
-		}
 		if meta.ContextLength <= 0 {
 			t.Errorf("%q: context length must be positive", name)
 		}

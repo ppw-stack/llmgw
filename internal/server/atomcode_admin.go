@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -55,16 +56,35 @@ type atomCodePendingLogin struct {
 }
 
 type atomCodeManager struct {
-	mu      sync.Mutex
-	pending map[int64]*atomCodePendingLogin
-	instMu  map[int64]*sync.Mutex
+	mu         sync.Mutex
+	pending    map[int64]*atomCodePendingLogin
+	instMu     map[int64]*sync.Mutex
+	transports map[string]*http.Transport
 }
 
 func newAtomCodeManager() *atomCodeManager {
 	return &atomCodeManager{
-		pending: make(map[int64]*atomCodePendingLogin),
-		instMu:  make(map[int64]*sync.Mutex),
+		pending:    make(map[int64]*atomCodePendingLogin),
+		instMu:     make(map[int64]*sync.Mutex),
+		transports: make(map[string]*http.Transport),
 	}
+}
+
+func (m *atomCodeManager) transportFor(proxyURL string) *http.Transport {
+	key := strings.TrimSpace(proxyURL)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if tr, ok := m.transports[key]; ok {
+		return tr
+	}
+	tr := netproxy.NewTransport()
+	if key != "" {
+		if pu, err := url.Parse(key); err == nil {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	}
+	m.transports[key] = tr
+	return tr
 }
 
 func (m *atomCodeManager) lockInstance(id int64) *sync.Mutex {
@@ -121,18 +141,13 @@ func (m *atomCodeManager) clearPendingIfState(id int64, state string) {
 func (s *Server) atomCodeClient(proxyURL string) *atomcode.Client {
 	hc := s.atomCodeHTTP
 	if hc == nil {
-		tr := netproxy.NewTransport()
+		tr := s.atomCode.transportFor(proxyURL)
 		hc = &http.Client{
 			Timeout:   20 * time.Second,
 			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
-		}
-		if strings.TrimSpace(proxyURL) != "" {
-			if pu, err := url.Parse(proxyURL); err == nil {
-				tr.Proxy = http.ProxyURL(pu)
-			}
 		}
 	}
 	c := atomcode.NewClient(hc)
@@ -308,7 +323,12 @@ func (s *Server) adminAtomCodeLogin(w http.ResponseWriter, r *http.Request, rec 
 	var body struct {
 		ProxyURL string `json:"proxy_url"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeAdminError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+			return
+		}
+	}
 	proxyURL := strings.TrimSpace(body.ProxyURL)
 	if proxyURL != "" {
 		if err := validateAtomCodeProxy(proxyURL); err != nil {
@@ -326,7 +346,11 @@ func (s *Server) adminAtomCodeLogin(w http.ResponseWriter, r *http.Request, rec 
 		return
 	}
 
-	pollCtx, pollCancel := context.WithTimeout(context.Background(), 9*time.Minute)
+	parentCtx := s.shutdownCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	pollCtx, pollCancel := context.WithTimeout(parentCtx, 9*time.Minute)
 	s.atomCode.setPending(rec.ID, &atomCodePendingLogin{
 		LoginURL:  sess.LoginURL,
 		State:     sess.State,
@@ -399,16 +423,18 @@ func (s *Server) pollAtomCodeLogin(ctx context.Context, instanceID int64, state,
 			mu := s.atomCode.lockInstance(instanceID)
 			mu.Lock()
 			rec, err := s.store.GetInstanceRecord(instanceID)
-			if err == nil {
+			if err != nil {
+				s.log.Error("get instance record after atomcode login", "instance_id", instanceID, "uid", uid, "err", err)
+			} else {
 				pool, pErr := s.loadAtomCodePool(*rec)
-				if pErr == nil {
+				if pErr != nil {
+					s.log.Error("load atomcode pool after login", "instance_id", instanceID, "uid", uid, "err", pErr)
+				} else {
 					pool.Upsert(acct)
 					if sErr := s.saveAtomCodePool(instanceID, pool); sErr != nil {
-						s.log.Error("save atomcode pool after login", "instance_id", instanceID, "err", sErr)
-					} else {
-						if err := s.reloadTopology(); err != nil {
-							s.log.Warn("reload topology after atomcode login", "err", err)
-						}
+						s.log.Error("save atomcode pool after login", "instance_id", instanceID, "uid", uid, "err", sErr)
+					} else if err := s.reloadTopology(); err != nil {
+						s.log.Warn("reload topology after atomcode login", "instance_id", instanceID, "uid", uid, "err", err)
 					}
 				}
 			}
@@ -416,7 +442,7 @@ func (s *Server) pollAtomCodeLogin(ctx context.Context, instanceID int64, state,
 
 			// Best-effort initial CodingPlan claim & quota snapshot.
 			go func() {
-				claimCtx, claimCancel := context.WithTimeout(context.Background(), 25*time.Second)
+				claimCtx, claimCancel := context.WithTimeout(ctx, 25*time.Second)
 				defer claimCancel()
 				if _, cErr := client.ClaimCodingPlan(claimCtx, tok.AccessToken); cErr != nil {
 					s.log.Warn("atomcode initial claim failed", "instance_id", instanceID, "uid", uid, "err", cErr)
@@ -445,7 +471,9 @@ func (s *Server) updateAtomCodeQuotaSnapshot(instanceID int64, uid string, snap 
 	}
 	if acct := pool.Find(uid); acct != nil {
 		acct.LastQuota = snap
-		_ = s.saveAtomCodePool(instanceID, pool)
+		if err := s.saveAtomCodePool(instanceID, pool); err != nil {
+			s.log.Warn("save atomcode pool after quota snapshot", "instance_id", instanceID, "uid", uid, "err", err)
+		}
 	}
 }
 
@@ -454,7 +482,10 @@ func (s *Server) adminAtomCodeCheckin(w http.ResponseWriter, r *http.Request, re
 		UID string `json:"uid"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeAdminError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -482,44 +513,65 @@ type atomCodeCheckinResult struct {
 }
 
 func (s *Server) runAtomCodeCheckin(ctx context.Context, instanceID int64, targetUID string) ([]atomCodeCheckinResult, error) {
+	type candidate struct {
+		uid         string
+		accessToken string
+		proxyURL    string
+	}
+	type outcome struct {
+		result  atomCodeCheckinResult
+		expired bool
+		snap    *atomcode.QuotaSnapshot
+	}
+
 	mu := s.atomCode.lockInstance(instanceID)
 	mu.Lock()
-	defer mu.Unlock()
 	rec, err := s.store.GetInstanceRecord(instanceID)
 	if err != nil {
-		return nil, err
+		mu.Unlock()
+		return nil, fmt.Errorf("get instance record: %w", err)
 	}
 	pool, err := s.loadAtomCodePool(*rec)
 	if err != nil {
-		return nil, err
+		mu.Unlock()
+		return nil, fmt.Errorf("load atomcode pool: %w", err)
 	}
-	today := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02")
-	var results []atomCodeCheckinResult
-	changed := false
-	for i := range pool.Accounts {
-		acct := &pool.Accounts[i]
+	var candidates []candidate
+	for _, acct := range pool.Accounts {
 		if targetUID != "" && acct.UID != targetUID {
 			continue
 		}
 		if acct.AccessToken == "" || acct.Status == "expired" {
 			continue
 		}
-		client := s.atomCodeClient(acct.ProxyURL)
-		res, err := client.ClaimCodingPlan(ctx, acct.AccessToken)
-		acct.LastCheckinDate = today
-		changed = true
+		candidates = append(candidates, candidate{
+			uid:         acct.UID,
+			accessToken: acct.AccessToken,
+			proxyURL:    acct.ProxyURL,
+		})
+	}
+	mu.Unlock()
+
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	today := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02")
+	outcomes := make([]outcome, 0, len(candidates))
+	for _, cand := range candidates {
+		client := s.atomCodeClient(cand.proxyURL)
+		res, err := client.ClaimCodingPlan(ctx, cand.accessToken)
 		if err != nil {
 			var he *atomcode.HTTPError
-			if errors.As(err, &he) && he.Expired {
-				acct.Status = "expired"
-			}
-			acct.LastCheckinStatus = "failed"
-			acct.LastCheckinMessage = err.Error()
-			results = append(results, atomCodeCheckinResult{
-				UID:     acct.UID,
-				Claimed: false,
-				Status:  "failed",
-				Message: err.Error(),
+			expired := errors.As(err, &he) && he.Expired
+			outcomes = append(outcomes, outcome{
+				expired: expired,
+				result: atomCodeCheckinResult{
+					UID:     cand.uid,
+					Claimed: false,
+					Status:  "failed",
+					Message: err.Error(),
+				},
 			})
 			continue
 		}
@@ -528,49 +580,110 @@ func (s *Server) runAtomCodeCheckin(ctx context.Context, instanceID int64, targe
 			if res.Duplicate {
 				st = "already_claimed"
 			}
-			acct.LastCheckinStatus = st
-			acct.LastCheckinMessage = res.PlanName
-			if acct.LastCheckinMessage == "" {
-				acct.LastCheckinMessage = res.Message
+			msg := res.PlanName
+			if msg == "" {
+				msg = res.Message
 			}
-			results = append(results, atomCodeCheckinResult{
-				UID:     acct.UID,
-				Claimed: true,
-				Status:  st,
-				Message: acct.LastCheckinMessage,
+			var snap *atomcode.QuotaSnapshot
+			if status, sErr := client.FetchStatus(ctx, cand.accessToken); sErr == nil {
+				sVal := atomcode.QuotaFromStatus(status, time.Now())
+				snap = &sVal
+			} else {
+				s.log.Warn("atomcode fetch status after checkin failed", "instance_id", instanceID, "uid", cand.uid, "err", sErr)
+			}
+			outcomes = append(outcomes, outcome{
+				snap: snap,
+				result: atomCodeCheckinResult{
+					UID:     cand.uid,
+					Claimed: true,
+					Status:  st,
+					Message: msg,
+				},
 			})
-			if status, sErr := client.FetchStatus(ctx, acct.AccessToken); sErr == nil {
-				snap := atomcode.QuotaFromStatus(status, time.Now())
-				acct.LastQuota = &snap
-			}
 		} else {
-			acct.LastCheckinStatus = "failed"
-			acct.LastCheckinMessage = res.Message
-			results = append(results, atomCodeCheckinResult{
-				UID:     acct.UID,
-				Claimed: false,
-				Status:  "failed",
-				Message: res.Message,
+			outcomes = append(outcomes, outcome{
+				result: atomCodeCheckinResult{
+					UID:     cand.uid,
+					Claimed: false,
+					Status:  "failed",
+					Message: res.Message,
+				},
 			})
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	rec, err = s.store.GetInstanceRecord(instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("reload instance record after checkin: %w", err)
+	}
+	pool, err = s.loadAtomCodePool(*rec)
+	if err != nil {
+		return nil, fmt.Errorf("reload atomcode pool after checkin: %w", err)
+	}
+	results := make([]atomCodeCheckinResult, 0, len(outcomes))
+	changed := false
+	for _, out := range outcomes {
+		results = append(results, out.result)
+		acct := pool.Find(out.result.UID)
+		if acct == nil {
+			continue
+		}
+		changed = true
+		acct.LastCheckinDate = today
+		acct.LastCheckinStatus = out.result.Status
+		acct.LastCheckinMessage = out.result.Message
+		if out.result.Claimed {
+			acct.Status = "active"
+			acct.LastError = ""
+			if out.snap != nil {
+				acct.LastQuota = out.snap
+			}
+		} else if out.expired {
+			acct.Status = "expired"
 		}
 	}
 	if changed {
 		if err := s.saveAtomCodePool(instanceID, pool); err != nil {
-			return results, err
+			return nil, fmt.Errorf("save atomcode pool after checkin: %w", err)
 		}
 	}
 	return results, nil
 }
 
-func (s *Server) adminAtomCodeRefresh(w http.ResponseWriter, r *http.Request, rec store.InstanceRecord) {
-	var body struct {
-		UID string `json:"uid"`
+type atomCodeAccountRequest struct {
+	UID      string `json:"uid"`
+	ProxyURL string `json:"proxy_url"`
+}
+
+func parseAtomCodeAccountRequest(w http.ResponseWriter, r *http.Request) (atomCodeAccountRequest, error) {
+	var body atomCodeAccountRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		return atomCodeAccountRequest{}, errors.New("uid is required")
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.UID) == "" {
-		writeAdminError(w, http.StatusBadRequest, "uid is required")
+	body.UID = strings.TrimSpace(body.UID)
+	if body.UID == "" {
+		return atomCodeAccountRequest{}, errors.New("uid is required")
+	}
+	body.ProxyURL = strings.TrimSpace(body.ProxyURL)
+	return body, nil
+}
+
+func parseAtomCodeUID(w http.ResponseWriter, r *http.Request) (string, error) {
+	req, err := parseAtomCodeAccountRequest(w, r)
+	if err != nil {
+		return "", err
+	}
+	return req.UID, nil
+}
+
+func (s *Server) adminAtomCodeRefresh(w http.ResponseWriter, r *http.Request, rec store.InstanceRecord) {
+	uid, err := parseAtomCodeUID(w, r)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	uid := strings.TrimSpace(body.UID)
 
 	mu := s.atomCode.lockInstance(rec.ID)
 	mu.Lock()
@@ -600,7 +713,9 @@ func (s *Server) adminAtomCodeRefresh(w http.ResponseWriter, r *http.Request, re
 			acct.Status = "expired"
 		}
 		acct.LastError = err.Error()
-		_ = s.saveAtomCodePool(rec.ID, pool)
+		if sErr := s.saveAtomCodePool(rec.ID, pool); sErr != nil {
+			s.log.Warn("save atomcode pool after failed refresh", "instance_id", rec.ID, "uid", uid, "method", r.Method, "path", r.URL.Path, "err", sErr)
+		}
 		writeAdminError(w, http.StatusBadGateway, "refresh atomcode token: "+err.Error())
 		return
 	}
@@ -620,7 +735,7 @@ func (s *Server) adminAtomCodeRefresh(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	if err := s.reloadTopology(); err != nil {
-		s.log.Warn("reload topology after atomcode refresh", "err", err)
+		s.log.Warn("reload topology after atomcode refresh", "instance_id", rec.ID, "uid", uid, "method", r.Method, "path", r.URL.Path, "err", err)
 	}
 	updated, err := s.store.GetInstanceRecord(rec.ID)
 	if err != nil {
@@ -631,11 +746,9 @@ func (s *Server) adminAtomCodeRefresh(w http.ResponseWriter, r *http.Request, re
 }
 
 func (s *Server) adminAtomCodeDeleteAccount(w http.ResponseWriter, r *http.Request, rec store.InstanceRecord) {
-	var body struct {
-		UID string `json:"uid"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.UID) == "" {
-		writeAdminError(w, http.StatusBadRequest, "uid is required")
+	uid, err := parseAtomCodeUID(w, r)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	mu := s.atomCode.lockInstance(rec.ID)
@@ -651,7 +764,7 @@ func (s *Server) adminAtomCodeDeleteAccount(w http.ResponseWriter, r *http.Reque
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !pool.Remove(strings.TrimSpace(body.UID)) {
+	if !pool.Remove(uid) {
 		writeAdminError(w, http.StatusNotFound, "account not found")
 		return
 	}
@@ -660,22 +773,23 @@ func (s *Server) adminAtomCodeDeleteAccount(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := s.reloadTopology(); err != nil {
-		s.log.Warn("reload topology after atomcode account delete", "err", err)
+		s.log.Warn("reload topology after atomcode account delete", "instance_id", rec.ID, "uid", uid, "method", r.Method, "path", r.URL.Path, "err", err)
 	}
-	updated, _ := s.store.GetInstanceRecord(rec.ID)
+	updated, err := s.store.GetInstanceRecord(rec.ID)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, s.atomCodeAuthViewFor(*updated))
 }
 
 func (s *Server) adminAtomCodeUpdateProxy(w http.ResponseWriter, r *http.Request, rec store.InstanceRecord) {
-	var body struct {
-		UID      string `json:"uid"`
-		ProxyURL string `json:"proxy_url"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.UID) == "" {
-		writeAdminError(w, http.StatusBadRequest, "uid is required")
+	reqBody, err := parseAtomCodeAccountRequest(w, r)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	proxyURL := strings.TrimSpace(body.ProxyURL)
+	proxyURL := reqBody.ProxyURL
 	if proxyURL != "" {
 		if err := validateAtomCodeProxy(proxyURL); err != nil {
 			writeAdminError(w, http.StatusBadRequest, err.Error())
@@ -695,7 +809,7 @@ func (s *Server) adminAtomCodeUpdateProxy(w http.ResponseWriter, r *http.Request
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	acct := pool.Find(strings.TrimSpace(body.UID))
+	acct := pool.Find(reqBody.UID)
 	if acct == nil {
 		writeAdminError(w, http.StatusNotFound, "account not found")
 		return
@@ -706,9 +820,13 @@ func (s *Server) adminAtomCodeUpdateProxy(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.reloadTopology(); err != nil {
-		s.log.Warn("reload topology after atomcode proxy update", "err", err)
+		s.log.Warn("reload topology after atomcode proxy update", "instance_id", rec.ID, "uid", reqBody.UID, "method", r.Method, "path", r.URL.Path, "err", err)
 	}
-	updated, _ := s.store.GetInstanceRecord(rec.ID)
+	updated, err := s.store.GetInstanceRecord(rec.ID)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, s.atomCodeAuthViewFor(*updated))
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
@@ -72,10 +73,14 @@ type VersionSource struct {
 	cachedAt time.Time
 	failedAt time.Time
 	inflight bool
+	closed   bool
 	url      string
 	client   *http.Client
 	ttl      time.Duration
 	failTTL  time.Duration
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // NewVersionSource returns a VersionSource seeded with fallback.
@@ -94,12 +99,15 @@ func NewVersionSource(fallback string, manifestURL string, client *http.Client) 
 			},
 		}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &VersionSource{
 		version: fallback,
 		url:     manifestURL,
 		client:  client,
 		ttl:     VersionTTL,
 		failTTL: VersionFailTTL,
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 }
 
@@ -128,9 +136,10 @@ func (v *VersionSource) CurrentVersion() string {
 	now := time.Now()
 	fresh := !v.cachedAt.IsZero() && now.Sub(v.cachedAt) < v.ttl
 	quiet := !v.failedAt.IsZero() && now.Sub(v.failedAt) < v.failTTL
-	startRefresh := !fresh && !quiet && !v.inflight
+	startRefresh := !v.closed && !fresh && !quiet && !v.inflight
 	if startRefresh {
 		v.inflight = true
+		v.wg.Add(1)
 	}
 	v.mu.Unlock()
 
@@ -140,8 +149,22 @@ func (v *VersionSource) CurrentVersion() string {
 	return ver
 }
 
+// Close cancels any in-flight version refresh and waits for it to exit.
+func (v *VersionSource) Close() {
+	v.mu.Lock()
+	if !v.closed {
+		v.closed = true
+		if v.cancel != nil {
+			v.cancel()
+		}
+	}
+	v.mu.Unlock()
+	v.wg.Wait()
+}
+
 func (v *VersionSource) refresh() {
-	ctx, cancel := context.WithTimeout(context.Background(), VersionTimeout)
+	defer v.wg.Done()
+	ctx, cancel := context.WithTimeout(v.ctx, VersionTimeout)
 	defer cancel()
 
 	ver, err := FetchClientVersion(ctx, v.client, v.url)
@@ -150,6 +173,7 @@ func (v *VersionSource) refresh() {
 	v.inflight = false
 	if err != nil {
 		v.failedAt = time.Now()
+		slog.Debug("atomcode version manifest refresh failed", "url", v.url, "err", err)
 		return
 	}
 	v.version = ver

@@ -223,16 +223,18 @@ func (c *Client) ClaimCodingPlan(ctx context.Context, accessToken string) (Claim
 
 		resp, err := c.httpClient().Do(req)
 		if err != nil {
-			return ClaimResult{Message: err.Error()}, err
+			return ClaimResult{}, fmt.Errorf("claim coding plan request: %w", err)
 		}
 		raw, readErr := readCapped(resp.Body, MaxMetadataBytes)
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return ClaimResult{Message: readErr.Error()}, readErr
+			return ClaimResult{}, fmt.Errorf("read claim coding plan response: %w", readErr)
 		}
 
 		var body map[string]any
-		_ = json.Unmarshal(raw, &body)
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return ClaimResult{}, fmt.Errorf("decode claim response: %w", err)
+		}
 		okStatus := resp.StatusCode >= 200 && resp.StatusCode < 300
 		success, _ := body["success"].(bool)
 		duplicate, _ := body["duplicate"].(bool)

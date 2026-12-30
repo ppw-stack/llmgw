@@ -23,6 +23,7 @@ type HTTPError struct {
 	Expired bool
 }
 
+// Error returns the formatted HTTP status code and sanitized upstream message.
 func (e *HTTPError) Error() string {
 	if e.Message != "" {
 		return fmt.Sprintf("HTTP %d: %s", e.Status, e.Message)
@@ -30,6 +31,7 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("HTTP %d", e.Status)
 }
 
+// Unwrap returns ErrAuthExpired when Expired is true.
 func (e *HTTPError) Unwrap() error {
 	if e.Expired {
 		return ErrAuthExpired

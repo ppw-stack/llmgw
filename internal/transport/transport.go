@@ -1223,7 +1223,7 @@ func (f *Forwarder) sendAccountRequest(
 	}
 	if target.AtomCodeCompat {
 		var signErr error
-		payload, signErr = applyAtomCodeCompat(req, payload, cred)
+		payload, signErr = applyAtomCodeCompat(req, payload, cred, f.log)
 		if signErr != nil {
 			return nil, fmt.Errorf("sign atomcode request: %w", signErr)
 		}
@@ -1244,19 +1244,27 @@ func (f *Forwarder) sendAccountRequest(
 // applyAtomCodeCompat ensures streaming Chat Completions requests include
 // final usage, attaches the required AtomCode User-Agent and session id, and
 // signs the exact final bytes with atomcode-signing-v1.
-func applyAtomCodeCompat(req *http.Request, payload []byte, cred config.AccountCredential) ([]byte, error) {
+func applyAtomCodeCompat(req *http.Request, payload []byte, cred config.AccountCredential, log *slog.Logger) ([]byte, error) {
 	if strings.HasSuffix(req.URL.Path, "/chat/completions") && len(payload) > 0 {
 		var body map[string]any
 		if err := json.Unmarshal(payload, &body); err == nil {
 			if stream, ok := body["stream"].(bool); ok && stream {
 				opts, hasOpts := body["stream_options"]
 				if !hasOpts {
-					if patched, pErr := sjson.SetBytes(payload, "stream_options", map[string]any{"include_usage": true}); pErr == nil {
+					if patched, pErr := sjson.SetBytes(payload, "stream_options", map[string]any{"include_usage": true}); pErr != nil {
+						if log != nil {
+							log.Warn("atomcode: failed to set stream_options", "err", pErr)
+						}
+					} else {
 						payload = patched
 					}
 				} else if optsMap, ok := opts.(map[string]any); ok {
 					if _, hasInc := optsMap["include_usage"]; !hasInc {
-						if patched, pErr := sjson.SetBytes(payload, "stream_options.include_usage", true); pErr == nil {
+						if patched, pErr := sjson.SetBytes(payload, "stream_options.include_usage", true); pErr != nil {
+							if log != nil {
+								log.Warn("atomcode: failed to set stream_options.include_usage", "err", pErr)
+							}
+						} else {
 							payload = patched
 						}
 					}

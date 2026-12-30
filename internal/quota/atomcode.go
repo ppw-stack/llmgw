@@ -2,12 +2,24 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/pw/llmgw/internal/atomcode"
 )
+
+type atomCodeWindowAgg struct {
+	win    Window
+	used   float64
+	limit  float64
+	pctSum float64
+	count  int
+	unit   string
+	name   string
+}
 
 // fetchAtomCode reads CodingPlan status-v2 windows for an AtomCode account pool
 // or single bearer token.
@@ -40,72 +52,87 @@ func (c *Client) fetchAtomCode(ctx context.Context, rawURL, apiKey string) ([]Wi
 	}
 
 	var (
-		allWindows []Window
-		winUsed    []float64
-		winLimit   []float64
-		winUnit    []string
-		winBase    []string
-		okCount    int
-		lastErr    error
+		aggs    []atomCodeWindowAgg
+		aggIdx  = make(map[string]int)
+		okCount int
+		errs    []error
 	)
 	now := time.Now()
-	for _, acct := range accounts {
+	for i, acct := range accounts {
 		status, err := client.FetchStatus(ctx, acct.AccessToken)
 		if err != nil {
-			lastErr = err
+			acctRef := acct.UID
+			if acctRef == "" {
+				acctRef = fmt.Sprintf("#%d", i+1)
+			}
+			errs = append(errs, fmt.Errorf("account %s: %w", acctRef, err))
 			continue
 		}
 		okCount++
 		snap := atomcode.QuotaFromStatus(status, now)
-		if len(allWindows) == 0 {
-			for _, w := range snap.Windows {
-				st := StatusOK
-				if w.UsedPct >= 100 {
-					st = StatusExhausted
-				}
-				winID := Window5H
-				if w.SpanSeconds >= 24*3600 {
-					winID = WindowMonthly
-				} else if w.SpanSeconds >= 7*24*3600 {
-					winID = WindowWeekly
-				}
-				resetsAt := w.ResetsAt
-				if resetsAt == "" && w.ResetSecs > 0 {
-					resetsAt = now.Add(time.Duration(w.ResetSecs) * time.Second).UTC().Format(time.RFC3339)
-				}
-				winUsed = append(winUsed, w.Amount)
-				winLimit = append(winLimit, w.Limit)
-				winUnit = append(winUnit, w.Unit)
-				winBase = append(winBase, w.Name)
-				allWindows = append(allWindows, Window{
+		for _, w := range snap.Windows {
+			key := fmt.Sprintf("%s:%d", w.Unit, w.SpanSeconds)
+			pct := clampPercent(w.UsedPct)
+			if idx, ok := aggIdx[key]; ok {
+				a := &aggs[idx]
+				a.used += w.Amount
+				a.limit += w.Limit
+				a.pctSum += pct
+				a.count++
+				continue
+			}
+			winID := atomCodeWindowID(w.SpanSeconds)
+			resetsAt := w.ResetsAt
+			if resetsAt == "" && w.ResetSecs > 0 {
+				resetsAt = now.Add(time.Duration(w.ResetSecs) * time.Second).UTC().Format(time.RFC3339)
+			}
+			aggIdx[key] = len(aggs)
+			aggs = append(aggs, atomCodeWindowAgg{
+				win: Window{
 					ID:       winID,
-					Label:    formatAtomCodeWindowLabel(w.Name, w.Amount, w.Limit, w.Unit),
-					UsedPct:  clampPercent(w.UsedPct),
 					ResetsAt: resetsAt,
-					Status:   st,
-				})
-			}
-		} else {
-			// Average percentage and sum usage/limit across active accounts.
-			for i, w := range snap.Windows {
-				if i < len(allWindows) {
-					prev := allWindows[i].UsedPct * float64(okCount-1)
-					avg := (prev + clampPercent(w.UsedPct)) / float64(okCount)
-					allWindows[i].UsedPct = clampPercent(avg)
-					winUsed[i] += w.Amount
-					winLimit[i] += w.Limit
-					allWindows[i].Label = formatAtomCodeWindowLabel(winBase[i], winUsed[i], winLimit[i], winUnit[i])
-					if avg < 100 {
-						allWindows[i].Status = StatusOK
-					}
-				}
-			}
+				},
+				used:   w.Amount,
+				limit:  w.Limit,
+				pctSum: pct,
+				count:  1,
+				unit:   w.Unit,
+				name:   w.Name,
+			})
 		}
 	}
 	if okCount == 0 {
-		return nil, nil, fmt.Errorf("atomcode quota: %w", lastErr)
+		return nil, nil, fmt.Errorf("atomcode quota: %w", errors.Join(errs...))
+	}
+	if len(errs) > 0 {
+		slog.Warn("atomcode quota partial account failure", "ok", okCount, "failed", len(errs), "err", errors.Join(errs...))
+	}
+	allWindows := make([]Window, 0, len(aggs))
+	for _, a := range aggs {
+		avg := clampPercent(a.pctSum / float64(a.count))
+		st := StatusOK
+		if avg >= 100 {
+			st = StatusExhausted
+		}
+		a.win.UsedPct = avg
+		a.win.Status = st
+		a.win.Label = formatAtomCodeWindowLabel(a.name, a.used, a.limit, a.unit)
+		allWindows = append(allWindows, a.win)
 	}
 	return allWindows, nil, nil
+}
+
+func atomCodeWindowID(spanSeconds int64) string {
+	switch {
+	case spanSeconds >= 28*24*3600:
+		return WindowMonthly
+	case spanSeconds >= 7*24*3600:
+		return WindowWeekly
+	case spanSeconds >= 24*3600:
+		return WindowMonthly
+	default:
+		return Window5H
+	}
 }
 
 func formatAtomCodeWindowLabel(name string, used, limit float64, unit string) string {

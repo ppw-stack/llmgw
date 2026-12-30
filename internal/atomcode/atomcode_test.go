@@ -81,7 +81,11 @@ func TestClaimCodingPlanCascade(t *testing.T) {
 	var tried []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode claim request body: %v", err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
 		tier := req["plan_type"]
 		tried = append(tried, tier)
 		w.Header().Set("Content-Type", "application/json")

@@ -367,6 +367,114 @@ function quotaCredits(inst: Instance): QuotaCredits | undefined {
   return report.credits;
 }
 
+interface CardQuotaRow {
+  key: string;
+  label: string;
+  pct: number;
+  showBar: boolean;
+  valueText: string;
+  metaText: string;
+}
+
+/** 汇总账号池接入点在卡片上直接展示的额度/积分行（WorkBuddy / MiniMax Code / Loomy / AutoClaw）。 */
+function cardAccountQuotas(inst: Instance): CardQuotaRow[] {
+  const rows: CardQuotaRow[] = [];
+  if (inst.preset === 'workbuddy') {
+    const accounts = inst.workbuddy_auth?.accounts ?? [];
+    for (const acct of accounts) {
+      const c = acct.credits;
+      if (!c) continue;
+      const acctName = acct.nickname || acct.uid || '积分';
+      const used = Math.max(0, c.total - c.remaining);
+      const pct =
+        c.unlimited || c.total <= 0 ? 0 : Math.min(100, Math.max(0, (used / c.total) * 100));
+      rows.push({
+        key: `wb:${acct.uid}`,
+        label: accounts.length > 1 ? acctName : '积分',
+        pct,
+        showBar: !c.unlimited && c.total > 0,
+        valueText: c.unlimited ? '积分无限' : `剩余 ${formatNumber(c.remaining)}`,
+        metaText: c.unlimited
+          ? c.plan || ''
+          : `已用 ${formatNumber(used)}/${formatNumber(c.total)}${c.plan ? ` · ${c.plan}` : ''}`,
+      });
+    }
+  } else if (inst.preset === 'minimax-code') {
+    const accounts = inst.minimax_code_auth?.accounts ?? [];
+    for (const acct of accounts) {
+      const c = acct.credits;
+      if (!c) continue;
+      const acctName = acct.name || acct.email || acct.user_id || acct.id;
+      rows.push({
+        key: `mm:${acct.id}`,
+        label: accounts.length > 1 ? acctName : '积分',
+        pct: c.UsedPct,
+        showBar: true,
+        valueText: `余额 ${c.Balance}`,
+        metaText: `已用 ${formatNumber(c.Used)}/${formatNumber(c.Total)}（${quotaPercent(c.UsedPct)}）`,
+      });
+    }
+  } else if (inst.preset === 'loomy') {
+    const accounts = inst.loomy_auth?.accounts ?? [];
+    for (const acct of accounts) {
+      const pts = acct.points;
+      if (!pts) continue;
+      const label = accounts.length > 1 ? acct.phone_mask || acct.uid : '积分';
+      const dailyRem = pts.has_daily ? Math.max(0, pts.daily_remaining) : 0;
+      const dailyLimit =
+        pts.has_daily && pts.has_daily_limit && pts.daily_limit ? pts.daily_limit : 0;
+      const dailySpent = dailyLimit > 0 ? Math.max(0, dailyLimit - dailyRem) : 0;
+      const pct = dailyLimit > 0 ? Math.min(100, Math.max(0, (dailySpent / dailyLimit) * 100)) : 0;
+      const totalParts: string[] = [];
+      if (pts.has_daily) {
+        totalParts.push(
+          dailyLimit > 0
+            ? `每日 ${formatNumber(dailyRem)}/${formatNumber(dailyLimit)}`
+            : `每日剩余 ${formatNumber(dailyRem)}`,
+        );
+      }
+      if (pts.has_permanent) {
+        totalParts.push(`永久 ${formatNumber(pts.permanent)}`);
+      }
+      rows.push({
+        key: `loomy:${acct.uid}`,
+        label,
+        pct,
+        showBar: dailyLimit > 0,
+        valueText: totalParts[0] ?? '暂无余额',
+        metaText: totalParts.length > 1 ? totalParts.slice(1).join(' · ') : '',
+      });
+    }
+  } else if (inst.preset === 'autoclaw-cn') {
+    const accounts = inst.autoclaw_auth?.accounts ?? [];
+    for (const acct of accounts) {
+      const w = acct.wallets;
+      if (!w) continue;
+      const acctName = acct.display_name || acct.phone_mask || acct.uid;
+      const details: string[] = [];
+      if (w.wallets?.length) {
+        details.push(
+          w.wallets
+            .map((item) => `${item.name || item.scope || '钱包'} ${formatNumber(item.balance)}`)
+            .join(' · '),
+        );
+      }
+      if (w.expiring_at && w.expiring_amount && w.expiring_amount > 0) {
+        details.push(`将过期 ${formatNumber(w.expiring_amount)}`);
+      }
+      rows.push({
+        key: `autoclaw:${acct.uid}`,
+        label: accounts.length > 1 ? acctName : '积分',
+        pct: w.total_balance <= 0 ? 100 : 0,
+        showBar: true,
+        valueText: `余额 ${formatNumber(w.total_balance)}`,
+        metaText: details.join(' · '),
+      });
+    }
+  }
+  return rows;
+}
+
 /** 进度条宽度，限制在 0 到 100 之间。 */
 function quotaWidth(pct: number): string {
   const value = Math.min(Math.max(pct, 0), 100);
@@ -3038,50 +3146,72 @@ onUnmounted(() => {
 
       <div
         v-if="
-          !isLoomyInstance(inst) &&
-          !isAutoClawInstance(inst) &&
-          (quotaWindows(inst).length ||
-            (quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)) ||
-            quotaMessage(inst))
+          cardAccountQuotas(inst).length ||
+          (!isLoomyInstance(inst) &&
+            !isAutoClawInstance(inst) &&
+            (quotaWindows(inst).length ||
+              (quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)) ||
+              quotaMessage(inst)))
         "
         class="quota-box"
       >
         <span class="quota-title">套餐额度</span>
-        <p v-if="quotaMessage(inst)" class="small status-bad">{{ quotaMessage(inst) }}</p>
-        <div v-for="w in quotaWindows(inst)" :key="w.id" class="quota-row">
-          <span class="quota-label">{{ w.label }}</span>
-          <span class="quota-track">
-            <span
-              class="quota-fill"
-              :class="quotaLevel(w.used_pct)"
-              :style="{ width: quotaWidth(w.used_pct) }"
-            />
-          </span>
-          <span class="quota-value">
-            已用 {{ quotaPercent(w.used_pct) }}
-            <span class="muted">· {{ quotaCountdown(w.resets_at) }}</span>
-          </span>
-        </div>
-        <div
-          v-if="quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)"
-          class="quota-row"
+        <p
+          v-if="!isLoomyInstance(inst) && !isAutoClawInstance(inst) && quotaMessage(inst)"
+          class="small status-bad"
         >
-          <span class="quota-label">积分</span>
-          <span class="quota-track">
+          {{ quotaMessage(inst) }}
+        </p>
+        <template v-if="!isLoomyInstance(inst) && !isAutoClawInstance(inst)">
+          <div v-for="w in quotaWindows(inst)" :key="w.id" class="quota-row">
+            <span class="quota-label">{{ w.label }}</span>
+            <span class="quota-track">
+              <span
+                class="quota-fill"
+                :class="quotaLevel(w.used_pct)"
+                :style="{ width: quotaWidth(w.used_pct) }"
+              />
+            </span>
+            <span class="quota-value">
+              已用 {{ quotaPercent(w.used_pct) }}
+              <span class="muted">· {{ quotaCountdown(w.resets_at) }}</span>
+            </span>
+          </div>
+          <div
+            v-if="quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)"
+            class="quota-row"
+          >
+            <span class="quota-label">积分</span>
+            <span class="quota-track">
+              <span
+                class="quota-fill"
+                :class="quotaLevel(quotaCredits(inst)?.used_pct ?? 0)"
+                :style="{ width: quotaWidth(quotaCredits(inst)?.used_pct ?? 0) }"
+              />
+            </span>
+            <span class="quota-value">
+              余额 {{ quotaCredits(inst)?.balance }}
+              <span class="muted">
+                · 已用 {{ formatNumber(quotaCredits(inst)?.used) }}/{{
+                  formatNumber(quotaCredits(inst)?.total)
+                }}
+              </span>
+              <span v-if="quotaCredits(inst)?.free" class="muted"> · 含签到积分</span>
+            </span>
+          </div>
+        </template>
+        <div v-for="row in cardAccountQuotas(inst)" :key="row.key" class="quota-row">
+          <span class="quota-label">{{ row.label }}</span>
+          <span v-if="row.showBar" class="quota-track">
             <span
               class="quota-fill"
-              :class="quotaLevel(quotaCredits(inst)?.used_pct ?? 0)"
-              :style="{ width: quotaWidth(quotaCredits(inst)?.used_pct ?? 0) }"
+              :class="quotaLevel(row.pct)"
+              :style="{ width: quotaWidth(row.pct) }"
             />
           </span>
           <span class="quota-value">
-            余额 {{ quotaCredits(inst)?.balance }}
-            <span class="muted">
-              · 已用 {{ formatNumber(quotaCredits(inst)?.used) }}/{{
-                formatNumber(quotaCredits(inst)?.total)
-              }}
-            </span>
-            <span v-if="quotaCredits(inst)?.free" class="muted"> · 含签到积分</span>
+            {{ row.valueText }}
+            <span v-if="row.metaText" class="muted"> · {{ row.metaText }}</span>
           </span>
         </div>
       </div>

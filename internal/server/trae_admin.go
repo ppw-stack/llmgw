@@ -891,7 +891,8 @@ func (s *Server) fetchTraeModels(w http.ResponseWriter, r *http.Request, rec sto
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
-func (s *Server) testTraeInstance(parent context.Context, rec store.InstanceRecord) instanceTestResponse {
+func (s *Server) testTraeInstance(r *http.Request, rec store.InstanceRecord) instanceTestResponse {
+	parent := r.Context()
 	res := endpointTestResult{
 		Protocol: "openai",
 		BaseURL:  presetOpenAIBaseURL(rec),
@@ -928,7 +929,13 @@ func (s *Server) testTraeInstance(parent context.Context, rec store.InstanceReco
 	if err != nil {
 		proxyURL, _ := netproxy.FromContext(ctx)
 		sanitized := netproxy.SanitizeError(err, proxyURL)
-		s.log.Warn("trae instance test fetch models failed", "instance_id", rec.ID, "err", sanitized)
+		s.log.Warn("trae instance test fetch models failed",
+			"request_id", requestID(r),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"instance_id", rec.ID,
+			"ctx_err", ctx.Err(),
+			"err", sanitized)
 		if strings.Contains(sanitized, "401") || strings.Contains(sanitized, "403") || strings.Contains(strings.ToLower(sanitized), "unauthorized") {
 			res.Status = "auth_error"
 			res.Message = "账号凭证已失效，请刷新或重新登录 Trae CN 账号"

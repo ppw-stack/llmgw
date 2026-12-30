@@ -986,7 +986,8 @@ func (s *Server) adminAtomCodePresetModels(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"models": models, "source": "live"})
 }
 
-func (s *Server) testAtomCodeInstance(parent context.Context, rec store.InstanceRecord) instanceTestResponse {
+func (s *Server) testAtomCodeInstance(r *http.Request, rec store.InstanceRecord) instanceTestResponse {
+	parent := r.Context()
 	baseURL := ""
 	for _, ep := range rec.Endpoints {
 		if ep.Protocol == "openai" && ep.BaseURL != "" {
@@ -1049,7 +1050,13 @@ func (s *Server) testAtomCodeInstance(parent context.Context, rec store.Instance
 		tier, _ = plan["plan_name"].(string)
 	}
 	if rows, mErr := client.FetchModels(ctx, acct.AccessToken, atomcode.PlanTier(tier)); mErr != nil {
-		s.log.Warn("fetch atomcode models failed", "instance_id", rec.ID, "err", mErr)
+		s.log.Warn("fetch atomcode models failed",
+			"request_id", requestID(r),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"instance_id", rec.ID,
+			"ctx_err", ctx.Err(),
+			"err", mErr)
 		res.Message = fmt.Sprintf("连接正常（使用账号 %s）", atomCodeAccountLabel(acct))
 	} else if len(rows) > 0 {
 		res.ModelCount = len(rows)

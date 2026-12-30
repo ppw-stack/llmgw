@@ -807,7 +807,8 @@ func (s *Server) adminAutoClawPresetModels(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, view)
 }
 
-func (s *Server) testAutoClawInstance(parent context.Context, rec store.InstanceRecord) instanceTestResponse {
+func (s *Server) testAutoClawInstance(r *http.Request, rec store.InstanceRecord) instanceTestResponse {
+	parent := r.Context()
 	res := endpointTestResult{
 		Protocol: "openai",
 		BaseURL:  presetOpenAIBaseURL(rec),
@@ -844,7 +845,13 @@ func (s *Server) testAutoClawInstance(parent context.Context, rec store.Instance
 	if err != nil {
 		proxyURL, _ := netproxy.FromContext(pCtx)
 		sanitized := netproxy.SanitizeError(err, proxyURL)
-		s.log.Warn("autoclaw instance test fetch models failed", "instance_id", rec.ID, "err", sanitized)
+		s.log.Warn("autoclaw instance test fetch models failed",
+			"request_id", requestID(r),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"instance_id", rec.ID,
+			"ctx_err", pCtx.Err(),
+			"err", sanitized)
 		var apiErr *autoclaw.APIError
 		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.SignedOut) {
 			res.Status = "auth_error"

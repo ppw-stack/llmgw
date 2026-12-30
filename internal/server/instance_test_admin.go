@@ -294,7 +294,7 @@ func (s *Server) adminTestSavedInstance(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if isAccountPoolPreset(rec.Preset) {
-		writeJSON(w, http.StatusOK, s.testAccountPoolInstance(r.Context(), *rec))
+		writeJSON(w, http.StatusOK, s.testAccountPoolInstance(r, *rec))
 		return
 	}
 
@@ -368,7 +368,7 @@ func (s *Server) adminTestInstanceDraft(w http.ResponseWriter, r *http.Request) 
 	}
 	if isAccountPoolPreset(presetID) || isMiniMaxCodePreset(presetID) {
 		if existing != nil && isAccountPoolPreset(existing.Preset) {
-			writeJSON(w, http.StatusOK, s.testAccountPoolInstance(r.Context(), *existing))
+			writeJSON(w, http.StatusOK, s.testAccountPoolInstance(r, *existing))
 			return
 		}
 		if existing == nil {
@@ -767,18 +767,19 @@ func presetOpenAIBaseURL(rec store.InstanceRecord) string {
 	return ""
 }
 
-func (s *Server) testAccountPoolInstance(ctx context.Context, rec store.InstanceRecord) instanceTestResponse {
+func (s *Server) testAccountPoolInstance(r *http.Request, rec store.InstanceRecord) instanceTestResponse {
+	ctx := r.Context()
 	switch rec.Preset {
 	case "atomcode":
-		return s.testAtomCodeInstance(ctx, rec)
+		return s.testAtomCodeInstance(r, rec)
 	case "workbuddy":
 		return s.testWorkBuddyInstance(ctx, rec)
 	case "trae-cn":
-		return s.testTraeInstance(ctx, rec)
+		return s.testTraeInstance(r, rec)
 	case "loomy":
 		return s.testLoomyInstance(ctx, rec)
 	case "autoclaw-cn":
-		return s.testAutoClawInstance(ctx, rec)
+		return s.testAutoClawInstance(r, rec)
 	default:
 		return instanceTestResponse{
 			OK: false,

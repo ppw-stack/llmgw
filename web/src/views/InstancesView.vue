@@ -4,6 +4,7 @@ import { api, formatMs, formatTime } from '../api';
 import AppIcon from '../components/AppIcon.vue';
 import BaseModal from '../components/BaseModal.vue';
 import CopyButton from '../components/CopyButton.vue';
+import AtomCodeAccountPool from '../components/AtomCodeAccountPool.vue';
 import AutoClawAccountPool from '../components/AutoClawAccountPool.vue';
 import LoomyAccountPool from '../components/LoomyAccountPool.vue';
 import type {
@@ -14,6 +15,7 @@ import type {
   InstancePreset,
   InstanceTestPayload,
   InstanceTestResponse,
+  AtomCodeAuthView,
   AutoClawAuthView,
   LoomyAuthView,
   MiniMaxCodeAuthView,
@@ -91,6 +93,8 @@ interface InstanceForm {
   traeAutoCheckin: boolean;
   /** Loomy 每日自动签到 */
   loomyAutoCheckin: boolean;
+  /** AtomCode 每日自动领取/签到 */
+  atomCodeAutoCheckin: boolean;
   /** AutoClaw CN 每日自动签到 */
   autoClawAutoCheckin: boolean;
   maxFails: string;
@@ -328,6 +332,9 @@ const isLoomyPreset = computed<boolean>(() => selectedPreset.value?.id === 'loom
 /** 该预设是 AutoClaw 国内：API Key 可留空，创建后在卡片上通过短信或粘贴 Token 维护账号池。 */
 const isAutoClawPreset = computed<boolean>(() => selectedPreset.value?.id === 'autoclaw-cn');
 
+/** 该预设是 AtomCode：使用浏览器 OAuth 或导入 CLI auth.toml 维护账号池。 */
+const isAtomCodePreset = computed<boolean>(() => selectedPreset.value?.id === 'atomcode');
+
 /** 内置模式下只读展示的端点：优先取预设自带的地址。 */
 const builtinEndpoints = computed<InstanceEndpoint[]>(() => {
   const form = editing.value;
@@ -470,6 +477,7 @@ function newForm(): InstanceForm {
     miniMaxCodeAutoCheckin: false,
     traeAutoCheckin: false,
     loomyAutoCheckin: false,
+    atomCodeAutoCheckin: false,
     autoClawAutoCheckin: false,
     maxFails: '3',
     cooldownSecs: '30',
@@ -614,6 +622,7 @@ async function queryCandidates() {
     !isWorkBuddyPreset.value &&
     !isTraePreset.value &&
     !isLoomyPreset.value &&
+    !isAtomCodePreset.value &&
     !isAutoClawPreset.value
   ) {
     candidatesError.value = '请先填写上游 API Key';
@@ -856,6 +865,7 @@ function openEdit(inst: Instance) {
     miniMaxCodeAutoCheckin: inst.minimax_code_auto_checkin,
     traeAutoCheckin: inst.trae_auto_checkin,
     loomyAutoCheckin: inst.loomy_auto_checkin,
+    atomCodeAutoCheckin: inst.atomcode_auto_checkin,
     autoClawAutoCheckin: inst.autoclaw_auto_checkin,
     maxFails: String(inst.max_fails),
     cooldownSecs: String(inst.cooldown_secs),
@@ -1006,6 +1016,7 @@ async function save() {
     !isWorkBuddyPreset.value &&
     !isTraePreset.value &&
     !isLoomyPreset.value &&
+    !isAtomCodePreset.value &&
     !isAutoClawPreset.value &&
     !isMiniMaxCodePreset.value
   ) {
@@ -1057,6 +1068,7 @@ async function save() {
     !isWorkBuddyPreset.value &&
     !isTraePreset.value &&
     !isLoomyPreset.value &&
+    !isAtomCodePreset.value &&
     !isAutoClawPreset.value &&
     !isMiniMaxCodePreset.value &&
     (f.id === null || f.apiKey.trim())
@@ -1075,6 +1087,9 @@ async function save() {
   }
   if (isLoomyPreset.value) {
     payload.loomy_auto_checkin = f.loomyAutoCheckin;
+  }
+  if (isAtomCodePreset.value) {
+    payload.atomcode_auto_checkin = f.atomCodeAutoCheckin;
   }
   if (isAutoClawPreset.value) {
     payload.autoclaw_auto_checkin = f.autoClawAutoCheckin;
@@ -1171,6 +1186,17 @@ function isWorkBuddyInstance(inst: Instance): boolean {
 
 function isLoomyInstance(inst: Instance): boolean {
   return inst.preset === 'loomy';
+}
+
+function isAtomCodeInstance(inst: Instance): boolean {
+  return inst.preset === 'atomcode';
+}
+
+function onAtomCodeUpdated(instanceId: number, auth: AtomCodeAuthView): void {
+  const inst = instances.value.find((i) => i.id === instanceId);
+  if (inst) {
+    inst.atomcode_auth = auth;
+  }
 }
 
 function onLoomyUpdated(instanceId: number, auth: LoomyAuthView): void {
@@ -2794,6 +2820,14 @@ onUnmounted(() => {
         @updated="(auth) => onAutoClawUpdated(inst.id, auth)"
       />
 
+      <AtomCodeAccountPool
+        v-if="isAtomCodeInstance(inst)"
+        :instance-id="inst.id"
+        :instance-name="inst.name"
+        :auth="inst.atomcode_auth"
+        @updated="(auth) => onAtomCodeUpdated(inst.id, auth)"
+      />
+
       <div v-if="isMiniMaxCodeInstance(inst)" class="quota-box">
         <div class="row space-between">
           <span class="quota-title">
@@ -3619,6 +3653,7 @@ onUnmounted(() => {
               !isWorkBuddyPreset &&
               !isTraePreset &&
               !isLoomyPreset &&
+              !isAtomCodePreset &&
               !isAutoClawPreset &&
               !isMiniMaxCodePreset
             "
@@ -3661,6 +3696,13 @@ onUnmounted(() => {
             <span class="field-caption">Loomy 账号池</span>
             <p class="field-hint">
               无需配置上游 API Key。保存后在接入点卡片上通过短信登录维护多个 Loomy 账号。
+            </p>
+          </div>
+          <div v-else-if="isAtomCodePreset" class="field">
+            <span class="field-caption">AtomCode 账号池</span>
+            <p class="field-hint">
+              无需配置上游 API Key。保存后在接入点卡片上通过 AtomGit 浏览器 OAuth 授权维护多个
+              AtomCode 账号。
             </p>
           </div>
           <div v-else-if="isAutoClawPreset" class="field">
@@ -3750,6 +3792,23 @@ onUnmounted(() => {
             <p class="field-hint">
               开启后，网关每天使用账号池中已配置网页会话 loomy_web_session
               的账号自动签到一次（Asia/Shanghai）。
+            </p>
+          </div>
+        </div>
+
+        <div v-if="isAtomCodePreset" class="checkbox-card">
+          <input
+            id="instance-atomcode-auto-checkin"
+            v-model="editing.atomCodeAutoCheckin"
+            type="checkbox"
+          />
+          <div class="stack mm-auto-checkin-content">
+            <label for="instance-atomcode-auto-checkin" class="mm-auto-checkin-label">
+              每日自动领取套餐
+            </label>
+            <p class="field-hint">
+              开启后，网关每天按 Max → Pro → Lite 级联为账号池中的 AtomCode 账号幂等领取/续期
+              CodingPlan（Asia/Shanghai）。
             </p>
           </div>
         </div>
@@ -3925,6 +3984,7 @@ onUnmounted(() => {
                     (!isWorkBuddyPreset &&
                       !isTraePreset &&
                       !isLoomyPreset &&
+                      !isAtomCodePreset &&
                       !isAutoClawPreset &&
                       editing.id === null &&
                       !editing.apiKey.trim())
@@ -3950,6 +4010,7 @@ onUnmounted(() => {
                   !isWorkBuddyPreset &&
                   !isTraePreset &&
                   !isLoomyPreset &&
+                  !isAtomCodePreset &&
                   !isAutoClawPreset
                 "
                 class="field-hint"
@@ -3967,6 +4028,12 @@ onUnmounted(() => {
               </span>
               <span v-else-if="isLoomyPreset && editing.id !== null" class="field-hint">
                 使用已登录的 Loomy 账号会话拉取上游模型
+              </span>
+              <span v-else-if="isAtomCodePreset && editing.id === null" class="field-hint">
+                保存接入点并登录 AtomCode 账号后可拉取上游模型
+              </span>
+              <span v-else-if="isAtomCodePreset && editing.id !== null" class="field-hint">
+                使用 AtomCode 账号池令牌拉取上游模型
               </span>
               <span v-else-if="isAutoClawPreset && editing.id === null" class="field-hint">
                 保存接入点并登录 AutoClaw 账号后可拉取上游模型

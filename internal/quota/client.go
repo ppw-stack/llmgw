@@ -19,6 +19,8 @@ const (
 	KindTrae = "trae"
 	// KindLoomy identifies quota requests for the Loomy (讯飞) endpoint.
 	KindLoomy = "loomy"
+	// KindAtomCode identifies quota requests for the AtomCode (AtomGit) endpoint.
+	KindAtomCode = "atomcode"
 	// KindAutoClawCN identifies quota requests for the AutoClaw CN endpoint.
 	KindAutoClawCN = "autoclaw-cn"
 )
@@ -69,6 +71,8 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 		return c.fetchTrae(ctx, spec.URL, apiKey)
 	case KindLoomy:
 		return c.fetchLoomy(ctx, apiKey)
+	case KindAtomCode:
+		return c.fetchAtomCode(ctx, spec.URL, apiKey)
 	case KindAutoClawCN:
 		return c.fetchAutoClawCN(ctx, apiKey)
 	default:

@@ -238,8 +238,8 @@ func TestWorkBuddyPreset(t *testing.T) {
 		t.Fatalf("workbuddy preset headers were mutated: %q", again.Headers["User-Agent"])
 	}
 	// Other presets stay untouched until opted in explicitly. WorkBuddy,
-	// MiniMax Code, Loomy, and AutoClaw CN are the ones that pin fixed headers.
-	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true, "loomy": true, "autoclaw-cn": true}
+	// MiniMax Code, Loomy, AtomCode, and AutoClaw CN are the ones that pin fixed headers.
+	optedIn := map[string]bool{"workbuddy": true, "minimax-code": true, "loomy": true, "atomcode": true, "autoclaw-cn": true}
 	for _, other := range All() {
 		if optedIn[other.ID] {
 			continue

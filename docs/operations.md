@@ -413,6 +413,28 @@ GROUP BY model, ingress_protocol;
   `503`（`trae-cn pool has no active accounts`），需重新登录补充账号。
   上游 v5 协议变更时，v3 回退通道会承接流量，日志中可见 `v3 fallback` 记录。
 
+### AtomCode 端点运维
+
+`atomcode` 预设内置了 AtomCode 多账号池、OAuth 登录、请求签名与 CodingPlan
+套餐额度支持（实现位于 `internal/atomcode`）。运维要点如下：
+
+- **OAuth 登录流程**：在控制台接入点的 AtomCode 账号池发起登录，后端调用
+  `POST /admin/api/instances/{id}/atomcode/login` 启动 AtomGit OAuth 会话并
+  返回授权链接；用户在浏览器完成授权后，网关轮询完成换取 `access_token` 与
+  `refresh_token` 并加密写入 `instances.atomcode_auth_enc`（由 `master.key`
+  加密）。支持通过 `.../atomcode/login/cancel` 取消进行中的登录会话，或通过
+  `.../atomcode/refresh` 手动刷新令牌。
+- **账号池与代理**：支持多账号池管理（`.../atomcode/auth` 查看状态、
+  `.../atomcode/accounts/delete` 删除账号），并可为单个账号配置独立代理
+  （`.../atomcode/accounts/proxy`）。
+- **每日自动领取开关**：接入点开关 `atomcode_auto_checkin`（仅 `atomcode`
+  预设支持）。开启后，网关每日自动调用 CodingPlan `claim-v2` 接口领取额度，
+  并记录 `atomcode_last_checkin_date`；也可通过 `.../atomcode/checkin` 手动
+  触发领取。
+- **额度展示含义**：额度查询调用上游 `GET /coding-plan/status-v2`，按时间窗口
+  （`unit` 与 `span`）汇总多账号用量与限额，并计算平均使用百分比；单个账号
+  查询失败时仅记录告警，不阻塞其他正常账号的汇总结果。
+
 ## 8. 反向代理注意事项
 
 若前置 nginx，必须：

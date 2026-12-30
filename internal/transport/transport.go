@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/pw/llmgw/internal/alert"
+	"github.com/pw/llmgw/internal/atomcode"
 	"github.com/pw/llmgw/internal/autoclaw"
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/health"
@@ -1221,6 +1222,13 @@ func (f *Forwarder) sendAccountRequest(
 			payload = loomy.AdaptChatBody(payload)
 		}
 	}
+	if target.AtomCodeCompat {
+		var signErr error
+		payload, signErr = applyAtomCodeCompat(req, payload, cred, f.log)
+		if signErr != nil {
+			return nil, fmt.Errorf("sign atomcode request: %w", signErr)
+		}
+	}
 	if target.AutoClawCompat {
 		model := ""
 		if strings.HasSuffix(req.URL.Path, "/chat/completions") {
@@ -1288,6 +1296,73 @@ func rewriteAutoClawResponse(resp *http.Response, log *slog.Logger) *http.Respon
 	resp.Header.Del("Content-Length")
 	resp.Header.Del("Content-Encoding")
 	return resp
+}
+
+// applyAtomCodeCompat ensures streaming Chat Completions requests include
+// final usage, attaches the required AtomCode User-Agent and session id, and
+// signs the exact final bytes with atomcode-signing-v1.
+func applyAtomCodeCompat(req *http.Request, payload []byte, cred config.AccountCredential, log *slog.Logger) ([]byte, error) {
+	if strings.HasSuffix(req.URL.Path, "/chat/completions") && len(payload) > 0 {
+		var body map[string]any
+		if err := json.Unmarshal(payload, &body); err != nil {
+			if log != nil {
+				log.Warn("atomcode: failed to decode chat completion body for stream_options patch", "method", req.Method, "path", req.URL.Path, "err", err)
+			}
+		} else {
+			if stream, ok := body["stream"].(bool); ok && stream {
+				opts, hasOpts := body["stream_options"]
+				if !hasOpts {
+					if patched, pErr := sjson.SetBytes(payload, "stream_options", map[string]any{"include_usage": true}); pErr != nil {
+						if log != nil {
+							log.Warn("atomcode: failed to set stream_options", "method", req.Method, "path", req.URL.Path, "err", pErr)
+						}
+					} else {
+						payload = patched
+					}
+				} else if optsMap, ok := opts.(map[string]any); ok {
+					if _, hasInc := optsMap["include_usage"]; !hasInc {
+						if patched, pErr := sjson.SetBytes(payload, "stream_options.include_usage", true); pErr != nil {
+							if log != nil {
+								log.Warn("atomcode: failed to set stream_options.include_usage", "method", req.Method, "path", req.URL.Path, "err", pErr)
+							}
+						} else {
+							payload = patched
+						}
+					}
+				}
+			}
+		}
+	}
+	ver := atomcode.DefaultVersionSource().CurrentVersion()
+	if strings.TrimSpace(cred.Token) != "" && strings.TrimSpace(cred.UID) != "" {
+		signed, err := atomcode.SignRequest(atomcode.SignParams{
+			Method:        req.Method,
+			Path:          req.URL.Path,
+			Body:          payload,
+			OAuthToken:    cred.Token,
+			UserID:        cred.UID,
+			ClientVersion: ver,
+			MasterKeyHex:  atomcode.MasterKey(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range signed {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Authorization", "Bearer "+cred.Token)
+	}
+	req.Header.Set("User-Agent", atomcode.UserAgent(ver))
+	if req.Header.Get("x-atomcode-session-id") == "" {
+		sid := strings.TrimSpace(cred.DeviceID)
+		if sid == "" && cred.UID != "" {
+			sid = atomcode.StableSessionID(cred.UID)
+		}
+		if sid != "" {
+			req.Header.Set("x-atomcode-session-id", sid)
+		}
+	}
+	return payload, nil
 }
 
 // rewindBody replays a prefix that was already read from an upstream response

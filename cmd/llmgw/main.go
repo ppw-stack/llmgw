@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pw/llmgw/internal/alert"
+	"github.com/pw/llmgw/internal/atomcode"
 	"github.com/pw/llmgw/internal/auth"
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/router"
@@ -211,6 +212,8 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout.Value())
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	srv.Close()
+	atomcode.DefaultVersionSource().Close()
 	<-workBuddyDone
 	<-deviceTokensDone
 	notifier.Close()

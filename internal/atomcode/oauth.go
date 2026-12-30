@@ -179,7 +179,7 @@ func (c *Client) brokerRequest(ctx context.Context, method, path string, body an
 		return nil, fmt.Errorf("read oauth broker response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := extractUpstreamMessage(data, "")
+		msg := extractUpstreamMessage(ctx, method, req.URL.Path, data, "")
 		return nil, &HTTPError{
 			Status:  resp.StatusCode,
 			Message: msg,
@@ -297,13 +297,14 @@ func (c *Client) RefreshTokens(ctx context.Context, refreshToken string) (TokenR
 	}, nil
 }
 
-func extractUpstreamMessage(data []byte, token string) string {
+func extractUpstreamMessage(ctx context.Context, method, path string, data []byte, token string) string {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return ""
 	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
-		slog.Warn("atomcode: failed to decode upstream error body", "body_len", len(data), "err", err)
+		slog.WarnContext(ctx, "atomcode: failed to decode upstream error body",
+			"method", method, "path", path, "body_len", len(data), "err", err)
 		return ""
 	}
 	for _, key := range []string{"message", "error_description", "error", "code"} {

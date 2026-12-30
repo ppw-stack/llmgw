@@ -102,7 +102,7 @@ func (c *Client) codingPlanGet(ctx context.Context, path, token string) ([]byte,
 		return nil, fmt.Errorf("read coding plan response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := extractUpstreamMessage(data, token)
+		msg := extractUpstreamMessage(ctx, http.MethodGet, req.URL.Path, data, token)
 		return nil, &HTTPError{
 			Status:  resp.StatusCode,
 			Message: msg,
@@ -238,7 +238,7 @@ func (c *Client) ClaimCodingPlan(ctx context.Context, accessToken string) (Claim
 		okStatus := resp.StatusCode >= 200 && resp.StatusCode < 300
 		success, _ := body["success"].(bool)
 		duplicate, _ := body["duplicate"].(bool)
-		msg := extractUpstreamMessage(raw, accessToken)
+		msg := extractUpstreamMessage(ctx, http.MethodPost, req.URL.Path, raw, accessToken)
 		if msg == "" && !(okStatus && (success || duplicate)) {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}

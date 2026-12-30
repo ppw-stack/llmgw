@@ -234,6 +234,7 @@ func TestTestTraeInstanceClassifiesByStatus(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				// Put 401/403 digits in the body so the old substring check
 				// would have misclassified these non-auth statuses.

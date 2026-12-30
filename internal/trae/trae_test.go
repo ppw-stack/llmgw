@@ -469,6 +469,7 @@ func TestV5StreamErrorEventPropagated(t *testing.T) {
 }
 
 func TestFetchModelsReturnsStructuredHTTPError(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		status int
@@ -479,6 +480,7 @@ func TestFetchModelsReturnsStructuredHTTPError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(`{"message":"trae upstream error (HTTP ` + http.StatusText(tc.status) + `)"}`))

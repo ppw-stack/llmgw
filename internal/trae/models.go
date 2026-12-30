@@ -19,6 +19,8 @@ type HTTPError struct {
 	Op     string
 }
 
+// Error formats the HTTP error as "<Op> HTTP <Status>" when Op is set,
+// falling back to "trae HTTP <Status>" otherwise.
 func (e *HTTPError) Error() string {
 	if e.Op != "" {
 		return fmt.Sprintf("%s HTTP %d", e.Op, e.Status)

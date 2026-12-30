@@ -66,6 +66,9 @@ type instanceInput struct {
 	// LoomyAutoCheckin enables daily website check-in for a loomy preset
 	// instance. Nil keeps the stored value on update.
 	LoomyAutoCheckin *bool `json:"loomy_auto_checkin"`
+	// AtomCodeAutoCheckin enables daily CodingPlan check-in/re-claim for an
+	// atomcode preset instance. Nil keeps the stored value on update.
+	AtomCodeAutoCheckin *bool `json:"atomcode_auto_checkin"`
 }
 
 // magpieWebInput is the write form of the magpie management page
@@ -147,6 +150,12 @@ type instanceView struct {
 	Loomy *loomyAuthView `json:"loomy_auth,omitempty"`
 	// LoomyAutoCheckin reports whether daily Loomy website check-in is enabled.
 	LoomyAutoCheckin bool `json:"loomy_auto_checkin"`
+	// AtomCode is the multi-account pool state of an atomcode preset instance.
+	AtomCode *atomCodeAuthView `json:"atomcode_auth,omitempty"`
+	// AtomCodeAutoCheckin reports whether daily AtomCode check-in is enabled.
+	AtomCodeAutoCheckin bool `json:"atomcode_auto_checkin"`
+	// AtomCodeLastCheckinDate is the last settled AtomCode check-in day.
+	AtomCodeLastCheckinDate string `json:"atomcode_last_checkin_date,omitempty"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -288,6 +297,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminTrae(w, r, id, instanceID, rawID[idx+len("/trae/"):])
+		return
+	}
+	if idx := strings.Index(rawID, "/atomcode/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminAtomCode(w, r, id, instanceID, rawID[idx+len("/atomcode/"):])
 		return
 	}
 	instanceID, ok := parseID(rawID)
@@ -455,6 +473,10 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if pr.ID == "loomy" {
 		s.adminLoomyPresetModels(w, r, existing, pr)
+		return
+	}
+	if pr.ID == "atomcode" {
+		s.adminAtomCodePresetModels(w, r, existing, pr)
 		return
 	}
 	if isMiniMaxCodePreset(pr.ID) {
@@ -634,6 +656,8 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		TraeAutoCheckin:            rec.TraeAutoCheckin,
 		TraeLastCheckinDate:        miniMaxCodeCheckinDay(rec.TraeLastCheckinDate),
 		LoomyAutoCheckin:           rec.LoomyAutoCheckin,
+		AtomCodeAutoCheckin:        rec.AtomCodeAutoCheckin,
+		AtomCodeLastCheckinDate:    miniMaxCodeCheckinDay(rec.AtomCodeLastCheckinDate),
 		SessionHeader:              rec.SessionHeader,
 		FailoverStatuses:           append([]int{}, rec.FailoverStatuses...),
 		CreatedAt:                  rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
@@ -690,6 +714,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 	}
 	if rec.Preset == "loomy" {
 		view.Loomy = s.loomyAuthView(rec)
+	}
+	if rec.Preset == "atomcode" {
+		view.AtomCode = s.atomCodeAuthViewFor(rec)
 	}
 	if isMiniMaxCodePreset(rec.Preset) {
 		view.MiniMaxCode = s.miniMaxCodeAuthView(rec)
@@ -754,7 +781,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" && instance.Preset != "loomy" && !isMiniMaxCodePreset(instance.Preset) {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" && instance.Preset != "loomy" && instance.Preset != "atomcode" && !isMiniMaxCodePreset(instance.Preset) {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
@@ -793,6 +820,14 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 	if loomyAutoCheckin && instance.Preset != "loomy" {
 		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
+		return
+	}
+	atomCodeAutoCheckin := false
+	if in.AtomCodeAutoCheckin != nil {
+		atomCodeAutoCheckin = *in.AtomCodeAutoCheckin
+	}
+	if atomCodeAutoCheckin && instance.Preset != "atomcode" {
+		writeAdminError(w, http.StatusBadRequest, "atomcode_auto_checkin is only supported on atomcode preset instances")
 		return
 	}
 
@@ -858,6 +893,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
 		TraeAutoCheckin:          traeAutoCheckin,
 		LoomyAutoCheckin:         loomyAutoCheckin,
+		AtomCodeAutoCheckin:      atomCodeAutoCheckin,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -975,6 +1011,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
 		return
 	}
+	atomCodeAutoCheckin := existing.AtomCodeAutoCheckin
+	if in.AtomCodeAutoCheckin != nil {
+		atomCodeAutoCheckin = *in.AtomCodeAutoCheckin
+	}
+	if atomCodeAutoCheckin && instance.Preset != "atomcode" {
+		writeAdminError(w, http.StatusBadRequest, "atomcode_auto_checkin is only supported on atomcode preset instances")
+		return
+	}
 	// The quota credential is only replaced when the request carries one;
 	// an omitted field keeps the stored credential.
 	encryptedCredential := existing.EncryptedQuotaCredential
@@ -1080,6 +1124,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		TraeLastCheckinDate:           existing.TraeLastCheckinDate,
 		EncryptedLoomyAuth:            existing.EncryptedLoomyAuth,
 		LoomyAutoCheckin:              loomyAutoCheckin,
+		EncryptedAtomCodeAuth:         existing.EncryptedAtomCodeAuth,
+		AtomCodeAutoCheckin:           atomCodeAutoCheckin,
+		AtomCodeLastCheckinDate:       existing.AtomCodeLastCheckinDate,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -1145,6 +1192,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			TraeLastCheckinDate:           existing.TraeLastCheckinDate,
 			EncryptedLoomyAuth:            existing.EncryptedLoomyAuth,
 			LoomyAutoCheckin:              loomyAutoCheckin,
+			EncryptedAtomCodeAuth:         existing.EncryptedAtomCodeAuth,
+			AtomCodeAutoCheckin:           atomCodeAutoCheckin,
+			AtomCodeLastCheckinDate:       existing.AtomCodeLastCheckinDate,
 		},
 		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),

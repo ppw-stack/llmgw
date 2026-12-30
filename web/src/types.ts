@@ -313,6 +313,52 @@ export interface LoomyAuthView {
   accounts: LoomyAccountView[];
 }
 
+/** AtomCode 限流窗口快照 */
+export interface AtomCodeQuotaWindow {
+  name: string;
+  unit: string;
+  span_seconds: number;
+  used_pct: number;
+  amount?: number;
+  limit?: number;
+  resets_at?: string;
+  reset_secs?: number;
+}
+
+/** AtomCode 单账号套餐额度快照 */
+export interface AtomCodeQuotaSnapshot {
+  plan?: string;
+  expires_at?: string;
+  windows?: AtomCodeQuotaWindow[];
+  updated_at?: number;
+}
+
+/** AtomCode 账号池中的单个账号（脱敏视图） */
+export interface AtomCodeAccountView {
+  uid: string;
+  email?: string;
+  name?: string;
+  account_id?: string;
+  source?: string;
+  status: string;
+  expires_at?: number;
+  proxy_url?: string;
+  last_error?: string;
+  last_checkin_date?: string;
+  last_checkin_status?: string;
+  last_checkin_message?: string;
+  quota?: AtomCodeQuotaSnapshot;
+}
+
+/** atomcode 预设接入点的多账号池状态 */
+export interface AtomCodeAuthView {
+  status: string;
+  login_url?: string;
+  login_state?: string;
+  error?: string;
+  accounts: AtomCodeAccountView[];
+}
+
 export interface Instance {
   id: number;
   name: string;
@@ -360,6 +406,12 @@ export interface Instance {
   loomy_auth?: LoomyAuthView;
   /** loomy 预设接入点是否开启每日自动签到 */
   loomy_auto_checkin: boolean;
+  /** atomcode 预设接入点的多账号池状态 */
+  atomcode_auth?: AtomCodeAuthView;
+  /** atomcode 预设接入点是否开启每日自动领取/签到 */
+  atomcode_auto_checkin: boolean;
+  /** atomcode 最近一次签到或结算的日期（Asia/Shanghai） */
+  atomcode_last_checkin_date?: string;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -416,6 +468,8 @@ export interface InstancePayload {
   trae_auto_checkin?: boolean;
   /** loomy 预设接入点是否开启每日自动签到 */
   loomy_auto_checkin?: boolean;
+  /** atomcode 预设接入点是否开启每日自动领取/签到 */
+  atomcode_auto_checkin?: boolean;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;

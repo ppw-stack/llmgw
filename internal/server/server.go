@@ -92,6 +92,7 @@ type Server struct {
 	magpieWeb    *magpieWebCache
 	workbuddy    *workBuddyManager
 	loomy        *loomyManager
+	atomCode     *atomCodeManager
 	miniMaxCode  *miniMaxCodeManager
 	deviceTokens *workbuddy.DeviceTokenManager
 	trae         *traeManager
@@ -107,6 +108,11 @@ type Server struct {
 	// server. Production leaves both nil.
 	loomyHTTP       *http.Client
 	loomyResolveURL func(string) string
+	// atomCodeHTTP, atomCodePlatformURL, and atomCodeCodingPlanURL let tests
+	// point AtomCode APIs at a local server. Production leaves them nil/empty.
+	atomCodeHTTP          *http.Client
+	atomCodePlatformURL   string
+	atomCodeCodingPlanURL string
 }
 
 func New(o Options) (*Server, error) {
@@ -159,6 +165,7 @@ func New(o Options) (*Server, error) {
 		magpieWeb:      newMagpieWebCache(),
 		workbuddy:      newWorkBuddyManager(),
 		loomy:          newLoomyManager(),
+		atomCode:       newAtomCodeManager(),
 		miniMaxCode:    newMiniMaxCodeManager(),
 		deviceTokens:   workbuddy.NewDeviceTokenManager(o.DataDir, o.Log),
 		trae:           newTraeManager(),

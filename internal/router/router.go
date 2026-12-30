@@ -81,6 +81,8 @@ type Target struct {
 	// LoomyCompat enables Loomy gateway compatibility (dual auth headers,
 	// charset=utf-8, X-Loomy-* headers, body/response adaptation).
 	LoomyCompat bool
+	// AtomCodeCompat enables AtomCode (AtomGit CodingPlan) signing and headers.
+	AtomCodeCompat bool
 }
 
 // ModelInfo is one model visible on a protocol endpoint together with the
@@ -264,6 +266,7 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 					ConversationHeaders: inst.ConversationHeaders,
 					DeviceTokenHeaders:  inst.DeviceTokenHeaders,
 					LoomyCompat:         inst.LoomyCompat,
+					AtomCodeCompat:      inst.AtomCodeCompat,
 				})
 				if models[ingressProto] == nil {
 					models[ingressProto] = map[string]struct{}{}

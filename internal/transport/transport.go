@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/pw/llmgw/internal/alert"
+	"github.com/pw/llmgw/internal/atomcode"
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/health"
 	"github.com/pw/llmgw/internal/ingress"
@@ -1220,6 +1221,13 @@ func (f *Forwarder) sendAccountRequest(
 			payload = loomy.AdaptChatBody(payload)
 		}
 	}
+	if target.AtomCodeCompat {
+		var signErr error
+		payload, signErr = applyAtomCodeCompat(req, payload, cred)
+		if signErr != nil {
+			return nil, fmt.Errorf("sign atomcode request: %w", signErr)
+		}
+	}
 	sentBytes := len(payload)
 	req.Body = io.NopCloser(bytes.NewReader(payload))
 	req.ContentLength = int64(sentBytes)
@@ -1231,6 +1239,61 @@ func (f *Forwarder) sendAccountRequest(
 		return resp, err
 	}
 	return rewriteLoomyResponse(resp, sentBytes, f.log), nil
+}
+
+// applyAtomCodeCompat ensures streaming Chat Completions requests include
+// final usage, attaches the required AtomCode User-Agent and session id, and
+// signs the exact final bytes with atomcode-signing-v1.
+func applyAtomCodeCompat(req *http.Request, payload []byte, cred config.AccountCredential) ([]byte, error) {
+	if strings.HasSuffix(req.URL.Path, "/chat/completions") && len(payload) > 0 {
+		var body map[string]any
+		if err := json.Unmarshal(payload, &body); err == nil {
+			if stream, ok := body["stream"].(bool); ok && stream {
+				opts, hasOpts := body["stream_options"]
+				if !hasOpts {
+					if patched, pErr := sjson.SetBytes(payload, "stream_options", map[string]any{"include_usage": true}); pErr == nil {
+						payload = patched
+					}
+				} else if optsMap, ok := opts.(map[string]any); ok {
+					if _, hasInc := optsMap["include_usage"]; !hasInc {
+						if patched, pErr := sjson.SetBytes(payload, "stream_options.include_usage", true); pErr == nil {
+							payload = patched
+						}
+					}
+				}
+			}
+		}
+	}
+	ver := atomcode.DefaultVersionSource().CurrentVersion()
+	if strings.TrimSpace(cred.Token) != "" && strings.TrimSpace(cred.UID) != "" {
+		signed, err := atomcode.SignRequest(atomcode.SignParams{
+			Method:        req.Method,
+			Path:          req.URL.Path,
+			Body:          payload,
+			OAuthToken:    cred.Token,
+			UserID:        cred.UID,
+			ClientVersion: ver,
+			MasterKeyHex:  atomcode.MasterKey(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range signed {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Authorization", "Bearer "+cred.Token)
+	}
+	req.Header.Set("User-Agent", atomcode.UserAgent(ver))
+	if req.Header.Get("x-atomcode-session-id") == "" {
+		sid := strings.TrimSpace(cred.DeviceID)
+		if sid == "" && cred.UID != "" {
+			sid = atomcode.StableSessionID(cred.UID)
+		}
+		if sid != "" {
+			req.Header.Set("x-atomcode-session-id", sid)
+		}
+	}
+	return payload, nil
 }
 
 // rewindBody replays a prefix that was already read from an upstream response

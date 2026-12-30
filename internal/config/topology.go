@@ -329,7 +329,7 @@ func PresetModels(id string) ([]string, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown preset %q", id)
 	}
-	if pr.DynamicModels {
+	if pr.DynamicModels || len(pr.Models) == 0 {
 		return []string{}, nil
 	}
 	parsed, err := ParseModels(pr.Models)
@@ -836,7 +836,7 @@ func ExpandProvider(p Provider) (Instance, []Model, error) {
 
 	models := p.Models
 	if len(models) == 0 {
-		if inst.Preset == "" || presetDef.DynamicModels {
+		if inst.Preset == "" || presetDef.DynamicModels || len(presetDef.Models) == 0 {
 			return Instance{}, nil, fmt.Errorf("provider %q: models are required", inst.Name)
 		}
 		parsed, err := ParseModels(presetDef.Models)

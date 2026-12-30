@@ -412,7 +412,7 @@ func parseV5EventData(ev sseEvent) (text, reasoning, contextID, finish, errMsg s
 			finish = "stop"
 		}
 	case "error":
-		errMsg = firstString(m, "message", "error")
+		errMsg = extractV5StreamError(m, ev.Data)
 		if errMsg == "" {
 			errMsg = "trae v5 stream error"
 		}
@@ -423,6 +423,53 @@ func parseV5EventData(ev sseEvent) (text, reasoning, contextID, finish, errMsg s
 		}
 	}
 	return
+}
+
+func extractV5StreamError(m map[string]any, raw string) string {
+	code := firstScalarString(m, "code", "err_code", "error_code")
+	msg := firstString(m, "message", "error", "msg", "err_msg", "error_message", "detail", "reason")
+	if msg == "" {
+		if nested, ok := m["error"].(map[string]any); ok {
+			if code == "" {
+				code = firstScalarString(nested, "code", "err_code", "error_code", "type")
+			}
+			msg = firstString(nested, "message", "msg", "err_msg", "error_message", "detail", "reason")
+		}
+	}
+	switch {
+	case code != "" && msg != "":
+		return code + ": " + msg
+	case msg != "":
+		return msg
+	case code != "":
+		return "trae v5 stream error (" + code + ")"
+	}
+	summary := strings.TrimSpace(raw)
+	if summary == "" {
+		return ""
+	}
+	if len(summary) > 240 {
+		summary = summary[:240] + "…"
+	}
+	return "trae v5 stream error: " + summary
+}
+
+func firstScalarString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch t := v.(type) {
+		case string:
+			if s := strings.TrimSpace(t); s != "" {
+				return s
+			}
+		case float64, int, int64:
+			return fmt.Sprint(t)
+		}
+	}
+	return ""
 }
 
 func firstRawString(m map[string]any, keys ...string) string {

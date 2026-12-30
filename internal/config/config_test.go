@@ -173,6 +173,7 @@ providers:
   - name: minimax
     preset: minimax-code
     api_key: "${LLMGW_TEST_MINIMAX_KEY}"
+    models: [MiniMax-M4]
 `
 	t.Setenv("LLMGW_TEST_MINIMAX_KEY", "sk-cp-test")
 	cfg, err := Load(writeConfig(t, body))

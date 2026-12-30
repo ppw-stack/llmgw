@@ -502,3 +502,57 @@ func TestFetchModelsReturnsStructuredHTTPError(t *testing.T) {
 		})
 	}
 }
+
+func TestV5StreamErrorExtractsFallbackFieldsAndRawSummary(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "nested error object with code and message",
+			data: `{"error":{"code":10042,"message":"model quota exceeded"}}`,
+			want: "10042: model quota exceeded",
+		},
+		{
+			name: "alt fields msg and code",
+			data: `{"code":"MODEL_DISABLED","msg":"glm-5.4 is disabled"}`,
+			want: "MODEL_DISABLED: glm-5.4 is disabled",
+		},
+		{
+			name: "unknown fields preserve raw summary",
+			data: `{"foo":"bar","status":99}`,
+			want: `trae v5 stream error: {"foo":"bar","status":99}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stream := "event: error\ndata: " + tc.data + "\n\n"
+			resp, err := collectV5ToOpenAI(strings.NewReader(stream), "glm-5.4")
+			if err != nil {
+				t.Fatalf("collectV5ToOpenAI: %v", err)
+			}
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read response body: %v", err)
+			}
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502: %s", resp.StatusCode, raw)
+			}
+			var body struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatalf("unmarshal error response %s: %v", raw, err)
+			}
+			if body.Error.Message != tc.want {
+				t.Fatalf("error.message = %q, want %q", body.Error.Message, tc.want)
+			}
+		})
+	}
+}

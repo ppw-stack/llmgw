@@ -823,8 +823,8 @@ func TestWorkBuddyPresetModelsUsesAccountToken(t *testing.T) {
 	if len(view.Models) != 2 || view.Models[0].ID != "hy4.1-flash" || view.Models[1].ID != "glm-5.3-flash" {
 		t.Fatalf("preset models = %+v", view.Models)
 	}
-	if len(view.Suggested) == 0 {
-		t.Fatal("preset suggestions are missing")
+	if len(view.Suggested) != 0 {
+		t.Fatalf("preset suggestions = %v, want empty", view.Suggested)
 	}
 
 	// Without a saved instance the endpoint falls back to the preset suggestion

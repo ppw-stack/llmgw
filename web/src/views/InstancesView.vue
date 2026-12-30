@@ -118,6 +118,8 @@ const mmChecking = ref<Record<number, boolean>>({});
 /** Trae CN 手动签到与登录轮询状态：按接入点 id 索引。 */
 const traeChecking = ref<Record<number, boolean>>({});
 const traeLoggingIn = ref<Record<number, boolean>>({});
+const traeCallbackURLs = ref<Record<number, string>>({});
+const traeSubmittingCallback = ref<Record<number, boolean>>({});
 const traePollTimers = new Map<number, number>();
 /** MiniMax Code OAuth 登录操作进行中：按接入点 id 索引。 */
 const mmAuthBusy = ref<Record<number, boolean>>({});
@@ -1249,6 +1251,27 @@ async function loginTrae(inst: Instance) {
     error.value = errorMessage(e);
   } finally {
     traeLoggingIn.value[inst.id] = false;
+  }
+}
+
+async function submitTraeCallback(inst: Instance) {
+  const raw = (traeCallbackURLs.value[inst.id] ?? '').trim();
+  if (!raw) return;
+  error.value = '';
+  traeSubmittingCallback.value[inst.id] = true;
+  try {
+    await api<Instance['trae_auth']>(`/instances/${inst.id}/trae/callback`, {
+      method: 'POST',
+      body: JSON.stringify({ callback_url: raw }),
+    });
+    traeCallbackURLs.value[inst.id] = '';
+    stopTraePoll(inst.id);
+    showToast('Trae CN 账号已加入账号池');
+    await load();
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    traeSubmittingCallback.value[inst.id] = false;
   }
 }
 
@@ -2614,16 +2637,45 @@ onUnmounted(() => {
             {{ traeStatusLabel(inst.trae_auth?.status, inst.trae_auth?.accounts?.length) }}
           </span>
         </div>
-        <div v-if="inst.trae_auth?.status === 'pending'" class="field-hint">
-          请在浏览器中完成 Trae CN 授权；授权成功后会自动加入账号池。
-          <a
-            v-if="inst.trae_auth.auth_url"
-            :href="inst.trae_auth.auth_url"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            重新打开授权页面
-          </a>
+        <div v-if="inst.trae_auth?.status === 'pending'" class="stack" style="gap: 6px">
+          <div class="field-hint">
+            请在浏览器中完成 Trae CN
+            授权；若网关部署在远程/容器内导致无法自动回跳，请复制浏览器地址栏中的回调 URL
+            粘贴到下方完成登录。
+            <a
+              v-if="inst.trae_auth.auth_url"
+              :href="inst.trae_auth.auth_url"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              重新打开授权页面
+            </a>
+          </div>
+          <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+            <label :for="`trae-callback-${inst.id}`" class="field-hint" style="margin: 0">
+              回调 URL
+            </label>
+            <input
+              :id="`trae-callback-${inst.id}`"
+              v-model="traeCallbackURLs[inst.id]"
+              type="text"
+              placeholder="粘贴回调 URL（如 http://127.0.0.1:.../authorize?userJwt=...）"
+              style="flex: 1; min-width: 240px"
+              autocomplete="off"
+              @keyup.enter="submitTraeCallback(inst)"
+            />
+            <button
+              class="btn btn-sm btn-primary"
+              type="button"
+              :disabled="
+                Boolean(traeSubmittingCallback[inst.id]) ||
+                !(traeCallbackURLs[inst.id] ?? '').trim()
+              "
+              @click="submitTraeCallback(inst)"
+            >
+              {{ traeSubmittingCallback[inst.id] ? '提交中…' : '完成登录' }}
+            </button>
+          </div>
         </div>
         <div
           v-if="(inst.trae_auth?.accounts?.length ?? 0) > 0"

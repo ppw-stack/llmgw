@@ -37,6 +37,7 @@ type traeAuthView struct {
 
 type traePendingLogin struct {
 	instanceID int64
+	device     trae.Device
 	authURL    string
 	expiresAt  int64
 	server     *http.Server
@@ -119,6 +120,16 @@ func (m *traeManager) getPending(instanceID int64) (authURL string, expiresAt in
 		return "", 0, false
 	}
 	return p.authURL, p.expiresAt, true
+}
+
+func (m *traeManager) pendingFor(instanceID int64) (*traePendingLogin, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, exists := m.pending[instanceID]
+	if !exists || time.Now().Unix() >= p.expiresAt {
+		return nil, false
+	}
+	return p, true
 }
 
 func (m *traeManager) setPending(instanceID int64, p *traePendingLogin) {
@@ -281,6 +292,12 @@ func (s *Server) adminTrae(w http.ResponseWriter, r *http.Request, id *adminIden
 			return
 		}
 		s.startTraeLogin(w, r, id, *rec)
+	case "callback":
+		if r.Method != http.MethodPost {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.submitTraeCallback(w, r, id, *rec)
 	case "refresh":
 		if r.Method != http.MethodPost {
 			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -308,6 +325,88 @@ func (s *Server) adminTrae(w http.ResponseWriter, r *http.Request, id *adminIden
 	default:
 		writeAdminError(w, http.StatusNotFound, "unknown trae action")
 	}
+}
+
+func (s *Server) completeTraeLogin(rec store.InstanceRecord, dev trae.Device, q url.Values) (trae.AuthState, string, error) {
+	auth, err := trae.ParseCallbackParams(q, dev)
+	if err != nil {
+		return trae.AuthState{}, "登录失败", err
+	}
+	if auth.RefreshToken != "" {
+		exCtx, exCancel, exErr := s.traeContext(context.Background(), rec, 20*time.Second)
+		if exErr == nil {
+			renewed, renewErr := s.traeClientFor(rec).Renew(exCtx, auth)
+			exCancel()
+			if renewErr == nil {
+				auth = renewed
+			} else if auth.AccessToken == "" {
+				return trae.AuthState{}, "换取登录令牌失败", fmt.Errorf("exchange token: %w", renewErr)
+			}
+		}
+	}
+	cur, err := s.store.GetInstanceRecord(rec.ID)
+	if err != nil {
+		return trae.AuthState{}, "实例不存在", fmt.Errorf("get instance record: %w", err)
+	}
+	poolLock := s.trae.instanceLock(rec.ID)
+	poolLock.Lock()
+	pool, err := s.loadTraePool(*cur)
+	if err != nil {
+		pool = trae.AccountPool{}
+	}
+	pool.Upsert(auth)
+	saveErr := s.saveTraePool(rec.ID, pool)
+	poolLock.Unlock()
+	if saveErr != nil {
+		return trae.AuthState{}, "保存账号失败", fmt.Errorf("save pool: %w", saveErr)
+	}
+	s.log.Info("Trae CN account added to pool",
+		"instance", rec.Name,
+		"uid", auth.UID,
+		"name", auth.Name,
+		"pool_size", len(pool.Accounts),
+	)
+	return auth, "", nil
+}
+
+type traeCallbackReq struct {
+	CallbackURL string `json:"callback_url"`
+}
+
+func (s *Server) submitTraeCallback(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord) {
+	var body traeCallbackReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	rawURL := strings.TrimSpace(body.CallbackURL)
+	if rawURL == "" {
+		writeAdminError(w, http.StatusBadRequest, "回调 URL 不能为空")
+		return
+	}
+	pending, ok := s.trae.pendingFor(rec.ID)
+	if !ok {
+		writeAdminError(w, http.StatusConflict, "当前没有待完成的登录会话，请先点击「添加账号」重新发起登录")
+		return
+	}
+	q, err := trae.ParseCallbackQuery(rawURL)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, fmt.Sprintf("回调 URL 解析失败：%v", err))
+		return
+	}
+	auth, msg, err := s.completeTraeLogin(rec, pending.device, q)
+	if err != nil {
+		s.log.Warn("Trae CN manual OAuth callback failed", "instance", rec.Name, "err", err)
+		writeAdminError(w, http.StatusBadRequest, fmt.Sprintf("%s：%v", msg, err))
+		return
+	}
+	s.trae.cancelPendingIf(rec.ID, pending)
+	s.audit(r, id.Username, "instance.trae_login_callback", rec.Name, auth.AccountKey())
+	cur, _ := s.store.GetInstanceRecord(rec.ID)
+	if cur == nil {
+		cur = &rec
+	}
+	writeJSON(w, http.StatusOK, s.traeAuthViewFor(*cur))
 }
 
 func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord) {
@@ -340,55 +439,13 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 	mux.HandleFunc("/authorize", func(cw http.ResponseWriter, cr *http.Request) {
 		cw.Header().Set("Content-Type", "text/html; charset=utf-8")
 		cw.Header().Set("Cache-Control", "no-store")
-		auth, err := trae.ParseCallbackParams(cr.URL.Query(), dev)
+		_, msg, err := s.completeTraeLogin(rec, dev, cr.URL.Query())
 		if err != nil {
 			s.log.Warn("Trae CN OAuth callback failed", "instance", rec.Name, "err", err)
-			_, _ = cw.Write([]byte("<html><body><h3>登录失败</h3><p>请返回控制台重试。</p></body></html>"))
+			_, _ = fmt.Fprintf(cw, "<html><body><h3>%s</h3><p>请返回控制台重试。</p></body></html>", msg)
 			doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
 			return
 		}
-		if auth.RefreshToken != "" {
-			exCtx, exCancel, exErr := s.traeContext(context.Background(), rec, 20*time.Second)
-			if exErr == nil {
-				renewed, renewErr := s.traeClientFor(rec).Renew(exCtx, auth)
-				exCancel()
-				if renewErr == nil {
-					auth = renewed
-				} else if auth.AccessToken == "" {
-					s.log.Warn("Trae CN OAuth token exchange failed", "instance", rec.Name, "err", renewErr)
-					_, _ = cw.Write([]byte("<html><body><h3>换取登录令牌失败</h3><p>请返回控制台重试。</p></body></html>"))
-					doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
-					return
-				}
-			}
-		}
-		cur, err := s.store.GetInstanceRecord(rec.ID)
-		if err != nil {
-			_, _ = cw.Write([]byte("<html><body><h3>实例不存在</h3><p>请返回控制台。</p></body></html>"))
-			doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
-			return
-		}
-		poolLock := s.trae.instanceLock(rec.ID)
-		poolLock.Lock()
-		pool, err := s.loadTraePool(*cur)
-		if err != nil {
-			pool = trae.AccountPool{}
-		}
-		pool.Upsert(auth)
-		saveErr := s.saveTraePool(rec.ID, pool)
-		poolLock.Unlock()
-		if saveErr != nil {
-			s.log.Warn("Trae CN save pool failed", "instance", rec.Name, "err", err)
-			_, _ = cw.Write([]byte("<html><body><h3>保存账号失败</h3><p>请返回控制台查看日志。</p></body></html>"))
-			doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
-			return
-		}
-		s.log.Info("Trae CN account added to pool",
-			"instance", rec.Name,
-			"uid", auth.UID,
-			"name", auth.Name,
-			"pool_size", len(pool.Accounts),
-		)
 		_, _ = cw.Write([]byte("<html><body><h3>Trae CN 登录成功</h3><p>账号已加入账号池，可以关闭此页面并返回控制台。</p></body></html>"))
 		doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
 	})
@@ -396,6 +453,7 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	pending = &traePendingLogin{
 		instanceID: rec.ID,
+		device:     dev,
 		authURL:    authURL,
 		expiresAt:  expiresAt,
 		server:     srv,

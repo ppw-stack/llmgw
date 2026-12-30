@@ -1,0 +1,96 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"github.com/pw/llmgw/internal/trae"
+)
+
+func TestTraeManualCallbackLogin(t *testing.T) {
+	t.Parallel()
+	authUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == trae.DeviceExchangePath || r.URL.Path == trae.CloudIDEExchangePath {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Result":{"Token":"exchanged-tok","RefreshToken":"rt-1","TokenExpireAt":1900000000,"UserID":"u-99","ScreenName":"TraeTester"}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer authUpstream.Close()
+
+	gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	srv.traeHTTP = authUpstream.Client()
+	site := trae.DefaultSite()
+	site.AuthHost = authUpstream.URL
+	srv.traeSite = &site
+
+	createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"trae-pool","preset":"trae-cn","models":["GLM-5.2"]}`)
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createResp.Body)
+		t.Fatalf("create trae instance failed: %d %s", createResp.StatusCode, body)
+	}
+	var created instanceView
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created instance: %v", err)
+	}
+
+	// Submitting callback before starting login must return 409.
+	conflictResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/trae/callback",
+		`{"callback_url":"http://127.0.0.1:43210/authorize?userJwt=%7B%7D"}`)
+	defer conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusConflict {
+		body, _ := io.ReadAll(conflictResp.Body)
+		t.Fatalf("expected 409 without pending login, got %d %s", conflictResp.StatusCode, body)
+	}
+
+	// Start login session.
+	loginResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/trae/login", `{}`)
+	defer loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(loginResp.Body)
+		t.Fatalf("start login failed: %d %s", loginResp.StatusCode, body)
+	}
+	var loginView traeAuthView
+	if err := json.NewDecoder(loginResp.Body).Decode(&loginView); err != nil {
+		t.Fatalf("decode login view: %v", err)
+	}
+	if loginView.Status != "pending" || loginView.AuthURL == "" {
+		t.Fatalf("unexpected login view: %+v", loginView)
+	}
+
+	// Submitting an invalid callback URL returns 400 and keeps pending state.
+	badCBResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/trae/callback",
+		`{"callback_url":"http://127.0.0.1:43210/authorize?foo=bar"}`)
+	defer badCBResp.Body.Close()
+	if badCBResp.StatusCode != http.StatusBadRequest {
+		body, _ := io.ReadAll(badCBResp.Body)
+		t.Fatalf("expected 400 for invalid callback url, got %d %s", badCBResp.StatusCode, body)
+	}
+
+	// Submit valid pasted callback URL.
+	q := url.Values{}
+	q.Set("userJwt", `{"Token":"initial-tok","RefreshToken":"rt-1","TokenExpireAt":1800000000}`)
+	q.Set("userInfo", `{"UserID":"u-99","ScreenName":"TraeTester"}`)
+	pastedURL := "http://127.0.0.1:43210/authorize?" + q.Encode()
+	payload, _ := json.Marshal(map[string]string{"callback_url": pastedURL})
+	cbResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/trae/callback", string(payload))
+	defer cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(cbResp.Body)
+		t.Fatalf("manual callback failed: %d %s", cbResp.StatusCode, body)
+	}
+	var view traeAuthView
+	if err := json.NewDecoder(cbResp.Body).Decode(&view); err != nil {
+		t.Fatalf("decode callback view: %v", err)
+	}
+	if view.Status != "signed_in" || len(view.Accounts) != 1 || view.Accounts[0].UID != "u-99" {
+		t.Fatalf("unexpected view after callback: %+v", view)
+	}
+}

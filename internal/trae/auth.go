@@ -254,6 +254,60 @@ func BuildAuthorizeURL(site Site, device Device, callbackURL, traceID string) st
 	return web + "/authorization?" + q.Encode()
 }
 
+// ParseCallbackQuery extracts OAuth callback query parameters from a pasted
+// callback URL (e.g. http://127.0.0.1:43210/authorize?userJwt=...), a leading
+// query string (?userJwt=...), or a bare query string.
+func ParseCallbackQuery(raw string) (url.Values, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return nil, errors.New("callback URL is empty")
+	}
+	if strings.HasPrefix(s, "?") {
+		q, err := url.ParseQuery(s[1:])
+		if err != nil {
+			return nil, fmt.Errorf("parse callback query: %w", err)
+		}
+		return q, nil
+	}
+	if parsed, err := url.Parse(s); err == nil {
+		if parsed.RawQuery != "" {
+			return parsed.Query(), nil
+		}
+		if parsed.Fragment != "" {
+			frag := parsed.Fragment
+			if idx := strings.IndexByte(frag, '?'); idx >= 0 {
+				frag = frag[idx+1:]
+			}
+			if strings.Contains(frag, "=") {
+				if q, qErr := url.ParseQuery(frag); qErr == nil && len(q) > 0 {
+					return q, nil
+				}
+			}
+		}
+	}
+	if strings.Contains(s, "=") && !strings.Contains(s, "://") {
+		q, err := url.ParseQuery(s)
+		if err != nil {
+			return nil, fmt.Errorf("parse callback query: %w", err)
+		}
+		return q, nil
+	}
+	return url.Values{}, nil
+}
+
+// ParseCallbackURL extracts a Trae CN AuthState from a pasted callback URL or
+// query string.
+func ParseCallbackURL(raw string, device Device) (AuthState, error) {
+	q, err := ParseCallbackQuery(raw)
+	if err != nil {
+		return AuthState{}, err
+	}
+	return ParseCallbackParams(q, device)
+}
+
 // ParseCallbackParams extracts a Trae CN AuthState from the loopback OAuth
 // callback query parameters.
 func ParseCallbackParams(q url.Values, device Device) (AuthState, error) {

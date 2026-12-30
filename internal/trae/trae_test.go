@@ -91,6 +91,22 @@ func TestAuthorizeURLAndCallback(t *testing.T) {
 	if auth.AccessToken != "tok-abc" || auth.RefreshToken != "rt-xyz" || auth.UID != "u-42" || auth.Name != "Tester" {
 		t.Fatalf("unexpected auth state: %+v", auth.PublicView())
 	}
+
+	rawCallback := "http://127.0.0.1:43210/authorize?" + q.Encode()
+	fromURL, err := ParseCallbackURL(`"`+rawCallback+`"`, dev)
+	if err != nil {
+		t.Fatalf("ParseCallbackURL(full): %v", err)
+	}
+	if fromURL.AccessToken != "tok-abc" || fromURL.UID != "u-42" {
+		t.Fatalf("unexpected auth state from full URL: %+v", fromURL.PublicView())
+	}
+	fromQuery, err := ParseCallbackURL("?"+q.Encode(), dev)
+	if err != nil {
+		t.Fatalf("ParseCallbackURL(query): %v", err)
+	}
+	if fromQuery.RefreshToken != "rt-xyz" {
+		t.Fatalf("unexpected refresh token from query: %+v", fromQuery.PublicView())
+	}
 }
 
 func TestSealAndOpenV5(t *testing.T) {

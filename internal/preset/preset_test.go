@@ -34,26 +34,16 @@ func TestCatalogIsConsistent(t *testing.T) {
 		if p.Models == nil {
 			t.Fatalf("preset %q: models must be an empty slice, not nil", p.ID)
 		}
-		if p.DynamicModels {
-			if len(p.Models) != 0 {
-				t.Fatalf("preset %q is dynamic but ships default models: %v", p.ID, p.Models)
-			}
-			continue
-		}
-		if len(p.Models) == 0 {
-			t.Fatalf("preset %q has no default models", p.ID)
+		if len(p.Models) != 0 {
+			t.Fatalf("preset %q must not ship default models: %v", p.ID, p.Models)
 		}
 	}
 }
 
 // TestMiniMaxCodePreset verifies the built-in MiniMax Code preset exposes the
-// expected endpoints, label, and default models.
+// expected endpoints, label, and empty default models.
 func TestMiniMaxCodePreset(t *testing.T) {
 	t.Parallel()
-	wantModels := []string{
-		"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",
-		"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "DeepSeek-Flash",
-	}
 	p, ok := Lookup("minimax-code")
 	if !ok {
 		t.Fatal("missing minimax-code preset")
@@ -85,17 +75,8 @@ func TestMiniMaxCodePreset(t *testing.T) {
 	if !p.StripClientHeaders {
 		t.Error("minimax-code must strip third-party client fingerprint headers")
 	}
-	for _, want := range wantModels {
-		found := false
-		for _, model := range p.Models {
-			if model == want {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("minimax-code preset is missing model %q", want)
-		}
+	if len(p.Models) != 0 {
+		t.Errorf("minimax-code preset must not ship default models: %v", p.Models)
 	}
 	// MiniMax Code reports its plan windows and credits through its own
 	// signed account API; the quota URL is the M Plan console host that
@@ -114,10 +95,10 @@ func TestLookupReturnsCopy(t *testing.T) {
 	if !ok {
 		t.Fatal("expected the minimax-code preset to exist")
 	}
-	p.Models[0] = "mutated"
+	p.Headers["User-Agent"] = "mutated"
 	again, _ := Lookup("minimax-code")
-	if again.Models[0] == "mutated" {
-		t.Fatal("Lookup must not expose the catalog's slice")
+	if again.Headers["User-Agent"] == "mutated" {
+		t.Fatal("Lookup must not expose the catalog's headers map")
 	}
 	if _, ok := Lookup("nope"); ok {
 		t.Fatal("unknown preset must not be found")
@@ -166,22 +147,8 @@ func TestWorkBuddyPreset(t *testing.T) {
 	if p.AnthropicBaseURL != "" {
 		t.Fatalf("workbuddy must not declare an anthropic base url: %q", p.AnthropicBaseURL)
 	}
-	for _, want := range []string{
-		"deepseek-v4.1-flash",
-		"glm-5.3-flash",
-		"hy4.1-flash",
-		"kimi-k3.1-pro",
-	} {
-		found := false
-		for _, model := range p.Models {
-			if model == want {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("workbuddy preset is missing model %q", want)
-		}
+	if len(p.Models) != 0 {
+		t.Errorf("workbuddy preset must not ship default models: %v", p.Models)
 	}
 	if got := p.ModelMultipliers["hy4.1-flash"]; got != "0.00" {
 		t.Errorf("hy4.1-flash multiplier = %q, want 0.00", got)

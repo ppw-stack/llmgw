@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -982,6 +983,167 @@ func TestRewriteLoomyResponseBoundedRead(t *testing.T) {
 		}
 		if !strings.Contains(string(got), "upstream_refusal") {
 			t.Fatalf("rewritten body = %q, want refusal error JSON", got)
+		}
+	})
+}
+
+func TestAlignWorkBuddyChatPayloadSanitizesSystemMessages(t *testing.T) {
+	trace := conversationTrace{
+		seed:      "seed-1",
+		convID:    "conv-1",
+		convReqID: "creq-1",
+		traceID:   "trace-1",
+	}
+
+	t.Run("string system removes billing line and neutralizes identity", func(t *testing.T) {
+		in := `{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":"x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli;\n\nYou are Claude Code, Anthropic's official CLI for Claude.\nFollow repository rules."},{"role":"user","content":"hi"}]}`
+		out := alignWorkBuddyChatPayload([]byte(in), "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 2 {
+			t.Fatalf("messages = %#v (%T), want slice of length 2", obj["messages"], obj["messages"])
+		}
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
+		}
+		sys, ok := m0["content"].(string)
+		if !ok {
+			t.Fatalf("messages[0].content is %T, want string", m0["content"])
+		}
+		if strings.Contains(sys, "x-anthropic-billing-header") {
+			t.Fatalf("billing header leaked: %q", sys)
+		}
+		if strings.Contains(sys, "Claude Code") {
+			t.Fatalf("Claude Code identity leaked: %q", sys)
+		}
+		if !strings.Contains(sys, "You are an AI coding assistant.") {
+			t.Fatalf("expected neutral identity, got %q", sys)
+		}
+		if !strings.Contains(sys, "Follow repository rules.") {
+			t.Fatalf("custom instruction lost: %q", sys)
+		}
+	})
+
+	t.Run("array developer message drops empty billing block and neutralizes text", func(t *testing.T) {
+		in := `{"model":"deepseek-v4.1-flash","messages":[{"role":"developer","content":[{"type":"text","text":"X-Anthropic-Billing-Header: cc_version=2.1.0;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"Keep this block."}]},{"role":"user","content":"hi"}]}`
+		out := alignWorkBuddyChatPayload([]byte(in), "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 2 {
+			t.Fatalf("messages = %#v (%T), want slice of length 2", obj["messages"], obj["messages"])
+		}
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
+		}
+		blocks, ok := m0["content"].([]any)
+		if !ok || len(blocks) != 2 {
+			t.Fatalf("messages[0].content = %#v (%T), want slice of length 2", m0["content"], m0["content"])
+		}
+		b0, ok := blocks[0].(map[string]any)
+		if !ok {
+			t.Fatalf("blocks[0] is %T, want map[string]any", blocks[0])
+		}
+		got0, ok := b0["text"].(string)
+		if !ok {
+			t.Fatalf("blocks[0].text is %T, want string", b0["text"])
+		}
+		if got0 != "You are an AI coding assistant." {
+			t.Fatalf("block[0] = %q, want neutral identity", got0)
+		}
+		b1, ok := blocks[1].(map[string]any)
+		if !ok {
+			t.Fatalf("blocks[1] is %T, want map[string]any", blocks[1])
+		}
+		got1, ok := b1["text"].(string)
+		if !ok {
+			t.Fatalf("blocks[1].text is %T, want string", b1["text"])
+		}
+		if got1 != "Keep this block." {
+			t.Fatalf("block[1] = %q, want preserved text", got1)
+		}
+	})
+
+	t.Run("system message containing only billing line is dropped", func(t *testing.T) {
+		in := `{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":"  x-anthropic-billing-header: cc_version=2.1.0;  "},{"role":"user","content":"hi"}]}`
+		out := alignWorkBuddyChatPayload([]byte(in), "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 1 {
+			t.Fatalf("messages = %#v (%T), want slice of length 1", obj["messages"], obj["messages"])
+		}
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
+		}
+		role, ok := m0["role"].(string)
+		if !ok {
+			t.Fatalf("messages[0].role is %T, want string", m0["role"])
+		}
+		if role != "user" {
+			t.Fatalf("remaining message role = %q, want user", role)
+		}
+		reqID, ok := m0["conversationRequestId"].(string)
+		if !ok {
+			t.Fatalf("messages[0].conversationRequestId is %T, want string", m0["conversationRequestId"])
+		}
+		if reqID != "creq-1" {
+			t.Fatalf("conversationRequestId = %q, want creq-1", reqID)
+		}
+	})
+
+	t.Run("user message containing quoted text is untouched", func(t *testing.T) {
+		quoted := "x-anthropic-billing-header: keep\nYou are Claude Code, Anthropic's official CLI for Claude."
+		inBytes, err := json.Marshal(map[string]any{
+			"model": "deepseek-v4.1-flash",
+			"messages": []any{
+				map[string]any{"role": "system", "content": "Be concise."},
+				map[string]any{"role": "user", "content": quoted},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal input: %v", err)
+		}
+		out := alignWorkBuddyChatPayload(inBytes, "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 2 {
+			t.Fatalf("messages = %#v (%T), want slice of length 2", obj["messages"], obj["messages"])
+		}
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
+		}
+		gotSys, ok := m0["content"].(string)
+		if !ok {
+			t.Fatalf("messages[0].content is %T, want string", m0["content"])
+		}
+		if gotSys != "Be concise." {
+			t.Fatalf("system message altered: %q", gotSys)
+		}
+		m1, ok := msgs[1].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[1] is %T, want map[string]any", msgs[1])
+		}
+		gotUser, ok := m1["content"].(string)
+		if !ok {
+			t.Fatalf("messages[1].content is %T, want string", m1["content"])
+		}
+		if gotUser != quoted {
+			t.Fatalf("user message altered: %q", gotUser)
 		}
 	})
 }

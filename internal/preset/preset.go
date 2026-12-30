@@ -184,11 +184,8 @@ var all = []Preset{
 			"accept-encoding":  "identity",
 			"x-api-key":        "sk-xxx",
 		},
-		Models: []string{
-			"MiniMax-M4", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3",
-			"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "DeepSeek-Flash",
-		},
-		Quota: &QuotaSpec{Kind: "minimax-code", URL: "https://www.minimaxi.com"},
+		Models: []string{},
+		Quota:  &QuotaSpec{Kind: "minimax-code", URL: "https://www.minimaxi.com"},
 	},
 	// Magpie is a self-hosted gateway that pools several subscriptions behind
 	// one OpenAI/Anthropic-compatible address. It is not a vendor with a fixed
@@ -233,15 +230,8 @@ var all = []Preset{
 		DefaultName:   "trae-cn",
 		DocsURL:       "https://www.trae.cn",
 		OpenAIBaseURL: "https://api5-normal.mchost.guru/api/agent/v5",
-		Models: []string{
-			"GLM-5.2",
-			"GLM-5",
-			"Kimi-K2.6",
-			"Qwen-3.7-Plus",
-			"DeepSeek-V4-Pro",
-			"DeepSeek-V4-Flash",
-		},
-		Quota: &QuotaSpec{Kind: "trae", URL: "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage"},
+		Models:        []string{},
+		Quota:         &QuotaSpec{Kind: "trae", URL: "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage"},
 	},
 	{
 		ID:                  "workbuddy",
@@ -280,12 +270,7 @@ var all = []Preset{
 			"X-Stainless-Runtime-Version": WorkBuddyNodeVersion,
 			"X-Stainless-Retry-Count":     "0",
 		},
-		Models: []string{
-			"deepseek-v4.1-flash",
-			"glm-5.3-flash",
-			"hy4.1-flash",
-			"kimi-k3.1-pro",
-		},
+		Models: []string{},
 		// Official WorkBuddy credits multipliers (from the product config).
 		ModelMultipliers: map[string]string{
 			"fast-model":           "0.15",
@@ -330,19 +315,8 @@ var all = []Preset{
 			"X-Loomy-Client": "loomy-desktop/2.0.2",
 			"X-Loomy-Kernel": "pi/1.4.0",
 		},
-		Models: []string{
-			"DeepSeek-V4.1-Flash",
-			"deepseek-v4-flash-0731",
-			"MiniMax-M3",
-			"Kimi-k2.6",
-			"qwen-3.8-max",
-			"GLM-5.3-Flash",
-			"qwen3.8-flash",
-			"spark-x",
-			"mimo-v2.5",
-			"auto",
-		},
-		Quota: &QuotaSpec{Kind: "loomy", URL: "https://loomyad.xunfei.cn"},
+		Models: []string{},
+		Quota:  &QuotaSpec{Kind: "loomy", URL: "https://loomyad.xunfei.cn"},
 	},
 	// AtomCode is AtomGit's CodingPlan LLM gateway. It speaks OpenAI-compatible
 	// Chat Completions on https://llm-api.atomgit.com/v1, authenticated by an
@@ -357,12 +331,8 @@ var all = []Preset{
 		NoResponses:        true,
 		StripClientHeaders: true,
 		AtomCodeCompat:     true,
-		Models: []string{
-			"glm5.3-flash",
-			"qwen3.8-27b",
-			"deepseek-flash",
-		},
-		Quota: &QuotaSpec{Kind: "atomcode", URL: "https://api.gitcode.com/api/v5"},
+		Models:             []string{},
+		Quota:              &QuotaSpec{Kind: "atomcode", URL: "https://api.gitcode.com/api/v5"},
 	},
 	// AutoClaw CN is Zhipu's domestic OpenClaw cloud coding agent. Chat
 	// requests go to the managed gateway (/autoclaw-proxy/proxy/autoclaw/chat/completions)
@@ -379,13 +349,8 @@ var all = []Preset{
 		NoResponses:        true,
 		StripClientHeaders: true,
 		AutoClawCompat:     true,
-		Models: []string{
-			"zai_auto",
-			"zai_auto-fast",
-			"zaicoding_glm-5.3",
-			"zai_glm-5.3-flash",
-		},
-		Quota: &QuotaSpec{Kind: "autoclaw-cn", URL: "https://autoglm-acceleration-api.zhipuai.cn"},
+		Models:             []string{},
+		Quota:              &QuotaSpec{Kind: "autoclaw-cn", URL: "https://autoglm-acceleration-api.zhipuai.cn"},
 	},
 }
 

@@ -217,3 +217,74 @@ func TestRefreshTraeOnceSkipsHealthyAndExpired(t *testing.T) {
 		t.Fatalf("expected 0 upstream refresh calls for healthy/expired/no-rt accounts, got %d", refreshCalls)
 	}
 }
+
+func TestTestTraeInstanceClassifiesByStatus(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		statusCode int
+		wantStatus string
+	}{
+		{"unauthorized", http.StatusUnauthorized, "auth_error"},
+		{"forbidden", http.StatusForbidden, "auth_error"},
+		{"non-auth-500-with-401-text", http.StatusInternalServerError, "error"},
+		{"non-auth-429-with-403-text", http.StatusTooManyRequests, "error"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Put 401/403 digits in the body so the old substring check
+				// would have misclassified these non-auth statuses.
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(`{"message":"trae upstream error (HTTP 401 403) latency=14031ms"}`))
+			}))
+			defer upstream.Close()
+
+			gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+			srv.traeHTTP = upstream.Client()
+			site := trae.DefaultSite()
+			site.AuthHost = upstream.URL
+			site.APIHost = upstream.URL
+			srv.traeSite = &site
+
+			createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+				`{"name":"trae-classify-`+tc.name+`","preset":"trae-cn","models":["GLM-5.2"]}`)
+			defer createResp.Body.Close()
+			if createResp.StatusCode != http.StatusCreated {
+				body, _ := io.ReadAll(createResp.Body)
+				t.Fatalf("create trae instance failed: %d %s", createResp.StatusCode, body)
+			}
+			var created instanceView
+			if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+				t.Fatalf("decode created instance: %v", err)
+			}
+
+			pool := trae.AccountPool{
+				Accounts: []trae.AuthState{
+					{
+						UID:         "acct-" + tc.name,
+						AccessToken: newTestToken(t),
+						Status:      "active",
+						ExpiresAt:   time.Now().Add(24 * time.Hour).Unix(),
+					},
+				},
+			}
+			if err := srv.saveTraePool(created.ID, pool); err != nil {
+				t.Fatalf("saveTraePool: %v", err)
+			}
+
+			resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/test", "")
+			defer resp.Body.Close()
+			var out instanceTestResponse
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				t.Fatalf("decode test response: %v", err)
+			}
+			if out.OK || len(out.Endpoints) != 1 || out.Endpoints[0].Status != tc.wantStatus {
+				t.Fatalf("test result = %+v, want endpoint status %q", out, tc.wantStatus)
+			}
+		})
+	}
+}

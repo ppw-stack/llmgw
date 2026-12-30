@@ -927,7 +927,10 @@ func (s *Server) testTraeInstance(r *http.Request, rec store.InstanceRecord) ins
 	models, err := s.traeClientFor(rec).FetchModels(ctx, auth)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
-		proxyURL, _ := netproxy.FromContext(ctx)
+		var proxyURL *url.URL
+		if u, viaProxy := netproxy.FromContext(ctx); viaProxy {
+			proxyURL = u
+		}
 		sanitized := netproxy.SanitizeError(err, proxyURL)
 		s.log.Warn("trae instance test fetch models failed",
 			"request_id", requestID(r),
@@ -936,7 +939,8 @@ func (s *Server) testTraeInstance(r *http.Request, rec store.InstanceRecord) ins
 			"instance_id", rec.ID,
 			"ctx_err", ctx.Err(),
 			"err", sanitized)
-		if strings.Contains(sanitized, "401") || strings.Contains(sanitized, "403") || strings.Contains(strings.ToLower(sanitized), "unauthorized") {
+		var httpErr *trae.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden) {
 			res.Status = "auth_error"
 			res.Message = "账号凭证已失效，请刷新或重新登录 Trae CN 账号"
 		} else {

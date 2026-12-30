@@ -843,7 +843,12 @@ func (s *Server) testAutoClawInstance(r *http.Request, rec store.InstanceRecord)
 	infos, err := s.newAutoClawClient().FetchModels(pCtx, chosen.AccessToken)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
-		proxyURL, _ := netproxy.FromContext(pCtx)
+		// FromContext returns (nil, false) when no explicit proxy is attached;
+		// the boolean is not an error, so there is nothing to log.
+		var proxyURL *url.URL
+		if u, viaProxy := netproxy.FromContext(pCtx); viaProxy {
+			proxyURL = u
+		}
 		sanitized := netproxy.SanitizeError(err, proxyURL)
 		s.log.Warn("autoclaw instance test fetch models failed",
 			"request_id", requestID(r),

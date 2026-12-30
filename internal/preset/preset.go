@@ -137,6 +137,11 @@ type Preset struct {
 	// token/Bearer auth headers, X-Loomy-* client identity headers, chat body
 	// adaptation, and business-code/body-cap response rewriting.
 	LoomyCompat bool `json:"-"`
+	// AtomCodeCompat enables AtomGit AtomCode (CodingPlan) compatibility:
+	// atomcode-signing-v1 per-request HMAC signing over the final bytes,
+	// auto-tracked User-Agent: atomcode/<ver>, x-atomcode-session-id, and
+	// stream_options.include_usage injection on streaming chat requests.
+	AtomCodeCompat bool `json:"-"`
 	// AutoClawCompat enables AutoClaw CN managed gateway compatibility:
 	// AutoClaw 2.1.0 headers (X-Authorization instead of Authorization),
 	// system prompt prefixing, harness identity unflagging, max_tokens
@@ -338,6 +343,26 @@ var all = []Preset{
 			"auto",
 		},
 		Quota: &QuotaSpec{Kind: "loomy", URL: "https://loomyad.xunfei.cn"},
+	},
+	// AtomCode is AtomGit's CodingPlan LLM gateway. It speaks OpenAI-compatible
+	// Chat Completions on https://llm-api.atomgit.com/v1, authenticated by an
+	// OAuth access token plus per-request atomcode-signing-v1 headers.
+	{
+		ID:                 "atomcode",
+		Family:             "atomcode",
+		FamilyName:         "AtomCode",
+		DefaultName:        "atomcode",
+		DocsURL:            "https://atomgit.com",
+		OpenAIBaseURL:      "https://llm-api.atomgit.com/v1",
+		NoResponses:        true,
+		StripClientHeaders: true,
+		AtomCodeCompat:     true,
+		Models: []string{
+			"glm5.3-flash",
+			"qwen3.8-27b",
+			"deepseek-flash",
+		},
+		Quota: &QuotaSpec{Kind: "atomcode", URL: "https://api.gitcode.com/api/v5"},
 	},
 	// AutoClaw CN is Zhipu's domestic OpenClaw cloud coding agent. Chat
 	// requests go to the managed gateway (/autoclaw-proxy/proxy/autoclaw/chat/completions)

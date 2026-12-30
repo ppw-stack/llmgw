@@ -81,6 +81,8 @@ type Target struct {
 	// LoomyCompat enables Loomy gateway compatibility (dual auth headers,
 	// charset=utf-8, X-Loomy-* headers, body/response adaptation).
 	LoomyCompat bool
+	// AtomCodeCompat enables AtomCode (AtomGit CodingPlan) signing and headers.
+	AtomCodeCompat bool
 	// AutoClawCompat enables AutoClaw CN managed gateway compatibility
 	// (X-Authorization, system prefix, unflag, max_tokens strip, 403 rewrite).
 	AutoClawCompat bool
@@ -267,6 +269,7 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 					ConversationHeaders: inst.ConversationHeaders,
 					DeviceTokenHeaders:  inst.DeviceTokenHeaders,
 					LoomyCompat:         inst.LoomyCompat,
+					AtomCodeCompat:      inst.AtomCodeCompat,
 					AutoClawCompat:      inst.AutoClawCompat,
 				})
 				if models[ingressProto] == nil {

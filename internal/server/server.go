@@ -92,6 +92,7 @@ type Server struct {
 	magpieWeb    *magpieWebCache
 	workbuddy    *workBuddyManager
 	loomy        *loomyManager
+	atomCode     *atomCodeManager
 	autoclaw     *autoClawManager
 	miniMaxCode  *miniMaxCodeManager
 	deviceTokens *workbuddy.DeviceTokenManager
@@ -108,6 +109,15 @@ type Server struct {
 	// server. Production leaves both nil.
 	loomyHTTP       *http.Client
 	loomyResolveURL func(string) string
+	// atomCodeHTTP, atomCodePlatformURL, and atomCodeCodingPlanURL let tests
+	// point AtomCode APIs at a local server. Production leaves them nil/empty.
+	atomCodeHTTP          *http.Client
+	atomCodePlatformURL   string
+	atomCodeCodingPlanURL string
+	// shutdownCtx is cancelled by Close to stop background server tasks such as
+	// in-flight AtomCode OAuth polling goroutines.
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 	// autoclawHTTP and autoclawResolveURL let tests point AutoClaw CN APIs
 	// at a local server. Production leaves both nil.
 	autoclawHTTP       *http.Client
@@ -143,6 +153,7 @@ func New(o Options) (*Server, error) {
 	if quotaService == nil {
 		quotaService = quota.NewService()
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
 		router:         o.Router,
 		forwarder:      o.Forwarder,
@@ -164,11 +175,14 @@ func New(o Options) (*Server, error) {
 		magpieWeb:      newMagpieWebCache(),
 		workbuddy:      newWorkBuddyManager(),
 		loomy:          newLoomyManager(),
+		atomCode:       newAtomCodeManager(),
 		autoclaw:       newAutoClawManager(),
 		miniMaxCode:    newMiniMaxCodeManager(),
 		deviceTokens:   workbuddy.NewDeviceTokenManager(o.DataDir, o.Log),
 		trae:           newTraeManager(),
 		alert:          o.Alert,
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
 	}
 	s.SetMetricsToken(o.MetricsToken)
 	// A nil AdminEnabled means the management surface stays open.
@@ -184,6 +198,13 @@ func New(o Options) (*Server, error) {
 	}
 	s.syncWorkBuddyDeviceTokens()
 	return s, nil
+}
+
+// Close cancels background tasks owned by Server (such as in-flight OAuth polling).
+func (s *Server) Close() {
+	if s.shutdownCancel != nil {
+		s.shutdownCancel()
+	}
 }
 
 // SetAdminEnabled opens or closes the management surface. The config watcher

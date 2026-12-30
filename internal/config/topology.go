@@ -238,6 +238,7 @@ type EffectiveInstance struct {
 	ConversationHeaders bool
 	DeviceTokenHeaders  bool
 	LoomyCompat         bool
+	AtomCodeCompat      bool
 	AutoClawCompat      bool
 }
 
@@ -682,6 +683,7 @@ func (c *Config) Effective() (Effective, error) {
 			eff.ConversationHeaders = pr.ConversationHeaders
 			eff.DeviceTokenHeaders = pr.DeviceTokenHeaders
 			eff.LoomyCompat = pr.LoomyCompat
+			eff.AtomCodeCompat = pr.AtomCodeCompat
 			eff.AutoClawCompat = pr.AutoClawCompat
 			if len(endpoints) == 0 {
 				// A preset instance that was not expanded yet still routes.

@@ -111,6 +111,14 @@ func (s *Server) quotaTargets() ([]quota.Target, error) {
 				target.Err = err.Error()
 			}
 			qcancel()
+		} else if rec.EncryptedAtomCodeAuth != "" {
+			plain, err := s.box.Decrypt(rec.EncryptedAtomCodeAuth)
+			if err != nil {
+				s.log.Error("decrypt atomcode auth", "instance_id", rec.ID, "instance", rec.Name, "err", err)
+				target.Err = "无法解密 AtomCode 账号池"
+			} else {
+				target.APIKey = plain
+			}
 		} else if rec.EncryptedKey != "" {
 			key, err := s.box.Decrypt(rec.EncryptedKey)
 			if err != nil {

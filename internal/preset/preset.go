@@ -137,6 +137,11 @@ type Preset struct {
 	// token/Bearer auth headers, X-Loomy-* client identity headers, chat body
 	// adaptation, and business-code/body-cap response rewriting.
 	LoomyCompat bool `json:"-"`
+	// AutoClawCompat enables AutoClaw CN managed gateway compatibility:
+	// AutoClaw 2.1.0 headers (X-Authorization instead of Authorization),
+	// system prompt prefixing, harness identity unflagging, max_tokens
+	// removal, and 403 810000/410004 response rewriting.
+	AutoClawCompat bool `json:"-"`
 }
 
 var all = []Preset{
@@ -333,6 +338,29 @@ var all = []Preset{
 			"auto",
 		},
 		Quota: &QuotaSpec{Kind: "loomy", URL: "https://loomyad.xunfei.cn"},
+	},
+	// AutoClaw CN is Zhipu's domestic OpenClaw cloud coding agent. Chat
+	// requests go to the managed gateway (/autoclaw-proxy/proxy/autoclaw/chat/completions)
+	// using X-Authorization: Bearer <access_token> and require AutoClaw's
+	// official system prefix and stripped harness identity strings.
+	{
+		ID:                 "autoclaw-cn",
+		Family:             "autoclaw",
+		FamilyName:         "AutoClaw",
+		VariantName:        "国内",
+		DefaultName:        "autoclaw-cn",
+		DocsURL:            "https://autoglm.zhipuai.cn",
+		OpenAIBaseURL:      "https://autoglm-acceleration-api.zhipuai.cn/autoclaw-proxy/proxy/autoclaw",
+		NoResponses:        true,
+		StripClientHeaders: true,
+		AutoClawCompat:     true,
+		Models: []string{
+			"zai_auto",
+			"zai_auto-fast",
+			"zaicoding_glm-5.3",
+			"zai_glm-5.3-flash",
+		},
+		Quota: &QuotaSpec{Kind: "autoclaw-cn", URL: "https://autoglm-acceleration-api.zhipuai.cn"},
 	},
 }
 

@@ -4,6 +4,7 @@ import { api, formatMs, formatTime } from '../api';
 import AppIcon from '../components/AppIcon.vue';
 import BaseModal from '../components/BaseModal.vue';
 import CopyButton from '../components/CopyButton.vue';
+import AutoClawAccountPool from '../components/AutoClawAccountPool.vue';
 import LoomyAccountPool from '../components/LoomyAccountPool.vue';
 import type {
   EndpointTestStatus,
@@ -13,6 +14,7 @@ import type {
   InstancePreset,
   InstanceTestPayload,
   InstanceTestResponse,
+  AutoClawAuthView,
   LoomyAuthView,
   MiniMaxCodeAuthView,
   Model,
@@ -89,6 +91,8 @@ interface InstanceForm {
   traeAutoCheckin: boolean;
   /** Loomy 每日自动签到 */
   loomyAutoCheckin: boolean;
+  /** AutoClaw CN 每日自动签到 */
+  autoClawAutoCheckin: boolean;
   maxFails: string;
   cooldownSecs: string;
   timeoutSecs: string;
@@ -321,6 +325,8 @@ const isTraePreset = computed<boolean>(() => selectedPreset.value?.id === 'trae-
 
 /** 该预设是 Loomy：API Key 可留空，创建后在卡片上通过短信登录维护账号池。 */
 const isLoomyPreset = computed<boolean>(() => selectedPreset.value?.id === 'loomy');
+/** 该预设是 AutoClaw 国内：API Key 可留空，创建后在卡片上通过短信或粘贴 Token 维护账号池。 */
+const isAutoClawPreset = computed<boolean>(() => selectedPreset.value?.id === 'autoclaw-cn');
 
 /** 内置模式下只读展示的端点：优先取预设自带的地址。 */
 const builtinEndpoints = computed<InstanceEndpoint[]>(() => {
@@ -464,6 +470,7 @@ function newForm(): InstanceForm {
     miniMaxCodeAutoCheckin: false,
     traeAutoCheckin: false,
     loomyAutoCheckin: false,
+    autoClawAutoCheckin: false,
     maxFails: '3',
     cooldownSecs: '30',
     timeoutSecs: '0',
@@ -606,7 +613,8 @@ async function queryCandidates() {
     !apiKey &&
     !isWorkBuddyPreset.value &&
     !isTraePreset.value &&
-    !isLoomyPreset.value
+    !isLoomyPreset.value &&
+    !isAutoClawPreset.value
   ) {
     candidatesError.value = '请先填写上游 API Key';
     return;
@@ -848,6 +856,7 @@ function openEdit(inst: Instance) {
     miniMaxCodeAutoCheckin: inst.minimax_code_auto_checkin,
     traeAutoCheckin: inst.trae_auto_checkin,
     loomyAutoCheckin: inst.loomy_auto_checkin,
+    autoClawAutoCheckin: inst.autoclaw_auto_checkin,
     maxFails: String(inst.max_fails),
     cooldownSecs: String(inst.cooldown_secs),
     timeoutSecs: String(inst.timeout_secs),
@@ -997,6 +1006,7 @@ async function save() {
     !isWorkBuddyPreset.value &&
     !isTraePreset.value &&
     !isLoomyPreset.value &&
+    !isAutoClawPreset.value &&
     !isMiniMaxCodePreset.value
   ) {
     error.value = '请填写上游 API Key';
@@ -1047,6 +1057,7 @@ async function save() {
     !isWorkBuddyPreset.value &&
     !isTraePreset.value &&
     !isLoomyPreset.value &&
+    !isAutoClawPreset.value &&
     !isMiniMaxCodePreset.value &&
     (f.id === null || f.apiKey.trim())
   ) {
@@ -1064,6 +1075,9 @@ async function save() {
   }
   if (isLoomyPreset.value) {
     payload.loomy_auto_checkin = f.loomyAutoCheckin;
+  }
+  if (isAutoClawPreset.value) {
+    payload.autoclaw_auto_checkin = f.autoClawAutoCheckin;
   }
 
   payload.max_fails = maxFails;
@@ -1163,6 +1177,17 @@ function onLoomyUpdated(instanceId: number, auth: LoomyAuthView): void {
   const inst = instances.value.find((item) => item.id === instanceId);
   if (inst) {
     inst.loomy_auth = auth;
+  }
+}
+
+function isAutoClawInstance(inst: Instance): boolean {
+  return inst.preset === 'autoclaw-cn';
+}
+
+function onAutoClawUpdated(instanceId: number, auth: AutoClawAuthView): void {
+  const inst = instances.value.find((item) => item.id === instanceId);
+  if (inst) {
+    inst.autoclaw_auth = auth;
   }
 }
 
@@ -2761,6 +2786,13 @@ onUnmounted(() => {
         :auth="inst.loomy_auth"
         @updated="(auth) => onLoomyUpdated(inst.id, auth)"
       />
+      <AutoClawAccountPool
+        v-if="isAutoClawInstance(inst)"
+        :instance-id="inst.id"
+        :instance-name="inst.name"
+        :auth="inst.autoclaw_auth"
+        @updated="(auth) => onAutoClawUpdated(inst.id, auth)"
+      />
 
       <div v-if="isMiniMaxCodeInstance(inst)" class="quota-box">
         <div class="row space-between">
@@ -3436,6 +3468,7 @@ onUnmounted(() => {
       <div
         v-if="
           !isLoomyInstance(inst) &&
+          !isAutoClawInstance(inst) &&
           (quotaWindows(inst).length ||
             (quotaCredits(inst) && !(inst.minimax_code_auth?.accounts.length ?? 0)) ||
             quotaMessage(inst))
@@ -3582,7 +3615,13 @@ onUnmounted(() => {
           </div>
 
           <div
-            v-if="!isWorkBuddyPreset && !isTraePreset && !isLoomyPreset && !isMiniMaxCodePreset"
+            v-if="
+              !isWorkBuddyPreset &&
+              !isTraePreset &&
+              !isLoomyPreset &&
+              !isAutoClawPreset &&
+              !isMiniMaxCodePreset
+            "
             class="field"
           >
             <label for="instance-api-key">
@@ -3622,6 +3661,13 @@ onUnmounted(() => {
             <span class="field-caption">Loomy 账号池</span>
             <p class="field-hint">
               无需配置上游 API Key。保存后在接入点卡片上通过短信登录维护多个 Loomy 账号。
+            </p>
+          </div>
+          <div v-else-if="isAutoClawPreset" class="field">
+            <span class="field-caption">AutoClaw 国内账号池</span>
+            <p class="field-hint">
+              无需配置上游 API Key。保存后在接入点卡片上通过短信登录或粘贴 accessToken 维护多个
+              AutoClaw 账号。
             </p>
           </div>
           <div v-else-if="isMiniMaxCodePreset" class="field">
@@ -3704,6 +3750,22 @@ onUnmounted(() => {
             <p class="field-hint">
               开启后，网关每天使用账号池中已配置网页会话 loomy_web_session
               的账号自动签到一次（Asia/Shanghai）。
+            </p>
+          </div>
+        </div>
+
+        <div v-if="isAutoClawPreset" class="checkbox-card">
+          <input
+            id="instance-autoclaw-auto-checkin"
+            v-model="editing.autoClawAutoCheckin"
+            type="checkbox"
+          />
+          <div class="stack mm-auto-checkin-content">
+            <label for="instance-autoclaw-auto-checkin" class="mm-auto-checkin-label">
+              每日自动签到
+            </label>
+            <p class="field-hint">
+              开启后，网关每天为账号池中的 AutoClaw 国内账号领取连续签到卡片奖励（Asia/Shanghai）。
             </p>
           </div>
         </div>
@@ -3863,6 +3925,7 @@ onUnmounted(() => {
                     (!isWorkBuddyPreset &&
                       !isTraePreset &&
                       !isLoomyPreset &&
+                      !isAutoClawPreset &&
                       editing.id === null &&
                       !editing.apiKey.trim())
                   "
@@ -3886,7 +3949,8 @@ onUnmounted(() => {
                   !editing.apiKey.trim() &&
                   !isWorkBuddyPreset &&
                   !isTraePreset &&
-                  !isLoomyPreset
+                  !isLoomyPreset &&
+                  !isAutoClawPreset
                 "
                 class="field-hint"
               >
@@ -3903,6 +3967,12 @@ onUnmounted(() => {
               </span>
               <span v-else-if="isLoomyPreset && editing.id !== null" class="field-hint">
                 使用已登录的 Loomy 账号会话拉取上游模型
+              </span>
+              <span v-else-if="isAutoClawPreset && editing.id === null" class="field-hint">
+                保存接入点并登录 AutoClaw 账号后可拉取上游模型
+              </span>
+              <span v-else-if="isAutoClawPreset && editing.id !== null" class="field-hint">
+                使用已登录的 AutoClaw 账号令牌拉取上游模型
               </span>
               <span v-else-if="isWorkBuddyPreset && editing.id === null" class="field-hint">
                 保存接入点并登录 WorkBuddy 账号后可拉取上游模型

@@ -99,6 +99,8 @@ CREATE TABLE IF NOT EXISTS instances (
     minimax_code_last_checkin_date TEXT NOT NULL DEFAULT '',
     loomy_auth_enc TEXT NOT NULL DEFAULT '',
     loomy_auto_checkin INTEGER NOT NULL DEFAULT 0,
+    autoclaw_auth_enc TEXT NOT NULL DEFAULT '',
+    autoclaw_auto_checkin INTEGER NOT NULL DEFAULT 0,
     max_fails       INTEGER NOT NULL DEFAULT 3,
     cooldown_secs   INTEGER NOT NULL DEFAULT 30,
     timeout_secs    INTEGER NOT NULL DEFAULT 0,
@@ -364,6 +366,14 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	if err := migrateInstanceLoomyAutoCheckin(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance loomy auto checkin: %w", err)
+	}
+	if err := migrateInstanceAutoClawAuth(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance autoclaw auth: %w", err)
+	}
+	if err := migrateInstanceAutoClawAutoCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance autoclaw auto checkin: %w", err)
 	}
 	if err := migrateModelInstanceWindows(ctx, db, log); err != nil {
 		db.Close()
@@ -1068,6 +1078,48 @@ func migrateInstanceLoomyAutoCheckin(ctx context.Context, db *sql.DB, log *slog.
 		return fmt.Errorf("add instances loomy_auto_checkin column: %w", err)
 	}
 	log.Info("added the loomy_auto_checkin column to instances")
+	return nil
+}
+
+// migrateInstanceAutoClawAuth adds the encrypted AutoClaw CN account pool column.
+// Additive and safe to roll back.
+func migrateInstanceAutoClawAuth(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["autoclaw_auth_enc"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN autoclaw_auth_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances autoclaw_auth_enc column: %w", err)
+	}
+	log.Info("added the autoclaw_auth_enc column to instances")
+	return nil
+}
+
+// migrateInstanceAutoClawAutoCheckin adds the per-instance toggle that enables
+// daily AutoClaw CN check-in card claiming. Additive and safe to roll back.
+func migrateInstanceAutoClawAutoCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["autoclaw_auto_checkin"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN autoclaw_auto_checkin INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add instances autoclaw_auto_checkin column: %w", err)
+	}
+	log.Info("added the autoclaw_auto_checkin column to instances")
 	return nil
 }
 

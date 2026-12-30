@@ -1,13 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
+	"github.com/pw/llmgw/internal/quota"
 	"github.com/pw/llmgw/internal/trae"
 )
 
@@ -92,5 +95,75 @@ func TestTraeManualCallbackLogin(t *testing.T) {
 	}
 	if view.Status != "signed_in" || len(view.Accounts) != 1 || view.Accounts[0].UID != "u-99" {
 		t.Fatalf("unexpected view after callback: %+v", view)
+	}
+}
+
+func TestSaveTraePoolInvalidatesQuotaCache(t *testing.T) {
+	t.Parallel()
+
+	creditsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != trae.CreditsUsagePath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"user_entitlement_pack_list":[{"entitlement_base_info":{"quota":{"credits_limit":100}},"usage":{"credits_amount":100}}]}`))
+	}))
+	defer creditsUpstream.Close()
+
+	base, err := url.Parse(creditsUpstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &quota.Client{
+		HTTP: creditsUpstream.Client(),
+		ResolveURL: func(raw string) string {
+			in, parseErr := url.Parse(raw)
+			if parseErr != nil {
+				return raw
+			}
+			in.Scheme = base.Scheme
+			in.Host = base.Host
+			return in.String()
+		},
+	}
+
+	gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	srv.quota = quota.NewServiceWithClient(client, time.Minute)
+
+	createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"trae-cache","preset":"trae-cn","models":["GLM-5.2"]}`)
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createResp.Body)
+		t.Fatalf("create trae instance failed: %d %s", createResp.StatusCode, body)
+	}
+	var created instanceView
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created instance: %v", err)
+	}
+
+	// Seed an exhausted cached report for the instance.
+	report := srv.quota.Report(context.Background(), quota.Target{
+		ID:       created.ID,
+		Name:     created.Name,
+		PresetID: trae.PresetID,
+		APIKey:   "tok-old",
+	})
+	if report.Error != "" || len(report.Windows) != 1 || report.Windows[0].Status != quota.StatusExhausted {
+		t.Fatalf("expected exhausted report precondition, got %+v", report)
+	}
+	if _, exhausted, ok := srv.quota.QuotaState(created.Name); !ok || !exhausted {
+		t.Fatalf("precondition: expected cached exhausted state, got exhausted=%v ok=%v", exhausted, ok)
+	}
+
+	// Saving a new pool must invalidate the cached quota entry.
+	if err := srv.saveTraePool(created.ID, trae.AccountPool{
+		Accounts: []trae.AuthState{{AccessToken: "tok-new"}},
+	}); err != nil {
+		t.Fatalf("saveTraePool failed: %v", err)
+	}
+	if _, _, ok := srv.quota.QuotaState(created.Name); ok {
+		t.Fatalf("expected quota cache entry for %q to be invalidated after saveTraePool", created.Name)
 	}
 }

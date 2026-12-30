@@ -1004,9 +1004,16 @@ func TestAlignWorkBuddyChatPayloadSanitizesSystemMessages(t *testing.T) {
 		}
 		msgs, ok := obj["messages"].([]any)
 		if !ok || len(msgs) != 2 {
-			t.Fatalf("got %d messages, want 2", len(msgs))
+			t.Fatalf("messages = %#v (%T), want slice of length 2", obj["messages"], obj["messages"])
 		}
-		sys := msgs[0].(map[string]any)["content"].(string)
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
+		}
+		sys, ok := m0["content"].(string)
+		if !ok {
+			t.Fatalf("messages[0].content is %T, want string", m0["content"])
+		}
 		if strings.Contains(sys, "x-anthropic-billing-header") {
 			t.Fatalf("billing header leaked: %q", sys)
 		}
@@ -1028,19 +1035,39 @@ func TestAlignWorkBuddyChatPayloadSanitizesSystemMessages(t *testing.T) {
 		if err := json.Unmarshal(out, &obj); err != nil {
 			t.Fatalf("unmarshal output: %v", err)
 		}
-		msgs := obj["messages"].([]any)
-		if len(msgs) != 2 {
-			t.Fatalf("got %d messages, want 2", len(msgs))
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 2 {
+			t.Fatalf("messages = %#v (%T), want slice of length 2", obj["messages"], obj["messages"])
 		}
-		blocks := msgs[0].(map[string]any)["content"].([]any)
-		if len(blocks) != 2 {
-			t.Fatalf("got %d blocks, want 2", len(blocks))
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
 		}
-		if got := blocks[0].(map[string]any)["text"].(string); got != "You are an AI coding assistant." {
-			t.Fatalf("block[0] = %q, want neutral identity", got)
+		blocks, ok := m0["content"].([]any)
+		if !ok || len(blocks) != 2 {
+			t.Fatalf("messages[0].content = %#v (%T), want slice of length 2", m0["content"], m0["content"])
 		}
-		if got := blocks[1].(map[string]any)["text"].(string); got != "Keep this block." {
-			t.Fatalf("block[1] = %q, want preserved text", got)
+		b0, ok := blocks[0].(map[string]any)
+		if !ok {
+			t.Fatalf("blocks[0] is %T, want map[string]any", blocks[0])
+		}
+		got0, ok := b0["text"].(string)
+		if !ok {
+			t.Fatalf("blocks[0].text is %T, want string", b0["text"])
+		}
+		if got0 != "You are an AI coding assistant." {
+			t.Fatalf("block[0] = %q, want neutral identity", got0)
+		}
+		b1, ok := blocks[1].(map[string]any)
+		if !ok {
+			t.Fatalf("blocks[1] is %T, want map[string]any", blocks[1])
+		}
+		got1, ok := b1["text"].(string)
+		if !ok {
+			t.Fatalf("blocks[1].text is %T, want string", b1["text"])
+		}
+		if got1 != "Keep this block." {
+			t.Fatalf("block[1] = %q, want preserved text", got1)
 		}
 	})
 
@@ -1051,14 +1078,26 @@ func TestAlignWorkBuddyChatPayloadSanitizesSystemMessages(t *testing.T) {
 		if err := json.Unmarshal(out, &obj); err != nil {
 			t.Fatalf("unmarshal output: %v", err)
 		}
-		msgs := obj["messages"].([]any)
-		if len(msgs) != 1 {
-			t.Fatalf("got %d messages, want 1", len(msgs))
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 1 {
+			t.Fatalf("messages = %#v (%T), want slice of length 1", obj["messages"], obj["messages"])
 		}
-		if role := msgs[0].(map[string]any)["role"].(string); role != "user" {
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
+		}
+		role, ok := m0["role"].(string)
+		if !ok {
+			t.Fatalf("messages[0].role is %T, want string", m0["role"])
+		}
+		if role != "user" {
 			t.Fatalf("remaining message role = %q, want user", role)
 		}
-		if reqID := msgs[0].(map[string]any)["conversationRequestId"].(string); reqID != "creq-1" {
+		reqID, ok := m0["conversationRequestId"].(string)
+		if !ok {
+			t.Fatalf("messages[0].conversationRequestId is %T, want string", m0["conversationRequestId"])
+		}
+		if reqID != "creq-1" {
 			t.Fatalf("conversationRequestId = %q, want creq-1", reqID)
 		}
 	})
@@ -1080,12 +1119,31 @@ func TestAlignWorkBuddyChatPayloadSanitizesSystemMessages(t *testing.T) {
 		if err := json.Unmarshal(out, &obj); err != nil {
 			t.Fatalf("unmarshal output: %v", err)
 		}
-		msgs := obj["messages"].([]any)
-		if got := msgs[0].(map[string]any)["content"].(string); got != "Be concise." {
-			t.Fatalf("system message altered: %q", got)
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 2 {
+			t.Fatalf("messages = %#v (%T), want slice of length 2", obj["messages"], obj["messages"])
 		}
-		if got := msgs[1].(map[string]any)["content"].(string); got != quoted {
-			t.Fatalf("user message altered: %q", got)
+		m0, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[0] is %T, want map[string]any", msgs[0])
+		}
+		gotSys, ok := m0["content"].(string)
+		if !ok {
+			t.Fatalf("messages[0].content is %T, want string", m0["content"])
+		}
+		if gotSys != "Be concise." {
+			t.Fatalf("system message altered: %q", gotSys)
+		}
+		m1, ok := msgs[1].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[1] is %T, want map[string]any", msgs[1])
+		}
+		gotUser, ok := m1["content"].(string)
+		if !ok {
+			t.Fatalf("messages[1].content is %T, want string", m1["content"])
+		}
+		if gotUser != quoted {
+			t.Fatalf("user message altered: %q", gotUser)
 		}
 	})
 }

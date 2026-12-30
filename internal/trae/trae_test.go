@@ -468,6 +468,7 @@ func TestV5StreamErrorEventPropagated(t *testing.T) {
 }
 
 func TestV5StreamErrorExtractsFallbackFieldsAndRawSummary(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		data string
@@ -491,13 +492,17 @@ func TestV5StreamErrorExtractsFallbackFieldsAndRawSummary(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			stream := "event: error\ndata: " + tc.data + "\n\n"
 			resp, err := collectV5ToOpenAI(strings.NewReader(stream), "glm-5.4")
 			if err != nil {
 				t.Fatalf("collectV5ToOpenAI: %v", err)
 			}
-			raw, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read response body: %v", err)
+			}
 			if resp.StatusCode != http.StatusBadGateway {
 				t.Fatalf("status = %d, want 502: %s", resp.StatusCode, raw)
 			}

@@ -11,6 +11,7 @@ import (
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/preset"
 	"github.com/pw/llmgw/internal/quota"
+	"github.com/pw/llmgw/internal/trae"
 )
 
 // quotaReportsResponse is the body of GET /admin/api/quota.
@@ -101,7 +102,30 @@ func (s *Server) quotaTargets() ([]quota.Target, error) {
 	targets := make([]quota.Target, 0, len(records))
 	for _, rec := range records {
 		target := quota.Target{ID: rec.ID, Name: rec.Name, PresetID: rec.Preset}
-		if rec.EncryptedMiniMaxCodeAuth != "" {
+		if rec.Preset == trae.PresetID {
+			if rec.EncryptedTraeAuth != "" {
+				plain, err := s.box.Decrypt(rec.EncryptedTraeAuth)
+				if err != nil {
+					target.Err = "无法解密 Trae CN 账号池"
+				} else if pool, err := trae.DecodePool([]byte(plain)); err != nil {
+					target.Err = "无法解析 Trae CN 账号池"
+				} else {
+					for _, acct := range pool.Accounts {
+						if acct.AccessToken != "" && acct.Status != "expired" {
+							target.APIKey = plain
+							break
+						}
+					}
+				}
+			} else if rec.EncryptedKey != "" {
+				key, err := s.box.Decrypt(rec.EncryptedKey)
+				if err != nil {
+					target.Err = "无法解密上游 API Key"
+				} else {
+					target.APIKey = key
+				}
+			}
+		} else if rec.EncryptedMiniMaxCodeAuth != "" {
 			// Renewal is left to the background refresh loop: a quota page
 			// refresh must not block serially on upstream OAuth calls.
 			qctx, qcancel := context.WithTimeout(context.Background(), 15*time.Second)

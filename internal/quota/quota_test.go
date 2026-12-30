@@ -167,3 +167,22 @@ func TestServiceReportsAMissingKey(t *testing.T) {
 		t.Fatal("a missing key must not reach the network")
 	}
 }
+
+func TestServiceSkipsMissingKeyForTrae(t *testing.T) {
+	t.Parallel()
+	client, calls := miniMaxCodeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	svc := NewServiceWithClient(client, time.Minute)
+	report := svc.Report(context.Background(), Target{ID: 2, Name: "trae-cn", PresetID: "trae-cn"})
+	if !report.Supported {
+		t.Fatalf("report = %+v", report)
+	}
+	if report.Error != "" {
+		t.Fatalf("trae-cn without accounts should not report missing api key error, got %q", report.Error)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("trae-cn without accounts must not reach the network")
+	}
+}

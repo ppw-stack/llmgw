@@ -184,6 +184,9 @@ func (s *Service) Report(ctx context.Context, target Target) Report {
 		return report
 	}
 	if strings.TrimSpace(target.APIKey) == "" && target.Credential.Empty() {
+		if p.Quota.Kind == KindTrae {
+			return report
+		}
 		report.Error = "未配置上游 API Key"
 		return report
 	}

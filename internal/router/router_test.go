@@ -292,8 +292,10 @@ func TestPresetProviderRouting(t *testing.T) {
 			t.Fatalf("unexpected target: %+v", targets[0])
 		}
 	}
+	// minimax-code only exposes the Anthropic endpoint; OpenAI-ingress traffic
+	// is resolved onto the Anthropic base and translated by the gateway.
 	targets, _ := r.Resolve(config.ProtocolOpenAI, "MiniMax-M4")
-	if targets[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
+	if targets[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("openai base = %q", targets[0].BaseURL)
 	}
 }

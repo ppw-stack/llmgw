@@ -1654,9 +1654,9 @@ function traeStatusLabel(status?: string, count?: number): string {
 
 function traeStatusClass(status?: string, count?: number): string {
   if (status === 'pending') return 'warn';
-  if (status === 'expired' || status === 'error') return 'bad';
+  if (status === 'expired' || status === 'error') return 'danger';
   if (status === 'signed_in' || (count ?? 0) > 0) return 'ok';
-  return 'neutral';
+  return 'off';
 }
 
 function formatTraeExpiry(unix?: number): string {
@@ -1826,7 +1826,7 @@ function mmStatusClass(status?: MiniMaxCodeAuthView['status']): string {
     case 'expired':
       return 'danger';
     default:
-      return 'neutral';
+      return 'off';
   }
 }
 
@@ -2956,21 +2956,39 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-for="inst in instances" :key="inst.id" class="card entity-card instance-card">
-      <div class="entity-head">
+    <div
+      v-for="inst in instances"
+      :key="inst.id"
+      class="card entity-card instance-card"
+      :class="{ 'is-degraded': Boolean(inst.breaker?.open) }"
+    >
+      <div class="entity-head instance-card-head">
         <div class="row instance-title-row">
+          <span
+            class="instance-health-dot"
+            :class="
+              inst.breaker?.open
+                ? 'danger'
+                : (inst.breaker?.failures ?? 0) > 0
+                  ? 'warn'
+                  : isAccountPoolInstance(inst) && accountPoolCount(inst) === 0
+                    ? 'muted'
+                    : 'ok'
+            "
+            aria-hidden="true"
+          />
           <h3>{{ inst.name }}</h3>
           <span class="badge" :class="{ builtin: inst.source === 'builtin' }">
-            {{ inst.source === 'builtin' ? '内置端点' : '自定义' }}
+            {{ inst.source === 'builtin' ? '内置' : '自定义' }}
           </span>
-          <span v-if="isAccountPoolInstance(inst)" class="badge">账号池</span>
+          <span v-if="isAccountPoolInstance(inst)" class="badge accent">账号池</span>
           <span v-else-if="inst.preset === 'magpie'" class="badge">自托管</span>
           <span v-else-if="inst.preset_name" class="badge">{{ inst.preset_name }}</span>
 
           <span v-if="inst.breaker?.open" class="badge danger">
-            熔断冷却中（剩余 {{ inst.breaker.cooldown_secs ?? 0 }}s）
+            熔断冷却中 · {{ inst.breaker.cooldown_secs ?? 0 }}s
           </span>
-          <span v-else-if="(inst.breaker?.failures ?? 0) > 0" class="badge accent">
+          <span v-else-if="(inst.breaker?.failures ?? 0) > 0" class="badge warn">
             连续失败 {{ inst.breaker?.failures }} 次
           </span>
           <span
@@ -2978,13 +2996,14 @@ onUnmounted(() => {
             class="badge"
             :class="accountPoolCount(inst) > 0 ? 'ok' : 'off'"
           >
-            {{ accountPoolCount(inst) > 0 ? `${accountPoolCount(inst)} 个账号在线` : '待登录' }}
+            {{ accountPoolCount(inst) > 0 ? `${accountPoolCount(inst)} 账号在线` : '待登录' }}
           </span>
           <span v-else-if="!inst.allow_private_upstream" class="badge ok">健康</span>
 
           <span v-if="inst.allow_private_upstream" class="badge danger">允许内网</span>
         </div>
-        <div class="row">
+
+        <div class="row instance-card-actions">
           <button
             v-if="inst.breaker?.open || (inst.breaker?.failures ?? 0) > 0"
             type="button"
@@ -3002,16 +3021,6 @@ onUnmounted(() => {
           >
             <AppIcon name="external" :size="13" />
             <span>打开 Magpie</span>
-          </button>
-          <button
-            v-if="isMiniMaxCodeInstance(inst) && accountPoolCount(inst) > 0"
-            type="button"
-            class="ghost sm"
-            :disabled="Boolean(mmChecking[inst.id])"
-            @click="checkinMiniMaxCode(inst)"
-          >
-            <AppIcon name="check" :size="13" />
-            <span>{{ mmChecking[inst.id] ? '签到中…' : '签到' }}</span>
           </button>
           <button
             v-if="isAccountPoolInstance(inst)"
@@ -3216,20 +3225,21 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="entity-meta-bar">
-        <span>熔断：连续失败 {{ inst.max_fails }} 次冷却 {{ inst.cooldown_secs }}s</span>
-        <span>超时：{{ inst.timeout_secs > 0 ? `${inst.timeout_secs}s` : '全局默认' }}</span>
-        <span v-if="inst.failover_statuses.length">
-          额外切换：{{ inst.failover_statuses.join(', ') }}
-        </span>
-        <span v-if="inst.proxy_url">
-          代理：<code>{{ inst.proxy_url }}</code>
-        </span>
-      </div>
-
-      <div v-if="usedBy(inst.name).length" class="row small muted">
-        <span>已被模型引用：</span>
-        <code v-for="mName in usedBy(inst.name)" :key="mName">{{ mName }}</code>
+      <div class="entity-meta-bar instance-meta-bar">
+        <div class="row instance-meta-items">
+          <span>熔断：连续失败 {{ inst.max_fails }} 次冷却 {{ inst.cooldown_secs }}s</span>
+          <span>超时：{{ inst.timeout_secs > 0 ? `${inst.timeout_secs}s` : '全局默认' }}</span>
+          <span v-if="inst.failover_statuses.length">
+            额外切换：{{ inst.failover_statuses.join(', ') }}
+          </span>
+          <span v-if="inst.proxy_url">
+            代理：<code>{{ inst.proxy_url }}</code>
+          </span>
+        </div>
+        <div v-if="usedBy(inst.name).length" class="row instance-meta-refs">
+          <span class="muted">引用模型：</span>
+          <code v-for="mName in usedBy(inst.name)" :key="mName">{{ mName }}</code>
+        </div>
       </div>
     </div>
 
@@ -3241,17 +3251,41 @@ onUnmounted(() => {
       @close="closeAccountDrawer"
     >
       <template v-for="inst in [activeDrawerInstance]" :key="inst.id">
-        <div v-if="isTraeInstance(inst)" class="quota-box">
-          <div class="row space-between">
-            <span class="quota-title">Trae CN 账号池</span>
-            <span
-              class="badge"
-              :class="traeStatusClass(inst.trae_auth?.status, inst.trae_auth?.accounts?.length)"
-            >
-              {{ traeStatusLabel(inst.trae_auth?.status, inst.trae_auth?.accounts?.length) }}
-            </span>
+        <div v-if="isTraeInstance(inst)" class="pool-panel">
+          <div class="pool-panel-head">
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <span class="pool-panel-title">Trae CN 账号池</span>
+              <span
+                class="badge"
+                :class="traeStatusClass(inst.trae_auth?.status, inst.trae_auth?.accounts?.length)"
+              >
+                {{ traeStatusLabel(inst.trae_auth?.status, inst.trae_auth?.accounts?.length) }}
+              </span>
+            </div>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button
+                v-if="accountPoolCount(inst) > 0"
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(traeChecking[inst.id])"
+                @click="checkinTrae(inst)"
+              >
+                <AppIcon name="check" :size="13" />
+                <span>{{ traeChecking[inst.id] ? '签到中…' : '全部签到' }}</span>
+              </button>
+              <button
+                type="button"
+                class="primary sm"
+                :disabled="Boolean(traeLoggingIn[inst.id])"
+                @click="loginTrae(inst)"
+              >
+                <AppIcon name="plus" :size="13" />
+                <span>{{ traeLoggingIn[inst.id] ? '拉起中…' : '添加账号' }}</span>
+              </button>
+            </div>
           </div>
-          <div v-if="inst.trae_auth?.status === 'pending'" class="stack" style="gap: 6px">
+
+          <div v-if="inst.trae_auth?.status === 'pending'" class="pool-subcard">
             <div class="field-hint">
               请在浏览器中完成 Trae CN
               授权；若网关部署在远程/容器内导致无法自动回跳，请复制浏览器地址栏中的回调 URL
@@ -3274,12 +3308,12 @@ onUnmounted(() => {
                 v-model="traeCallbackURLs[inst.id]"
                 type="text"
                 placeholder="粘贴回调 URL（如 http://127.0.0.1:.../authorize?userJwt=...）"
-                style="flex: 1; min-width: 240px"
+                style="flex: 1; min-width: 220px"
                 autocomplete="off"
                 @keyup.enter="submitTraeCallback(inst)"
               />
               <button
-                class="btn btn-sm btn-primary"
+                class="primary sm"
                 type="button"
                 :disabled="
                   Boolean(traeSubmittingCallback[inst.id]) ||
@@ -3291,81 +3325,79 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-          <div
-            v-if="(inst.trae_auth?.accounts?.length ?? 0) > 0"
-            class="stack"
-            style="gap: 6px; margin-top: 4px"
-          >
+
+          <div v-if="(inst.trae_auth?.accounts?.length ?? 0) > 0" class="pool-account-list">
             <div
               v-for="(acct, acctIdx) in inst.trae_auth?.accounts ?? []"
               :key="traeAccountKey(acct) || acctIdx"
-              class="row space-between"
-              style="gap: 8px; flex-wrap: wrap; font-size: 12px"
+              class="pool-account-card"
             >
-              <div class="row" style="gap: 8px; flex-wrap: wrap">
-                <span class="badge" :class="traeStatusClass(acct.status, acct.has_token ? 1 : 0)">
-                  {{ acct.status === 'expired' ? '已过期' : acct.has_token ? '有效' : '无令牌' }}
+              <div class="row space-between" style="gap: 8px; flex-wrap: wrap">
+                <div class="row" style="gap: 6px; flex-wrap: wrap">
+                  <strong class="small">{{ acct.name || acct.uid || 'Trae 账号' }}</strong>
+                  <span class="badge" :class="traeStatusClass(acct.status, acct.has_token ? 1 : 0)">
+                    {{ acct.status === 'expired' ? '已过期' : acct.has_token ? '有效' : '无令牌' }}
+                  </span>
+                </div>
+                <div class="row" style="gap: 6px">
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :disabled="!traeAccountKey(acct)"
+                    @click="refreshTraeAccount(inst, traeAccountKey(acct))"
+                  >
+                    刷新
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :disabled="!traeAccountKey(acct) || Boolean(traeChecking[inst.id])"
+                    @click="checkinTrae(inst, traeAccountKey(acct))"
+                  >
+                    签到
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost danger sm"
+                    :disabled="!traeAccountKey(acct)"
+                    @click="
+                      removeTraeAccount(
+                        inst,
+                        traeAccountKey(acct),
+                        acct.name || acct.uid || acct.device_id || 'Trae 账号',
+                      )
+                    "
+                  >
+                    移除
+                  </button>
+                </div>
+              </div>
+              <div class="pool-account-meta">
+                <span v-if="acct.uid">
+                  UID <code>{{ acct.uid }}</code>
                 </span>
-                <strong>{{ acct.name || acct.uid || 'Trae 账号' }}</strong>
-                <span v-if="acct.uid" class="muted">
-                  <code>{{ acct.uid }}</code>
+                <span v-if="acct.device_id">
+                  · 设备 <code>{{ acct.device_id }}</code>
                 </span>
-                <span v-if="acct.device_id" class="muted">
-                  设备 <code>{{ acct.device_id }}</code>
-                </span>
-                <span v-if="acct.expires_at" class="muted">
-                  至 {{ formatTraeExpiry(acct.expires_at) }}
-                </span>
-                <span v-if="acct.last_checkin_date" class="muted">
-                  签到 {{ acct.last_checkin_date }}
+                <span v-if="acct.expires_at">· 至 {{ formatTraeExpiry(acct.expires_at) }}</span>
+                <span v-if="acct.last_checkin_date">
+                  · 签到 {{ acct.last_checkin_date }}
                   <template v-if="acct.last_checkin_outcome === 'claimed'">
                     (+{{ acct.last_checkin_credit ?? 0 }})
                   </template>
                   <template v-else-if="acct.last_checkin_outcome === 'done'">(已签)</template>
                   <template v-else-if="acct.last_checkin_outcome === 'ineligible'">(跳过)</template>
                 </span>
-                <span v-if="acct.last_error" class="status-bad">{{ acct.last_error }}</span>
               </div>
-              <div class="row" style="gap: 4px">
-                <button
-                  type="button"
-                  class="ghost sm"
-                  :disabled="!traeAccountKey(acct)"
-                  @click="refreshTraeAccount(inst, traeAccountKey(acct))"
-                >
-                  刷新
-                </button>
-                <button
-                  type="button"
-                  class="ghost sm"
-                  :disabled="!traeAccountKey(acct) || Boolean(traeChecking[inst.id])"
-                  @click="checkinTrae(inst, traeAccountKey(acct))"
-                >
-                  签到
-                </button>
-                <button
-                  type="button"
-                  class="ghost danger sm"
-                  :disabled="!traeAccountKey(acct)"
-                  @click="
-                    removeTraeAccount(
-                      inst,
-                      traeAccountKey(acct),
-                      acct.name || acct.uid || acct.device_id || 'Trae 账号',
-                    )
-                  "
-                >
-                  移除
-                </button>
-              </div>
+              <p v-if="acct.last_error" class="small status-bad">{{ acct.last_error }}</p>
             </div>
           </div>
           <div v-else-if="inst.trae_auth?.status !== 'pending'" class="field-hint">
-            暂无账号，点击右上角「添加账号」完成浏览器 OAuth 授权。
+            暂无已登录账号，请点击右上角「添加账号」完成浏览器 OAuth 授权。
           </div>
-          <div v-if="inst.trae_auth?.last_error" class="status-bad" style="font-size: 12px">
+          <p v-if="inst.trae_auth?.last_error" class="small status-bad">
             {{ inst.trae_auth.last_error }}
-          </div>
+          </p>
         </div>
 
         <LoomyAccountPool
@@ -3382,7 +3414,6 @@ onUnmounted(() => {
           :auth="inst.autoclaw_auth"
           @updated="(auth) => onAutoClawUpdated(inst.id, auth)"
         />
-
         <AtomCodeAccountPool
           v-if="isAtomCodeInstance(inst)"
           :instance-id="inst.id"
@@ -3391,108 +3422,46 @@ onUnmounted(() => {
           @updated="(auth) => onAtomCodeUpdated(inst.id, auth)"
         />
 
-        <div v-if="isMiniMaxCodeInstance(inst)" class="quota-box">
-          <div class="row space-between">
-            <span class="quota-title">
-              MiniMax Code 账号池
-              <span v-if="inst.minimax_code_auth?.accounts.length" class="muted small">
-                （{{ inst.minimax_code_auth.accounts.length }} 个账号）
-              </span>
-            </span>
-            <span class="badge" :class="mmStatusClass(inst.minimax_code_auth?.status)">
-              {{ mmStatusLabel(inst.minimax_code_auth?.status) }}
-            </span>
-          </div>
-
-          <div
-            v-for="acct in inst.minimax_code_auth?.accounts ?? []"
-            :key="acct.id"
-            class="stack"
-            style="gap: 4px; padding-top: 6px; border-top: 1px solid var(--border)"
-          >
-            <div class="row space-between" style="gap: 8px; flex-wrap: wrap; align-items: center">
-              <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
-                <strong class="small">{{
-                  acct.name || acct.email || acct.user_id || acct.id
-                }}</strong>
-                <span v-if="acct.plan_tier" class="badge neutral">{{ acct.plan_tier }}</span>
-                <span v-else-if="acct.has_token_plan === false" class="badge neutral">Free</span>
-                <span class="badge" :class="acct.session_dead ? 'danger' : 'ok'">
-                  {{ acct.session_dead ? '已过期' : '已登录' }}
-                </span>
-                <span v-if="acct.expires_at" class="small muted">
-                  有效期至 {{ formatTime(acct.expires_at) }}
-                </span>
-                <span v-if="acct.last_checkin_date" class="small muted">
-                  · 已签到 {{ acct.last_checkin_date }}
-                </span>
-                <span v-if="acct.proxy_url" class="small muted">
-                  · 代理 <code>{{ acct.proxy_url }}</code>
-                </span>
-              </div>
-              <div class="row" style="gap: 6px">
-                <button
-                  type="button"
-                  class="ghost sm"
-                  :disabled="Boolean(mmChecking[inst.id])"
-                  @click="checkinMiniMaxCodeAccount(inst, acct.id)"
-                >
-                  <span>签到</span>
-                </button>
-                <button
-                  type="button"
-                  class="ghost sm"
-                  :disabled="Boolean(mmAuthBusy[inst.id])"
-                  @click="refreshMiniMaxCodeAccount(inst, acct.id)"
-                >
-                  <span>刷新</span>
-                </button>
-                <button
-                  type="button"
-                  class="ghost danger sm"
-                  :disabled="Boolean(mmAuthBusy[inst.id])"
-                  @click="
-                    removeMiniMaxCodeAccount(
-                      inst,
-                      acct.id,
-                      acct.name || acct.email || acct.user_id || acct.id,
-                    )
-                  "
-                >
-                  <span>退出</span>
-                </button>
-              </div>
-            </div>
-
-            <div v-if="acct.credits" class="quota-row">
-              <span class="quota-label">积分</span>
-              <span class="quota-track">
-                <span
-                  class="quota-fill"
-                  :class="quotaLevel(acct.credits.UsedPct)"
-                  :style="{ width: quotaWidth(acct.credits.UsedPct) }"
-                />
-              </span>
-              <span class="quota-value">
-                余额 {{ acct.credits.Balance }}
-                <span class="muted">
-                  · 已用 {{ formatNumber(acct.credits.Used) }}/{{
-                    formatNumber(acct.credits.Total)
-                  }}
-                  （{{ quotaPercent(acct.credits.UsedPct) }}）
-                </span>
+        <div v-if="isMiniMaxCodeInstance(inst)" class="pool-panel">
+          <div class="pool-panel-head">
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <span class="pool-panel-title">MiniMax Code 账号池</span>
+              <span class="badge" :class="mmStatusClass(inst.minimax_code_auth?.status)">
+                {{
+                  inst.minimax_code_auth?.accounts.length
+                    ? `${inst.minimax_code_auth.accounts.length} 个账号`
+                    : mmStatusLabel(inst.minimax_code_auth?.status)
+                }}
               </span>
             </div>
-
-            <p v-if="acct.error" class="small status-bad">{{ acct.error }}</p>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <button
+                v-if="accountPoolCount(inst) > 0"
+                type="button"
+                class="ghost sm"
+                :disabled="Boolean(mmChecking[inst.id])"
+                @click="checkinMiniMaxCode(inst)"
+              >
+                <AppIcon name="check" :size="13" />
+                <span>{{ mmChecking[inst.id] ? '签到中…' : '全部签到' }}</span>
+              </button>
+              <button
+                type="button"
+                class="primary sm"
+                :disabled="Boolean(mmAuthBusy[inst.id])"
+                @click="startMiniMaxCodeLogin(inst)"
+              >
+                <AppIcon name="plus" :size="13" />
+                <span>{{ mmAuthBusy[inst.id] ? '发起中…' : '新增授权账号' }}</span>
+              </button>
+            </div>
           </div>
 
           <template v-if="inst.minimax_code_auth?.logins?.length">
             <div
               v-for="login in inst.minimax_code_auth.logins"
               :key="login.id"
-              class="stack"
-              style="gap: 6px; padding-top: 6px; border-top: 1px solid var(--border)"
+              class="pool-subcard"
             >
               <template v-if="login.status === 'pending'">
                 <p class="small">
@@ -3504,9 +3473,10 @@ onUnmounted(() => {
                     :href="login.verification_url"
                     target="_blank"
                     rel="noopener noreferrer"
-                    class="btn sm"
+                    class="btn ghost sm"
                   >
-                    打开 MiniMax 授权页
+                    <AppIcon name="external" :size="13" />
+                    <span>打开 MiniMax 授权页</span>
                   </a>
                   <span v-if="login.user_code" class="row" style="gap: 4px">
                     <code style="font-size: 14px; font-weight: 600; letter-spacing: 0.08em">
@@ -3528,14 +3498,99 @@ onUnmounted(() => {
             </div>
           </template>
 
+          <div v-if="(inst.minimax_code_auth?.accounts.length ?? 0) > 0" class="pool-account-list">
+            <div
+              v-for="acct in inst.minimax_code_auth?.accounts ?? []"
+              :key="acct.id"
+              class="pool-account-card"
+            >
+              <div class="row space-between" style="gap: 8px; flex-wrap: wrap">
+                <div class="row" style="gap: 6px; flex-wrap: wrap">
+                  <strong class="small">{{
+                    acct.name || acct.email || acct.user_id || acct.id
+                  }}</strong>
+                  <span v-if="acct.plan_tier" class="badge accent">{{ acct.plan_tier }}</span>
+                  <span v-else-if="acct.has_token_plan === false" class="badge off">Free</span>
+                  <span class="badge" :class="acct.session_dead ? 'danger' : 'ok'">
+                    {{ acct.session_dead ? '已过期' : '已登录' }}
+                  </span>
+                </div>
+                <div class="row" style="gap: 6px">
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :disabled="Boolean(mmChecking[inst.id])"
+                    @click="checkinMiniMaxCodeAccount(inst, acct.id)"
+                  >
+                    <span>签到</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :disabled="Boolean(mmAuthBusy[inst.id])"
+                    @click="refreshMiniMaxCodeAccount(inst, acct.id)"
+                  >
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost danger sm"
+                    :disabled="Boolean(mmAuthBusy[inst.id])"
+                    @click="
+                      removeMiniMaxCodeAccount(
+                        inst,
+                        acct.id,
+                        acct.name || acct.email || acct.user_id || acct.id,
+                      )
+                    "
+                  >
+                    <span>退出</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="pool-account-meta">
+                <span v-if="acct.expires_at">有效期至 {{ formatTime(acct.expires_at) }}</span>
+                <span v-if="acct.last_checkin_date">· 已签到 {{ acct.last_checkin_date }}</span>
+                <span v-if="acct.proxy_url">
+                  · 代理 <code>{{ acct.proxy_url }}</code>
+                </span>
+              </div>
+
+              <div v-if="acct.credits" class="quota-row">
+                <span class="quota-label">积分</span>
+                <span class="quota-track">
+                  <span
+                    class="quota-fill"
+                    :class="quotaLevel(acct.credits.UsedPct)"
+                    :style="{ width: quotaWidth(acct.credits.UsedPct) }"
+                  />
+                </span>
+                <span class="quota-value">
+                  余额 {{ acct.credits.Balance }}
+                  <span class="muted">
+                    · 已用 {{ formatNumber(acct.credits.Used) }}/{{
+                      formatNumber(acct.credits.Total)
+                    }}
+                    （{{ quotaPercent(acct.credits.UsedPct) }}）
+                  </span>
+                </span>
+              </div>
+
+              <p v-if="acct.error" class="small status-bad">{{ acct.error }}</p>
+            </div>
+          </div>
+
           <p
             v-else-if="
-              !(inst.minimax_code_auth?.accounts.length ?? 0) &&
-              inst.minimax_code_auth?.has_legacy_key
+              !inst.minimax_code_auth?.logins?.length && inst.minimax_code_auth?.has_legacy_key
             "
-            class="small muted"
+            class="field-hint"
           >
-            当前仍使用旧版手动 Token；建议点击右上角「登录 MiniMax Code」切换为官方授权登录。
+            当前仍使用旧版手动 Token；建议点击右上角「新增授权账号」切换为官方授权登录。
+          </p>
+          <p v-else-if="!inst.minimax_code_auth?.logins?.length" class="field-hint">
+            暂无已登录账号，请点击右上角「新增授权账号」完成 MiniMax 官方设备授权登录。
           </p>
 
           <p v-if="inst.minimax_code_auth?.error" class="small status-bad">
@@ -3543,408 +3598,167 @@ onUnmounted(() => {
           </p>
         </div>
 
-        <div v-if="isWorkBuddyInstance(inst)" class="quota-box">
-          <div class="row space-between">
-            <span class="quota-title">WorkBuddy 登录与风控</span>
-            <span class="badge" :class="wbStatusClass(inst.workbuddy_auth?.status)">
-              {{ wbStatusLabel(inst.workbuddy_auth?.status) }}
-            </span>
-          </div>
-
-          <div
-            v-if="inst.workbuddy_auth?.device_token"
-            class="row space-between"
-            style="
-              gap: 8px;
-              flex-wrap: wrap;
-              align-items: center;
-              padding: 6px 8px;
-              border-radius: 6px;
-              background: var(--bg-elevated);
-            "
-          >
-            <span class="small">
-              <span
-                class="badge"
-                :class="wbDeviceTokenStatusClass(inst.workbuddy_auth.device_token)"
-              >
-                {{ wbDeviceTokenStatusLabel(inst.workbuddy_auth.device_token) }}
-              </span>
-              <span class="muted">
-                · 来源 {{ wbDeviceTokenSourceLabel(inst.workbuddy_auth.device_token.source) }}
-              </span>
-              <span v-if="inst.workbuddy_auth.device_token.token_prefix" class="muted">
-                · <code>{{ inst.workbuddy_auth.device_token.token_prefix }}</code> （{{
-                  inst.workbuddy_auth.device_token.token_len ?? 0
+        <div v-if="isWorkBuddyInstance(inst)" class="pool-panel">
+          <div class="pool-panel-head">
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <span class="pool-panel-title">WorkBuddy 账号池与风控</span>
+              <span class="badge" :class="wbStatusClass(inst.workbuddy_auth?.status)">
+                {{
+                  inst.workbuddy_auth?.accounts.length
+                    ? `${inst.workbuddy_auth.accounts.length} 个账号`
+                    : wbStatusLabel(inst.workbuddy_auth?.status)
                 }}
-                B）
               </span>
-              <span
-                v-if="inst.workbuddy_auth.device_token.bootstrap.managed_sdk?.installed"
-                class="muted"
-              >
-                · SDK {{ inst.workbuddy_auth.device_token.bootstrap.managed_sdk.workbuddy_version }}
-              </span>
-              <span
-                v-if="isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)"
-                class="muted"
-              >
-                · {{ inst.workbuddy_auth.device_token.bootstrap.message }}
-              </span>
-              <span
-                v-else-if="
-                  inst.workbuddy_auth.device_token.bootstrap.state === 'error' &&
-                  inst.workbuddy_auth.device_token.bootstrap.error
-                "
-                class="status-bad"
-              >
-                · {{ inst.workbuddy_auth.device_token.bootstrap.error }}
-              </span>
-              <span v-else-if="inst.workbuddy_auth.device_token.sdk?.last_error" class="status-bad">
-                · SDK: {{ inst.workbuddy_auth.device_token.sdk.last_error }}
-              </span>
-              <span
-                v-else-if="inst.workbuddy_auth.device_token.feeder?.last_error"
-                class="status-bad"
-              >
-                · Feeder: {{ inst.workbuddy_auth.device_token.feeder.last_error }}
-              </span>
-            </span>
-            <div class="row" style="gap: 6px">
+            </div>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
               <button
-                v-if="
-                  inst.workbuddy_auth.device_token.bootstrap.supported &&
-                  !inst.workbuddy_auth.device_token.bootstrap.managed_sdk?.installed
-                "
-                type="button"
-                class="primary sm"
-                :disabled="
-                  Boolean(wbDeviceTokenBusy[inst.id]) ||
-                  isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)
-                "
-                @click="bootstrapWorkBuddySDK(inst, false)"
-              >
-                <span>
-                  {{
-                    isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)
-                      ? '下载中…'
-                      : '一键下载并启用官方 SDK'
-                  }}
-                </span>
-              </button>
-              <button
-                v-if="
-                  inst.workbuddy_auth.device_token.config.sdk_enabled ||
-                  inst.workbuddy_auth.device_token.config.feeder_url
-                "
+                v-if="(inst.workbuddy_auth?.accounts.length ?? 0) > 0"
                 type="button"
                 class="ghost sm"
-                :disabled="Boolean(wbDeviceTokenBusy[inst.id])"
-                @click="refreshWorkBuddyDeviceToken(inst)"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="refreshWorkBuddyToken(inst)"
               >
                 <AppIcon name="refresh" :size="13" />
-                <span>刷新风控令牌</span>
+                <span>刷新全部</span>
               </button>
-              <button type="button" class="ghost sm" @click="openWorkBuddyDeviceTokenModal(inst)">
-                <span>风控配置</span>
+              <button
+                type="button"
+                class="primary sm"
+                :disabled="Boolean(wbStarting[inst.id])"
+                @click="startWorkBuddyLogin(inst)"
+              >
+                <AppIcon name="plus" :size="13" />
+                <span>{{ wbStarting[inst.id] ? '发起中…' : '发起浏览器登录' }}</span>
               </button>
             </div>
           </div>
 
-          <div
-            v-for="account in inst.workbuddy_auth?.accounts ?? []"
-            :key="account.uid"
-            class="stack"
-            style="gap: 6px"
-          >
-            <div class="row space-between" style="gap: 8px; flex-wrap: wrap; align-items: center">
+          <div v-if="inst.workbuddy_auth?.device_token" class="pool-subcard">
+            <div class="row space-between" style="gap: 8px; flex-wrap: wrap">
               <span class="small">
-                <code>{{ account.nickname || account.uid }}</code>
-                <span v-if="account.nickname && account.uid" class="muted"
-                  >（{{ account.uid }}）</span
-                >
-                <span v-if="account.device_id" class="muted">
-                  · 指纹 <code>{{ shortDeviceID(account.device_id) }}</code>
-                </span>
-                <span v-if="account.proxy_url" class="badge"> 代理 {{ account.proxy_url }} </span>
                 <span
-                  v-if="account.device_token_profile"
                   class="badge"
-                  :class="account.device_token_ready ? 'ok' : 'danger'"
+                  :class="wbDeviceTokenStatusClass(inst.workbuddy_auth.device_token)"
                 >
-                  Profile {{ account.device_token_profile }}
+                  {{ wbDeviceTokenStatusLabel(inst.workbuddy_auth.device_token) }}
                 </span>
-                <span v-else-if="account.device_token_source === 'push_account'" class="badge ok">
-                  按号风控令牌
+                <span class="muted">
+                  · 来源 {{ wbDeviceTokenSourceLabel(inst.workbuddy_auth.device_token.source) }}
+                </span>
+                <span v-if="inst.workbuddy_auth.device_token.token_prefix" class="muted">
+                  · <code>{{ inst.workbuddy_auth.device_token.token_prefix }}</code> （{{
+                    inst.workbuddy_auth.device_token.token_len ?? 0
+                  }}
+                  B）
                 </span>
                 <span
-                  v-else-if="account.device_token_ready && account.device_token_stale"
-                  class="badge accent"
+                  v-if="inst.workbuddy_auth.device_token.bootstrap.managed_sdk?.installed"
+                  class="muted"
                 >
-                  风控令牌陈旧
-                </span>
-                <template v-if="account.checkin_status">
-                  <span v-if="!account.checkin_status.active" class="muted">· 签到活动未开启</span>
-                  <template v-else>
-                    <span class="muted">· 连签 {{ account.checkin_status.streak_days }} 天</span>
-                    <span
-                      class="badge"
-                      :class="account.checkin_status.today_checked_in ? 'ok' : 'off'"
-                    >
-                      {{ account.checkin_status.today_checked_in ? '今日已签' : '今日未签' }}
-                    </span>
-                    <span v-if="account.checkin_status.today_credit > 0" class="muted">
-                      今日 +{{ account.checkin_status.today_credit }}
-                    </span>
-                    <span v-else-if="account.checkin_status.daily_credit > 0" class="muted">
-                      每日 +{{ account.checkin_status.daily_credit }}
-                    </span>
-                    <span class="muted" :title="workBuddyCheckinTitle(account.checkin_status)">
-                      · 累计 {{ account.checkin_status.cumulative_days }} 天
-                    </span>
-                  </template>
-                </template>
-                <span v-else-if="account.last_checkin_date" class="muted">
-                  · 已签到 {{ account.last_checkin_date }}
+                  · SDK
+                  {{ inst.workbuddy_auth.device_token.bootstrap.managed_sdk.workbuddy_version }}
                 </span>
                 <span
-                  v-if="account.credits"
-                  class="badge"
-                  :class="account.credits.unlimited ? 'ok' : 'accent'"
-                  :title="workBuddyCreditsTitle(account.credits)"
+                  v-if="isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)"
+                  class="muted"
                 >
-                  {{ formatWorkBuddyCredits(account.credits) }}
+                  · {{ inst.workbuddy_auth.device_token.bootstrap.message }}
                 </span>
                 <span
-                  v-if="account.travel_status"
-                  class="badge"
-                  :class="
-                    account.travel_status.state === 'traveling'
-                      ? 'accent'
-                      : account.travel_status.state === 'arrived'
-                        ? 'ok'
-                        : 'off'
+                  v-else-if="
+                    inst.workbuddy_auth.device_token.bootstrap.state === 'error' &&
+                    inst.workbuddy_auth.device_token.bootstrap.error
                   "
-                  :title="workBuddyTravelTitle(account.travel_status)"
+                  class="status-bad"
                 >
-                  {{ workBuddyTravelLabel(account.travel_status) }}
+                  · {{ inst.workbuddy_auth.device_token.bootstrap.error }}
                 </span>
                 <span
-                  v-if="account.session_dead"
-                  class="badge danger"
-                  :title="workBuddyDeadTitle(account)"
+                  v-else-if="inst.workbuddy_auth.device_token.sdk?.last_error"
+                  class="status-bad"
                 >
-                  会话已失效（需重登）
+                  · SDK: {{ inst.workbuddy_auth.device_token.sdk.last_error }}
                 </span>
-                <span v-else-if="account.expired" class="badge danger">令牌已过期</span>
-                <span v-else-if="account.expires_at" class="muted">
-                  · 有效至 {{ formatTime(account.expires_at) }}
+                <span
+                  v-else-if="inst.workbuddy_auth.device_token.feeder?.last_error"
+                  class="status-bad"
+                >
+                  · Feeder: {{ inst.workbuddy_auth.device_token.feeder.last_error }}
                 </span>
               </span>
               <div class="row" style="gap: 6px">
                 <button
+                  v-if="
+                    inst.workbuddy_auth.device_token.bootstrap.supported &&
+                    !inst.workbuddy_auth.device_token.bootstrap.managed_sdk?.installed
+                  "
                   type="button"
-                  class="ghost sm"
-                  :disabled="Boolean(wbBusy[inst.id])"
-                  @click="openWorkBuddyAccountDeviceToken(inst, account)"
+                  class="primary sm"
+                  :disabled="
+                    Boolean(wbDeviceTokenBusy[inst.id]) ||
+                    isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)
+                  "
+                  @click="bootstrapWorkBuddySDK(inst, false)"
                 >
-                  <span>风控</span>
+                  <span>
+                    {{
+                      isBootstrapActive(inst.workbuddy_auth.device_token.bootstrap.state)
+                        ? '下载中…'
+                        : '一键下载并启用官方 SDK'
+                    }}
+                  </span>
                 </button>
                 <button
+                  v-if="
+                    inst.workbuddy_auth.device_token.config.sdk_enabled ||
+                    inst.workbuddy_auth.device_token.config.feeder_url
+                  "
                   type="button"
                   class="ghost sm"
-                  :disabled="Boolean(wbBusy[inst.id])"
-                  @click="openWorkBuddyAccountProxy(inst, account)"
+                  :disabled="Boolean(wbDeviceTokenBusy[inst.id])"
+                  @click="refreshWorkBuddyDeviceToken(inst)"
                 >
-                  <span>代理</span>
+                  <AppIcon name="refresh" :size="13" />
+                  <span>刷新风控令牌</span>
                 </button>
-                <button
-                  type="button"
-                  class="ghost danger sm"
-                  :disabled="Boolean(wbBusy[inst.id])"
-                  @click="logoutWorkBuddyAccount(inst, account.uid)"
-                >
-                  <AppIcon name="logout" :size="13" />
-                  <span>退出该账号</span>
+                <button type="button" class="ghost sm" @click="openWorkBuddyDeviceTokenModal(inst)">
+                  <span>风控配置</span>
                 </button>
               </div>
             </div>
+            <p v-if="!inst.workbuddy_auth.device_token.ready" class="field-hint">
+              建议先下载并启用官方 SDK 或配置风控令牌，再发起扫码登录（已吊销会话需携带真实
+              X-Device-Token 重登）。
+            </p>
+          </div>
 
-            <div
-              v-if="
-                wbProxyEditor &&
-                wbProxyEditor.instanceId === inst.id &&
-                wbProxyEditor.uid === account.uid
-              "
-              class="row"
-              style="gap: 8px; flex-wrap: wrap; align-items: center"
-            >
-              <label :for="`wb-proxy-${inst.id}-${account.uid}`" class="small muted"
-                >独立代理</label
+          <div class="pool-subcard">
+            <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+              <label :for="`wb-login-proxy-${inst.id}`" class="small muted"
+                >新登录代理（可选）</label
               >
               <input
-                :id="`wb-proxy-${inst.id}-${account.uid}`"
-                v-model="wbProxyEditor.value"
+                :id="`wb-login-proxy-${inst.id}`"
+                v-model="wbLoginProxy[inst.id]"
                 type="text"
-                style="flex: 1; min-width: 220px"
-                :placeholder="
-                  wbProxyEditor.hasAuth
-                    ? '已配置含密码代理；输入新地址覆盖或点「清除」'
-                    : 'http://mihomo:7901 或 socks5://...（留空继承接入点代理）'
-                "
+                style="flex: 1; min-width: 200px"
+                placeholder="http://mihomo:7901（留空则继承接入点代理）"
               />
               <button
                 type="button"
-                class="primary sm"
-                :disabled="Boolean(wbBusy[inst.id])"
-                @click="saveWorkBuddyAccountProxy(inst, false)"
-              >
-                <span>保存代理</span>
-              </button>
-              <button
-                v-if="account.proxy_url"
-                type="button"
                 class="ghost sm"
-                :disabled="Boolean(wbBusy[inst.id])"
-                @click="saveWorkBuddyAccountProxy(inst, true)"
+                :disabled="Boolean(wbStarting[inst.id])"
+                @click="startWorkBuddyLogin(inst)"
               >
-                <span>清除</span>
-              </button>
-              <button type="button" class="ghost sm" @click="closeWorkBuddyAccountProxy">
-                <span>取消</span>
+                <AppIcon name="lock" :size="13" />
+                <span>{{ wbStarting[inst.id] ? '发起中…' : '按此代理登录' }}</span>
               </button>
             </div>
-
-            <div
-              v-if="
-                wbDeviceTokenAccountEditor &&
-                wbDeviceTokenAccountEditor.instanceId === inst.id &&
-                wbDeviceTokenAccountEditor.uid === account.uid
-              "
-              class="stack"
-              style="gap: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bg-elevated)"
-            >
-              <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
-                <label :for="`wb-profile-${inst.id}-${account.uid}`" class="small muted">
-                  专属 Profile（可选）
-                </label>
-                <input
-                  :id="`wb-profile-${inst.id}-${account.uid}`"
-                  v-model="wbDeviceTokenAccountEditor.profile"
-                  type="text"
-                  style="flex: 1; min-width: 180px"
-                  placeholder="如 acct-1（留空共享实例风控令牌；配置后严格独立不回退）"
-                />
-                <button
-                  type="button"
-                  class="primary sm"
-                  :disabled="Boolean(wbBusy[inst.id])"
-                  @click="saveWorkBuddyAccountProfile(inst, false)"
-                >
-                  <span>保存 Profile</span>
-                </button>
-                <button
-                  v-if="account.device_token_profile"
-                  type="button"
-                  class="ghost sm"
-                  :disabled="Boolean(wbBusy[inst.id])"
-                  @click="saveWorkBuddyAccountProfile(inst, true)"
-                >
-                  <span>清除 Profile</span>
-                </button>
-              </div>
-              <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
-                <label :for="`wb-acct-dt-${inst.id}-${account.uid}`" class="small muted">
-                  单号推送令牌
-                </label>
-                <input
-                  :id="`wb-acct-dt-${inst.id}-${account.uid}`"
-                  v-model="wbDeviceTokenAccountEditor.token"
-                  type="password"
-                  autocomplete="off"
-                  style="flex: 1; min-width: 200px"
-                  placeholder="v3:...（仅驻内存，优先级最高）"
-                />
-                <button
-                  type="button"
-                  class="ghost sm"
-                  :disabled="Boolean(wbBusy[inst.id])"
-                  @click="pushWorkBuddyAccountDeviceToken(inst)"
-                >
-                  <span>推送</span>
-                </button>
-                <button
-                  v-if="account.device_token_source === 'push_account'"
-                  type="button"
-                  class="ghost sm"
-                  :disabled="Boolean(wbBusy[inst.id])"
-                  @click="clearWorkBuddyAccountDeviceToken(inst, account.uid)"
-                >
-                  <span>清除推送</span>
-                </button>
-                <button type="button" class="ghost sm" @click="closeWorkBuddyAccountDeviceToken">
-                  <span>关闭</span>
-                </button>
-              </div>
-            </div>
           </div>
 
-          <p
-            v-if="inst.workbuddy_auth?.device_token && !inst.workbuddy_auth.device_token.ready"
-            class="small muted"
-          >
-            提示：建议先点击上方「一键下载并启用官方
-            SDK」或配置风控令牌，再发起扫码登录（已吊销会话需携带真实 X-Device-Token 重登）。
-          </p>
-
-          <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
-            <label :for="`wb-login-proxy-${inst.id}`" class="small muted">新登录代理（可选）</label>
-            <input
-              :id="`wb-login-proxy-${inst.id}`"
-              v-model="wbLoginProxy[inst.id]"
-              type="text"
-              style="flex: 1; min-width: 220px"
-              placeholder="http://mihomo:7901（留空则继承接入点代理）"
-            />
-            <button
-              type="button"
-              class="ghost sm"
-              :disabled="Boolean(wbStarting[inst.id])"
-              @click="startWorkBuddyLogin(inst)"
-            >
-              <AppIcon name="lock" :size="13" />
-              <span>{{ wbStarting[inst.id] ? '发起中…' : '按此代理发起登录' }}</span>
-            </button>
-          </div>
-
-          <div
-            v-if="(inst.workbuddy_auth?.accounts.length ?? 0) > 0"
-            class="row"
-            style="gap: 8px; flex-wrap: wrap"
-          >
-            <button
-              type="button"
-              class="ghost sm"
-              :disabled="Boolean(wbBusy[inst.id])"
-              @click="refreshWorkBuddyToken(inst)"
-            >
-              <AppIcon name="refresh" :size="13" />
-              <span>刷新全部令牌</span>
-            </button>
-            <button
-              type="button"
-              class="ghost danger sm"
-              :disabled="Boolean(wbBusy[inst.id])"
-              @click="logoutWorkBuddy(inst)"
-            >
-              <AppIcon name="logout" :size="13" />
-              <span>退出全部账号</span>
-            </button>
-          </div>
-
-          <template v-if="inst.workbuddy_auth?.logins?.length">
+          <div v-if="inst.workbuddy_auth?.logins?.length" class="pool-subcard">
             <div class="row space-between">
-              <span class="small">等待完成的登录（可同时登录多个账号）：</span>
+              <span class="small">等待完成的登录（可同时登录多个账号）</span>
               <button type="button" class="ghost sm" @click="clearWorkBuddyLogins(inst)">
                 <AppIcon name="close" :size="13" />
                 <span>取消全部</span>
@@ -3992,7 +3806,266 @@ onUnmounted(() => {
                 </button>
               </template>
             </div>
-          </template>
+          </div>
+
+          <div v-if="(inst.workbuddy_auth?.accounts.length ?? 0) > 0" class="pool-account-list">
+            <div
+              v-for="account in inst.workbuddy_auth?.accounts ?? []"
+              :key="account.uid"
+              class="pool-account-card"
+            >
+              <div class="row space-between" style="gap: 8px; flex-wrap: wrap">
+                <div class="row" style="gap: 6px; flex-wrap: wrap">
+                  <strong class="small">{{ account.nickname || account.uid }}</strong>
+                  <span
+                    v-if="account.session_dead"
+                    class="badge danger"
+                    :title="workBuddyDeadTitle(account)"
+                  >
+                    会话失效
+                  </span>
+                  <span v-else-if="account.expired" class="badge danger">令牌已过期</span>
+                  <span v-else class="badge ok">正常</span>
+                  <span
+                    v-if="account.credits"
+                    class="badge"
+                    :class="account.credits.unlimited ? 'ok' : 'accent'"
+                    :title="workBuddyCreditsTitle(account.credits)"
+                  >
+                    {{ formatWorkBuddyCredits(account.credits) }}
+                  </span>
+                  <span
+                    v-if="account.travel_status"
+                    class="badge"
+                    :class="
+                      account.travel_status.state === 'traveling'
+                        ? 'accent'
+                        : account.travel_status.state === 'arrived'
+                          ? 'ok'
+                          : 'off'
+                    "
+                    :title="workBuddyTravelTitle(account.travel_status)"
+                  >
+                    {{ workBuddyTravelLabel(account.travel_status) }}
+                  </span>
+                </div>
+                <div class="row" style="gap: 6px">
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :disabled="Boolean(wbBusy[inst.id])"
+                    @click="openWorkBuddyAccountDeviceToken(inst, account)"
+                  >
+                    <span>风控</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :disabled="Boolean(wbBusy[inst.id])"
+                    @click="openWorkBuddyAccountProxy(inst, account)"
+                  >
+                    <span>代理</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost danger sm"
+                    :disabled="Boolean(wbBusy[inst.id])"
+                    @click="logoutWorkBuddyAccount(inst, account.uid)"
+                  >
+                    <span>退出</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="pool-account-meta">
+                <span v-if="account.nickname && account.uid">UID {{ account.uid }}</span>
+                <span v-if="account.device_id">
+                  · 指纹 <code>{{ shortDeviceID(account.device_id) }}</code>
+                </span>
+                <span v-if="account.proxy_url">
+                  · 代理 <code>{{ account.proxy_url }}</code>
+                </span>
+                <span
+                  v-if="account.device_token_profile"
+                  class="badge"
+                  :class="account.device_token_ready ? 'ok' : 'danger'"
+                >
+                  Profile {{ account.device_token_profile }}
+                </span>
+                <span v-else-if="account.device_token_source === 'push_account'" class="badge ok">
+                  按号风控令牌
+                </span>
+                <span
+                  v-else-if="account.device_token_ready && account.device_token_stale"
+                  class="badge warn"
+                >
+                  风控令牌陈旧
+                </span>
+                <template v-if="account.checkin_status">
+                  <span v-if="!account.checkin_status.active">· 签到活动未开启</span>
+                  <template v-else>
+                    <span>· 连签 {{ account.checkin_status.streak_days }} 天</span>
+                    <span
+                      class="badge"
+                      :class="account.checkin_status.today_checked_in ? 'ok' : 'off'"
+                    >
+                      {{ account.checkin_status.today_checked_in ? '今日已签' : '今日未签' }}
+                    </span>
+                    <span v-if="account.checkin_status.today_credit > 0">
+                      今日 +{{ account.checkin_status.today_credit }}
+                    </span>
+                    <span v-else-if="account.checkin_status.daily_credit > 0">
+                      每日 +{{ account.checkin_status.daily_credit }}
+                    </span>
+                    <span :title="workBuddyCheckinTitle(account.checkin_status)">
+                      · 累计 {{ account.checkin_status.cumulative_days }} 天
+                    </span>
+                  </template>
+                </template>
+                <span v-else-if="account.last_checkin_date">
+                  · 已签到 {{ account.last_checkin_date }}
+                </span>
+                <span v-if="!account.session_dead && !account.expired && account.expires_at">
+                  · 有效至 {{ formatTime(account.expires_at) }}
+                </span>
+              </div>
+
+              <div
+                v-if="
+                  wbProxyEditor &&
+                  wbProxyEditor.instanceId === inst.id &&
+                  wbProxyEditor.uid === account.uid
+                "
+                class="row"
+                style="gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 2px"
+              >
+                <label :for="`wb-proxy-${inst.id}-${account.uid}`" class="small muted">
+                  独立代理
+                </label>
+                <input
+                  :id="`wb-proxy-${inst.id}-${account.uid}`"
+                  v-model="wbProxyEditor.value"
+                  type="text"
+                  style="flex: 1; min-width: 200px"
+                  :placeholder="
+                    wbProxyEditor.hasAuth
+                      ? '已配置含密码代理；输入新地址覆盖或点「清除」'
+                      : 'http://mihomo:7901 或 socks5://...（留空继承接入点代理）'
+                  "
+                />
+                <button
+                  type="button"
+                  class="primary sm"
+                  :disabled="Boolean(wbBusy[inst.id])"
+                  @click="saveWorkBuddyAccountProxy(inst, false)"
+                >
+                  <span>保存代理</span>
+                </button>
+                <button
+                  v-if="account.proxy_url"
+                  type="button"
+                  class="ghost sm"
+                  :disabled="Boolean(wbBusy[inst.id])"
+                  @click="saveWorkBuddyAccountProxy(inst, true)"
+                >
+                  <span>清除</span>
+                </button>
+                <button type="button" class="ghost sm" @click="closeWorkBuddyAccountProxy">
+                  <span>取消</span>
+                </button>
+              </div>
+
+              <div
+                v-if="
+                  wbDeviceTokenAccountEditor &&
+                  wbDeviceTokenAccountEditor.instanceId === inst.id &&
+                  wbDeviceTokenAccountEditor.uid === account.uid
+                "
+                class="stack"
+                style="
+                  gap: 6px;
+                  padding: 8px 10px;
+                  border-radius: 6px;
+                  background: var(--bg-elevated);
+                "
+              >
+                <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                  <label :for="`wb-profile-${inst.id}-${account.uid}`" class="small muted">
+                    专属 Profile（可选）
+                  </label>
+                  <input
+                    :id="`wb-profile-${inst.id}-${account.uid}`"
+                    v-model="wbDeviceTokenAccountEditor.profile"
+                    type="text"
+                    style="flex: 1; min-width: 180px"
+                    placeholder="如 acct-1（留空共享实例风控令牌；配置后严格独立不回退）"
+                  />
+                  <button
+                    type="button"
+                    class="primary sm"
+                    :disabled="Boolean(wbBusy[inst.id])"
+                    @click="saveWorkBuddyAccountProfile(inst, false)"
+                  >
+                    <span>保存 Profile</span>
+                  </button>
+                  <button
+                    v-if="account.device_token_profile"
+                    type="button"
+                    class="ghost sm"
+                    :disabled="Boolean(wbBusy[inst.id])"
+                    @click="saveWorkBuddyAccountProfile(inst, true)"
+                  >
+                    <span>清除 Profile</span>
+                  </button>
+                </div>
+                <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+                  <label :for="`wb-acct-dt-${inst.id}-${account.uid}`" class="small muted">
+                    单号推送令牌
+                  </label>
+                  <input
+                    :id="`wb-acct-dt-${inst.id}-${account.uid}`"
+                    v-model="wbDeviceTokenAccountEditor.token"
+                    type="password"
+                    autocomplete="off"
+                    style="flex: 1; min-width: 180px"
+                    placeholder="v3:...（仅驻内存，优先级最高）"
+                  />
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :disabled="Boolean(wbBusy[inst.id])"
+                    @click="pushWorkBuddyAccountDeviceToken(inst)"
+                  >
+                    <span>推送</span>
+                  </button>
+                  <button
+                    v-if="account.device_token_source === 'push_account'"
+                    type="button"
+                    class="ghost sm"
+                    :disabled="Boolean(wbBusy[inst.id])"
+                    @click="clearWorkBuddyAccountDeviceToken(inst, account.uid)"
+                  >
+                    <span>清除推送</span>
+                  </button>
+                  <button type="button" class="ghost sm" @click="closeWorkBuddyAccountDeviceToken">
+                    <span>关闭</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="row" style="justify-content: flex-end">
+              <button
+                type="button"
+                class="ghost danger sm"
+                :disabled="Boolean(wbBusy[inst.id])"
+                @click="logoutWorkBuddy(inst)"
+              >
+                <AppIcon name="logout" :size="13" />
+                <span>退出全部账号</span>
+              </button>
+            </div>
+          </div>
 
           <p v-if="wbErrors[inst.id]" class="small status-bad">{{ wbErrors[inst.id] }}</p>
           <p v-if="inst.workbuddy_auth?.error" class="small status-bad">
@@ -4003,64 +4076,10 @@ onUnmounted(() => {
               (inst.workbuddy_auth?.accounts.length ?? 0) === 0 &&
               !inst.workbuddy_auth?.logins?.length
             "
-            class="small muted"
+            class="field-hint"
           >
-            尚未登录。点击下方「按此代理发起登录」获取授权链接；可重复发起以同时登录多个账号。
+            尚未登录。点击右上角「发起浏览器登录」获取授权链接；可重复发起以同时登录多个账号。
           </p>
-        </div>
-      </template>
-
-      <template #footer>
-        <div
-          v-if="activeDrawerInstance"
-          class="row space-between"
-          style="width: 100%; flex-wrap: wrap; gap: 8px"
-        >
-          <div class="row" style="gap: 6px; flex-wrap: wrap">
-            <button
-              v-if="isWorkBuddyInstance(activeDrawerInstance)"
-              type="button"
-              class="primary sm"
-              :disabled="Boolean(wbStarting[activeDrawerInstance.id])"
-              @click="startWorkBuddyLogin(activeDrawerInstance)"
-            >
-              <AppIcon name="plus" :size="13" />
-              <span>{{ wbStarting[activeDrawerInstance.id] ? '发起中…' : '发起浏览器登录' }}</span>
-            </button>
-            <button
-              v-else-if="isMiniMaxCodeInstance(activeDrawerInstance)"
-              type="button"
-              class="primary sm"
-              :disabled="Boolean(mmAuthBusy[activeDrawerInstance.id])"
-              @click="startMiniMaxCodeLogin(activeDrawerInstance)"
-            >
-              <AppIcon name="plus" :size="13" />
-              <span>{{ mmAuthBusy[activeDrawerInstance.id] ? '发起中…' : '新增授权账号' }}</span>
-            </button>
-            <button
-              v-else-if="isTraeInstance(activeDrawerInstance)"
-              type="button"
-              class="primary sm"
-              :disabled="Boolean(traeLoggingIn[activeDrawerInstance.id])"
-              @click="loginTrae(activeDrawerInstance)"
-            >
-              <AppIcon name="plus" :size="13" />
-              <span>{{ traeLoggingIn[activeDrawerInstance.id] ? '拉起中…' : '添加账号' }}</span>
-            </button>
-            <button
-              v-if="
-                isTraeInstance(activeDrawerInstance) && accountPoolCount(activeDrawerInstance) > 0
-              "
-              type="button"
-              class="ghost sm"
-              :disabled="Boolean(traeChecking[activeDrawerInstance.id])"
-              @click="checkinTrae(activeDrawerInstance)"
-            >
-              <AppIcon name="check" :size="13" />
-              <span>{{ traeChecking[activeDrawerInstance.id] ? '签到中…' : '全部签到' }}</span>
-            </button>
-          </div>
-          <button type="button" class="ghost sm" @click="closeAccountDrawer">关闭</button>
         </div>
       </template>
     </AccountPoolDrawer>
@@ -4093,123 +4112,150 @@ onUnmounted(() => {
       wide
       @close="closeModal"
     >
-      <form id="instance-form" class="stack" @submit.prevent="save">
-        <div v-if="editing.id === null" class="row space-between">
-          <div class="segmented" role="group" aria-label="端点来源">
-            <button
-              type="button"
-              :class="{ active: editing.mode === 'builtin' }"
-              :disabled="!presets.length"
-              @click="setMode('builtin')"
-            >
-              内置端点预设
-            </button>
-            <button
-              type="button"
-              :class="{ active: editing.mode === 'custom' }"
-              @click="setMode('custom')"
-            >
-              自定义端点
-            </button>
+      <form id="instance-form" class="stack edit-form-stack" @submit.prevent="save">
+        <!-- 1. 来源与内置预设 -->
+        <div class="form-section edit-card">
+          <div class="edit-card-head">
+            <span class="form-section-title">端点来源</span>
+            <div v-if="editing.id === null" class="segmented" role="group" aria-label="端点来源">
+              <button
+                type="button"
+                :class="{ active: editing.mode === 'builtin' }"
+                :disabled="!presets.length"
+                @click="setMode('builtin')"
+              >
+                内置端点预设
+              </button>
+              <button
+                type="button"
+                :class="{ active: editing.mode === 'custom' }"
+                @click="setMode('custom')"
+              >
+                自定义端点
+              </button>
+            </div>
+            <span v-else class="badge" :class="{ builtin: editing.mode === 'builtin' }">
+              {{ editing.mode === 'builtin' ? '内置预设 · 不可切换' : '自定义端点 · 不可切换' }}
+            </span>
           </div>
-          <span class="muted small">创建后来源不可切换</span>
-        </div>
-        <p v-else class="field-hint">
-          当前为{{
-            editing.mode === 'builtin' ? '内置端点预设' : '自定义端点'
-          }}，创建后不可切换来源。
-        </p>
 
-        <!-- 1. 内置预设前置：视觉卡片网格选择厂商，自动带出名称与建议模型 -->
-        <div v-if="editing.mode === 'builtin'" class="form-section">
-          <div class="row space-between">
-            <span class="form-section-title">选择内置预设</span>
-          </div>
-          <div class="preset-grid" role="radiogroup" aria-label="内置端点预设">
-            <button
-              v-for="preset in presets"
-              :key="preset.id"
-              type="button"
-              role="radio"
-              class="preset-card"
-              :class="{ active: editing.preset === preset.id }"
-              :aria-checked="editing.preset === preset.id"
-              :disabled="editing.id !== null"
-              @click="choosePreset(preset.id)"
+          <template v-if="editing.mode === 'builtin'">
+            <!-- 新建模式：视觉卡片网格选择厂商 -->
+            <div
+              v-if="editing.id === null"
+              class="preset-grid"
+              role="radiogroup"
+              aria-label="内置端点预设"
             >
-              <div class="preset-card-top">
-                <span class="preset-card-name">{{ presetLabel(preset) }}</span>
-                <span
-                  v-if="editing.preset === preset.id"
-                  class="preset-card-check"
-                  aria-hidden="true"
-                >
-                  <AppIcon name="check" :size="13" />
+              <button
+                v-for="preset in presets"
+                :key="preset.id"
+                type="button"
+                role="radio"
+                class="preset-card"
+                :class="{ active: editing.preset === preset.id }"
+                :aria-checked="editing.preset === preset.id"
+                @click="choosePreset(preset.id)"
+              >
+                <div class="preset-card-top">
+                  <span class="preset-card-name">{{ presetLabel(preset) }}</span>
+                  <span
+                    v-if="editing.preset === preset.id"
+                    class="preset-card-check"
+                    aria-hidden="true"
+                  >
+                    <AppIcon name="check" :size="13" />
+                  </span>
+                </div>
+                <span class="badge preset-card-badge">
+                  {{ preset.self_hosted ? '自托管 · API Key' : '账号池' }}
+                </span>
+              </button>
+            </div>
+
+            <!-- 编辑模式：紧凑只读来源摘要卡片 -->
+            <div v-else-if="selectedPreset" class="preset-summary-bar">
+              <div class="row" style="gap: 8px; flex-wrap: wrap">
+                <strong class="small">{{ presetLabel(selectedPreset) }}</strong>
+                <span class="badge" :class="selectedPreset.self_hosted ? '' : 'accent'">
+                  {{ selectedPreset.self_hosted ? '自托管 · API Key' : '账号池' }}
                 </span>
               </div>
-              <span class="badge preset-card-badge">
-                {{ preset.self_hosted ? '自托管 · API Key' : '账号池' }}
-              </span>
-            </button>
-          </div>
-          <div v-if="!isSelfHostedPreset && builtinEndpoints.length" class="preset-endpoint-bar">
-            <div v-for="ep in builtinEndpoints" :key="ep.protocol" class="endpoint-line">
-              <span class="badge" :class="ep.protocol">{{ ep.protocol }}</span>
-              <code class="endpoint-url">{{ ep.base_url }}</code>
+              <span class="field-hint">创建后不可更改预设类型</span>
             </div>
-          </div>
-          <p v-else-if="selectedPreset?.self_hosted" class="field-hint">
-            这是自托管网关：下方默认地址只是初始值，请按实际部署修改（容器内
-            <code>127.0.0.1</code> 指向容器自身，不是宿主机）。
+
+            <div v-if="!isSelfHostedPreset && builtinEndpoints.length" class="preset-endpoint-bar">
+              <div v-for="ep in builtinEndpoints" :key="ep.protocol" class="endpoint-line">
+                <span class="badge" :class="ep.protocol">{{ ep.protocol }}</span>
+                <code class="endpoint-url">{{ ep.base_url }}</code>
+              </div>
+            </div>
+            <p v-else-if="selectedPreset?.self_hosted" class="field-hint">
+              自托管网关：下方默认地址只是初始值，请按实际部署修改（容器内
+              <code>127.0.0.1</code> 指向容器自身，不是宿主机）。
+            </p>
+          </template>
+          <p v-else class="field-hint">
+            适用于任意兼容 OpenAI 或 Anthropic 协议的上游接口，在下方填写 Base URL 与 API Key。
           </p>
         </div>
 
         <!-- 2. 基础信息与凭证 -->
-        <div class="form-grid">
-          <div class="field">
-            <label for="instance-name">接入点名称</label>
-            <input id="instance-name" v-model="editing.name" placeholder="例如 minimax" />
+        <div class="form-section edit-card">
+          <div class="edit-card-head">
+            <span class="form-section-title">基础信息与凭证</span>
+            <span class="badge" :class="isAccountPoolPreset ? 'accent' : 'off'">
+              {{ isAccountPoolPreset ? '账号池授权' : 'API Key 鉴权' }}
+            </span>
           </div>
-
-          <div v-if="!isAccountPoolPreset" class="field">
-            <label for="instance-api-key">
-              上游 API Key
-              <span v-if="editing.id !== null && editing.keyHint" class="muted">
-                （留空保留 {{ editing.keyHint }}）
-              </span>
-            </label>
-            <div class="input-wrap">
-              <input
-                id="instance-api-key"
-                v-model="editing.apiKey"
-                :type="showApiKey ? 'text' : 'password'"
-                autocomplete="off"
-                :placeholder="editing.id === null ? 'sk-...' : '留空则保持不变'"
-              />
-              <span class="input-suffix">
-                <button
-                  type="button"
-                  class="icon-btn"
-                  :aria-label="showApiKey ? '隐藏 API Key' : '显示 API Key'"
-                  @click="showApiKey = !showApiKey"
-                >
-                  <AppIcon :name="showApiKey ? 'eye-off' : 'eye'" :size="15" />
-                </button>
-              </span>
+          <div class="form-grid">
+            <div class="field">
+              <label for="instance-name">接入点名称</label>
+              <input id="instance-name" v-model="editing.name" placeholder="例如 minimax" />
             </div>
-          </div>
-          <div v-else class="auth-info-card">
-            <AppIcon name="lock" :size="15" />
-            <div class="stack" style="gap: 2px">
-              <strong class="small">账号池认证模式</strong>
-              <p class="field-hint">{{ accountPoolAuthHint }}</p>
+
+            <div v-if="!isAccountPoolPreset" class="field">
+              <label for="instance-api-key">
+                上游 API Key
+                <span v-if="editing.id !== null && editing.keyHint" class="muted">
+                  （留空保留 {{ editing.keyHint }}）
+                </span>
+              </label>
+              <div class="input-wrap">
+                <input
+                  id="instance-api-key"
+                  v-model="editing.apiKey"
+                  :type="showApiKey ? 'text' : 'password'"
+                  autocomplete="off"
+                  :placeholder="editing.id === null ? 'sk-...' : '留空则保持不变'"
+                />
+                <span class="input-suffix">
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    :aria-label="showApiKey ? '隐藏 API Key' : '显示 API Key'"
+                    @click="showApiKey = !showApiKey"
+                  >
+                    <AppIcon :name="showApiKey ? 'eye-off' : 'eye'" :size="15" />
+                  </button>
+                </span>
+              </div>
+            </div>
+            <div v-else class="auth-info-card">
+              <AppIcon name="lock" :size="15" />
+              <div class="stack" style="gap: 2px">
+                <strong class="small">账号池认证模式</strong>
+                <p class="field-hint">{{ accountPoolAuthHint }}</p>
+              </div>
             </div>
           </div>
         </div>
 
         <!-- 2b. 自动化任务开关组（合并原先 6 份重复 checkbox-card） -->
-        <div v-if="presetCheckinMeta || isWorkBuddyPreset" class="form-section">
-          <span class="form-section-title">自动化任务</span>
+        <div v-if="presetCheckinMeta || isWorkBuddyPreset" class="form-section edit-card">
+          <div class="edit-card-head">
+            <span class="form-section-title">自动化任务</span>
+          </div>
           <div class="toggle-group">
             <div v-if="presetCheckinMeta" class="toggle-row">
               <div class="toggle-text">
@@ -4243,8 +4289,8 @@ onUnmounted(() => {
         </div>
 
         <!-- 3. 自定义端点 / 自托管端点配置 -->
-        <div v-if="editing.mode === 'custom' || isSelfHostedPreset" class="form-section">
-          <div class="row space-between">
+        <div v-if="editing.mode === 'custom' || isSelfHostedPreset" class="form-section edit-card">
+          <div class="edit-card-head">
             <span class="form-section-title">
               {{ isSelfHostedPreset ? '自托管端点地址' : '自定义协议端点' }}
             </span>
@@ -4318,8 +4364,8 @@ onUnmounted(() => {
         </div>
 
         <!-- 3b. Magpie 管理页面（从高级折叠区提级为独立专属区域） -->
-        <div v-if="isMagpiePreset" class="form-section">
-          <div class="row space-between">
+        <div v-if="isMagpiePreset" class="form-section edit-card">
+          <div class="edit-card-head">
             <span class="form-section-title">Magpie 管理页面（可选）</span>
             <span class="badge">控制台内嵌代理</span>
           </div>
@@ -4357,8 +4403,8 @@ onUnmounted(() => {
         </div>
 
         <!-- 4. 支持的模型 + 候选查询 -->
-        <div class="form-section">
-          <div class="row space-between">
+        <div class="form-section edit-card">
+          <div class="edit-card-head">
             <label v-if="!isWorkBuddyPreset" for="instance-models" class="form-section-title">
               支持的上游模型（每行一个，必填）
             </label>
@@ -5033,10 +5079,74 @@ onUnmounted(() => {
 /* 接入点卡片内部双栏布局 */
 .instance-card {
   gap: 14px;
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.instance-card:hover {
+  border-color: var(--border-strong);
+}
+
+.instance-card.is-degraded {
+  border-color: var(--danger-border);
+}
+
+.instance-card-head {
+  align-items: center;
+  gap: 10px 14px;
+  flex-wrap: wrap;
 }
 
 .instance-title-row {
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.instance-health-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.instance-health-dot.ok {
+  background: var(--ok);
+}
+
+.instance-health-dot.warn {
+  background: var(--warn);
+}
+
+.instance-health-dot.danger {
+  background: var(--danger);
+}
+
+.instance-health-dot.muted {
+  background: var(--text-muted);
+}
+
+.instance-card-actions {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.instance-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.instance-meta-items {
+  gap: 6px 14px;
+  flex-wrap: wrap;
+}
+
+.instance-meta-refs {
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -5075,6 +5185,40 @@ onUnmounted(() => {
   border-top: 1px solid var(--border-subtle);
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+
+/* 新建 / 编辑弹窗统一分组卡片 */
+.edit-form-stack {
+  gap: 12px;
+}
+
+.edit-card {
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.edit-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.preset-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
 }
 
 /* 弹窗内 4x2 预设选择卡片网格 */

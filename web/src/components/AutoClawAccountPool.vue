@@ -254,29 +254,31 @@ function formatWallets(acct: AutoClawAccountView): string {
 </script>
 
 <template>
-  <div class="autoclaw-pool">
-    <div class="row space-between autoclaw-header">
-      <div class="row autoclaw-title-group">
-        <strong>AutoClaw 国内账号池</strong>
-        <span class="badge">{{ props.auth?.accounts.length ?? 0 }} 个账号</span>
+  <div class="pool-panel">
+    <div class="pool-panel-head">
+      <div class="row" style="gap: 8px; flex-wrap: wrap">
+        <span class="pool-panel-title">AutoClaw 国内账号池</span>
+        <span class="badge" :class="(props.auth?.accounts.length ?? 0) > 0 ? 'ok' : 'off'">
+          {{ props.auth?.accounts.length ?? 0 }} 个账号
+        </span>
       </div>
-      <div class="row autoclaw-actions">
-        <button type="button" class="primary sm" @click="toggleForm('sms')">
-          <AppIcon name="plus" :size="13" />
-          {{ activeForm === 'sms' ? '收起' : '短信登录' }}
-        </button>
+      <div class="row" style="gap: 6px; flex-wrap: wrap">
         <button type="button" class="ghost sm" @click="toggleForm('token')">
           {{ activeForm === 'token' ? '收起' : '粘贴 Token' }}
+        </button>
+        <button type="button" class="primary sm" @click="toggleForm('sms')">
+          <AppIcon name="plus" :size="13" />
+          <span>{{ activeForm === 'sms' ? '收起' : '短信登录' }}</span>
         </button>
       </div>
     </div>
 
-    <p v-if="errorText" class="autoclaw-msg autoclaw-err" role="alert">{{ errorText }}</p>
-    <p v-if="noticeText" class="autoclaw-msg autoclaw-ok" role="status">{{ noticeText }}</p>
+    <p v-if="errorText" class="small status-bad" role="alert">{{ errorText }}</p>
+    <p v-if="noticeText" class="small status-ok" role="status">{{ noticeText }}</p>
 
-    <div v-if="activeForm === 'sms'" class="autoclaw-form-card">
-      <div v-if="!smsChallengeId" class="autoclaw-form-grid">
-        <div class="autoclaw-field">
+    <div v-if="activeForm === 'sms'" class="pool-subcard">
+      <div v-if="!smsChallengeId" class="form-grid">
+        <div class="field">
           <label :for="`autoclaw-phone-${props.instanceId}`">手机号（+86）</label>
           <input
             :id="`autoclaw-phone-${props.instanceId}`"
@@ -285,7 +287,7 @@ function formatWallets(acct: AutoClawAccountView): string {
             placeholder="13800138000"
           />
         </div>
-        <div class="autoclaw-field">
+        <div class="field">
           <label :for="`autoclaw-sms-proxy-${props.instanceId}`">代理地址（可选）</label>
           <input
             :id="`autoclaw-sms-proxy-${props.instanceId}`"
@@ -294,7 +296,7 @@ function formatWallets(acct: AutoClawAccountView): string {
             placeholder="http://127.0.0.1:7890"
           />
         </div>
-        <div class="row autoclaw-form-actions">
+        <div class="row span-2" style="gap: 6px">
           <button
             type="button"
             class="primary sm"
@@ -306,8 +308,8 @@ function formatWallets(acct: AutoClawAccountView): string {
         </div>
       </div>
 
-      <div v-else class="autoclaw-form-grid">
-        <div class="autoclaw-field">
+      <div v-else class="form-grid">
+        <div class="field span-2">
           <label :for="`autoclaw-code-${props.instanceId}`">
             验证码（已发送至 {{ smsPhoneMask }}）
           </label>
@@ -318,7 +320,7 @@ function formatWallets(acct: AutoClawAccountView): string {
             placeholder="请输入收到的短信验证码"
           />
         </div>
-        <div class="row autoclaw-form-actions">
+        <div class="row span-2" style="gap: 6px">
           <button
             type="button"
             class="primary sm"
@@ -332,9 +334,9 @@ function formatWallets(acct: AutoClawAccountView): string {
       </div>
     </div>
 
-    <div v-if="activeForm === 'token'" class="autoclaw-form-card">
-      <div class="autoclaw-form-grid">
-        <div class="autoclaw-field">
+    <div v-if="activeForm === 'token'" class="pool-subcard">
+      <div class="form-grid">
+        <div class="field span-2">
           <label :for="`autoclaw-at-${props.instanceId}`">accessToken（必填）</label>
           <input
             :id="`autoclaw-at-${props.instanceId}`"
@@ -343,7 +345,7 @@ function formatWallets(acct: AutoClawAccountView): string {
             placeholder="自动剥离 Bearer 前缀"
           />
         </div>
-        <div class="autoclaw-field">
+        <div class="field">
           <label :for="`autoclaw-rt-${props.instanceId}`">refreshToken（可选）</label>
           <input
             :id="`autoclaw-rt-${props.instanceId}`"
@@ -352,7 +354,7 @@ function formatWallets(acct: AutoClawAccountView): string {
             placeholder="留空则到期后需重新粘贴"
           />
         </div>
-        <div class="autoclaw-field">
+        <div class="field">
           <label :for="`autoclaw-tok-proxy-${props.instanceId}`">代理地址（可选）</label>
           <input
             :id="`autoclaw-tok-proxy-${props.instanceId}`"
@@ -361,7 +363,7 @@ function formatWallets(acct: AutoClawAccountView): string {
             placeholder="http://127.0.0.1:7890"
           />
         </div>
-        <div class="row autoclaw-form-actions">
+        <div class="row span-2" style="gap: 6px">
           <button
             type="button"
             class="primary sm"
@@ -374,20 +376,20 @@ function formatWallets(acct: AutoClawAccountView): string {
       </div>
     </div>
 
-    <div v-if="(props.auth?.accounts.length ?? 0) === 0" class="muted autoclaw-empty">
-      暂无已登录账号，请点击「短信登录」或「粘贴 Token」添加 AutoClaw 国内账号。
+    <div v-if="(props.auth?.accounts.length ?? 0) === 0" class="field-hint">
+      暂无已登录账号，请点击右上角「短信登录」或「粘贴 Token」添加 AutoClaw 国内账号。
     </div>
 
-    <div v-else class="autoclaw-account-list">
-      <div v-for="acct in props.auth?.accounts ?? []" :key="acct.uid" class="autoclaw-account-row">
-        <div class="row space-between autoclaw-account-top">
-          <div class="row autoclaw-account-id">
-            <strong>{{ acct.display_name || acct.phone_mask || acct.uid }}</strong>
-            <span v-if="acct.session_dead" class="badge bad">已失效</span>
+    <div v-else class="pool-account-list">
+      <div v-for="acct in props.auth?.accounts ?? []" :key="acct.uid" class="pool-account-card">
+        <div class="row space-between" style="gap: 8px; flex-wrap: wrap">
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <strong class="small">{{ acct.display_name || acct.phone_mask || acct.uid }}</strong>
+            <span v-if="acct.session_dead" class="badge danger">已失效</span>
             <span v-else class="badge ok">正常</span>
-            <span v-if="!acct.has_refresh_token" class="badge">无 RT</span>
+            <span v-if="!acct.has_refresh_token" class="badge off">无 RT</span>
           </div>
-          <div class="row autoclaw-actions">
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
             <button
               type="button"
               class="ghost sm"
@@ -417,25 +419,28 @@ function formatWallets(acct: AutoClawAccountView): string {
           </div>
         </div>
 
-        <div class="muted autoclaw-account-meta">
+        <div class="pool-account-meta">
           <span>{{ formatWallets(acct) }}</span>
-          <span v-if="acct.proxy_url">· 代理 {{ acct.proxy_url }}</span>
+          <span v-if="acct.proxy_url"
+            >· 代理 <code>{{ acct.proxy_url }}</code></span
+          >
           <span v-if="acct.last_checkin_date">
             · 最近签到 {{ acct.last_checkin_date }}（{{
               acct.last_checkin_message || acct.last_checkin_outcome
             }}）
           </span>
         </div>
-        <div v-if="acct.session_dead && acct.dead_reason" class="autoclaw-err autoclaw-inline-note">
+        <div v-if="acct.session_dead && acct.dead_reason" class="small status-bad">
           {{ acct.dead_reason }}
         </div>
 
-        <div v-if="editingProxyUid === acct.uid" class="row autoclaw-inline-edit">
-          <label :for="`autoclaw-edit-proxy-${acct.uid}`" class="sr-only">账号代理</label>
+        <div v-if="editingProxyUid === acct.uid" class="row" style="gap: 6px; margin-top: 2px">
+          <label :for="`autoclaw-edit-proxy-${acct.uid}`" class="visually-hidden">账号代理</label>
           <input
             :id="`autoclaw-edit-proxy-${acct.uid}`"
             v-model="editingProxyValue"
             type="text"
+            style="flex: 1"
             placeholder="http/https/socks5 代理地址（留空清除）"
           />
           <button
@@ -452,130 +457,3 @@ function formatWallets(acct: AutoClawAccountView): string {
     </div>
   </div>
 </template>
-
-<style scoped>
-.autoclaw-pool {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.autoclaw-header {
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.autoclaw-title-group {
-  gap: 8px;
-  align-items: center;
-}
-
-.autoclaw-actions {
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.autoclaw-form-card {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-soft, var(--surface));
-}
-
-.autoclaw-form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 8px;
-  align-items: end;
-}
-
-.autoclaw-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.autoclaw-field label {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.autoclaw-form-actions {
-  gap: 6px;
-}
-
-.autoclaw-account-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.autoclaw-account-row {
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.autoclaw-account-top {
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.autoclaw-account-id {
-  gap: 6px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-.autoclaw-account-meta {
-  font-size: 12px;
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.autoclaw-inline-edit {
-  gap: 6px;
-  margin-top: 4px;
-}
-
-.autoclaw-inline-edit input {
-  flex: 1;
-}
-
-.autoclaw-inline-note {
-  font-size: 12px;
-}
-
-.autoclaw-msg {
-  font-size: 12px;
-  margin: 0;
-}
-
-.autoclaw-err {
-  color: var(--danger, #dc2626);
-}
-
-.autoclaw-ok {
-  color: var(--ok, #16a34a);
-}
-
-.autoclaw-empty {
-  font-size: 12px;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-</style>

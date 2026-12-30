@@ -221,15 +221,15 @@ function formatPoints(acct: LoomyAccountView): string {
 </script>
 
 <template>
-  <div class="quota-box loomy-pool">
-    <div class="row space-between loomy-header">
-      <div class="row loomy-title-group">
-        <span class="quota-title">Loomy 账号池</span>
-        <span class="badge" :class="(props.auth?.accounts.length ?? 0) > 0 ? 'ok' : ''">
+  <div class="pool-panel">
+    <div class="pool-panel-head">
+      <div class="row" style="gap: 8px; flex-wrap: wrap">
+        <span class="pool-panel-title">Loomy 账号池</span>
+        <span class="badge" :class="(props.auth?.accounts.length ?? 0) > 0 ? 'ok' : 'off'">
           {{ props.auth?.accounts.length ?? 0 }} 个账号
         </span>
       </div>
-      <div class="row loomy-actions">
+      <div class="row" style="gap: 6px; flex-wrap: wrap">
         <button type="button" class="ghost sm" :disabled="refreshing" @click="refreshPoints">
           <AppIcon name="refresh" :size="13" />
           <span>{{ refreshing ? '刷新中…' : '刷新积分' }}</span>
@@ -243,19 +243,19 @@ function formatPoints(acct: LoomyAccountView): string {
           <AppIcon name="check" :size="13" />
           <span>{{ checking ? '签到中…' : '全部签到' }}</span>
         </button>
-        <button type="button" class="ghost sm" @click="toggleSmsForm">
+        <button type="button" class="primary sm" @click="toggleSmsForm">
           <AppIcon name="plus" :size="13" />
           <span>{{ showSmsForm ? '收起' : '短信登录' }}</span>
         </button>
       </div>
     </div>
 
-    <p v-if="errorText" class="loomy-msg loomy-err">{{ errorText }}</p>
-    <p v-else-if="noticeText" class="loomy-msg loomy-ok">{{ noticeText }}</p>
+    <p v-if="errorText" class="small status-bad">{{ errorText }}</p>
+    <p v-else-if="noticeText" class="small status-ok">{{ noticeText }}</p>
 
-    <div v-if="showSmsForm" class="loomy-sms-card">
-      <div v-if="!smsChallengeId" class="loomy-form-grid">
-        <div class="loomy-field">
+    <div v-if="showSmsForm" class="pool-subcard">
+      <div v-if="!smsChallengeId" class="form-grid">
+        <div class="field">
           <label :for="`loomy-phone-${props.instanceId}`">手机号</label>
           <input
             :id="`loomy-phone-${props.instanceId}`"
@@ -264,7 +264,7 @@ function formatPoints(acct: LoomyAccountView): string {
             placeholder="11 位中国大陆手机号"
           />
         </div>
-        <div class="loomy-field">
+        <div class="field">
           <label :for="`loomy-proxy-${props.instanceId}`">账号代理（可选）</label>
           <input
             :id="`loomy-proxy-${props.instanceId}`"
@@ -273,7 +273,7 @@ function formatPoints(acct: LoomyAccountView): string {
             placeholder="留空继承实例代理"
           />
         </div>
-        <div class="row loomy-sms-actions">
+        <div class="row span-2" style="gap: 6px">
           <button
             type="button"
             class="primary sm"
@@ -285,8 +285,8 @@ function formatPoints(acct: LoomyAccountView): string {
         </div>
       </div>
 
-      <div v-else class="loomy-form-grid">
-        <div class="loomy-field">
+      <div v-else class="form-grid">
+        <div class="field span-2">
           <label :for="`loomy-code-${props.instanceId}`">
             验证码（已发送至 {{ smsPhoneMask }}）
           </label>
@@ -298,7 +298,7 @@ function formatPoints(acct: LoomyAccountView): string {
             placeholder="请输入 6 位数字验证码"
           />
         </div>
-        <div class="row loomy-sms-actions">
+        <div class="row span-2" style="gap: 6px">
           <button
             type="button"
             class="primary sm"
@@ -312,19 +312,19 @@ function formatPoints(acct: LoomyAccountView): string {
       </div>
     </div>
 
-    <div v-if="(props.auth?.accounts.length ?? 0) === 0" class="muted loomy-empty">
-      暂无已登录账号，请点击「短信登录」添加 Loomy 账号（14 天会话，失效后需重新短信登录）。
+    <div v-if="(props.auth?.accounts.length ?? 0) === 0" class="field-hint">
+      暂无已登录账号，请点击右上角「短信登录」添加 Loomy 账号（14 天会话，失效后需重新短信登录）。
     </div>
 
-    <div v-else class="loomy-account-list">
-      <div v-for="acct in props.auth?.accounts ?? []" :key="acct.uid" class="loomy-account-row">
-        <div class="row space-between loomy-account-top">
-          <div class="row loomy-account-id">
-            <strong>{{ acct.phone_mask }}</strong>
-            <span v-if="acct.session_dead" class="badge bad">已失效</span>
+    <div v-else class="pool-account-list">
+      <div v-for="acct in props.auth?.accounts ?? []" :key="acct.uid" class="pool-account-card">
+        <div class="row space-between" style="gap: 8px; flex-wrap: wrap">
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <strong class="small">{{ acct.phone_mask }}</strong>
+            <span v-if="acct.session_dead" class="badge danger">已失效</span>
             <span v-else class="badge ok">正常</span>
           </div>
-          <div class="row loomy-actions">
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
             <button
               type="button"
               class="ghost sm"
@@ -345,25 +345,28 @@ function formatPoints(acct: LoomyAccountView): string {
           </div>
         </div>
 
-        <div class="muted loomy-account-meta">
+        <div class="pool-account-meta">
           <span>{{ formatPoints(acct) }}</span>
-          <span v-if="acct.proxy_url">· 代理 {{ acct.proxy_url }}</span>
+          <span v-if="acct.proxy_url"
+            >· 代理 <code>{{ acct.proxy_url }}</code></span
+          >
           <span v-if="acct.last_checkin_date">
             · 最近签到 {{ acct.last_checkin_date }}（{{
               acct.last_checkin_outcome === 'done' ? '已确认' : '失败'
             }}）
           </span>
         </div>
-        <div v-if="acct.session_dead && acct.dead_reason" class="loomy-err loomy-inline-note">
+        <div v-if="acct.session_dead && acct.dead_reason" class="small status-bad">
           {{ acct.dead_reason }}
         </div>
 
-        <div v-if="editingProxyUid === acct.uid" class="row loomy-inline-edit">
-          <label :for="`loomy-edit-proxy-${acct.uid}`" class="sr-only">账号代理</label>
+        <div v-if="editingProxyUid === acct.uid" class="row" style="gap: 6px; margin-top: 2px">
+          <label :for="`loomy-edit-proxy-${acct.uid}`" class="visually-hidden">账号代理</label>
           <input
             :id="`loomy-edit-proxy-${acct.uid}`"
             v-model="editingProxyValue"
             type="text"
+            style="flex: 1"
             placeholder="http/https/socks5 代理地址（留空清除）"
           />
           <button
@@ -380,130 +383,3 @@ function formatPoints(acct: LoomyAccountView): string {
     </div>
   </div>
 </template>
-
-<style scoped>
-.loomy-pool {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.loomy-header {
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.loomy-title-group {
-  gap: 8px;
-  align-items: center;
-}
-
-.loomy-actions {
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.loomy-sms-card {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-soft, var(--surface));
-}
-
-.loomy-form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 8px;
-  align-items: end;
-}
-
-.loomy-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.loomy-field label {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.loomy-sms-actions {
-  gap: 6px;
-}
-
-.loomy-account-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.loomy-account-row {
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.loomy-account-top {
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.loomy-account-id {
-  gap: 6px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-.loomy-account-meta {
-  font-size: 12px;
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.loomy-inline-edit {
-  gap: 6px;
-  margin-top: 4px;
-}
-
-.loomy-inline-edit input {
-  flex: 1;
-}
-
-.loomy-inline-note {
-  font-size: 12px;
-}
-
-.loomy-msg {
-  font-size: 12px;
-  margin: 0;
-}
-
-.loomy-err {
-  color: var(--danger, #dc2626);
-}
-
-.loomy-ok {
-  color: var(--ok, #16a34a);
-}
-
-.loomy-empty {
-  font-size: 12px;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-</style>

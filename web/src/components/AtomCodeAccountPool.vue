@@ -219,11 +219,11 @@ function formatExpiry(unix?: number): string {
 </script>
 
 <template>
-  <div class="quota-box">
-    <div class="row space-between" style="flex-wrap: wrap; gap: 8px">
-      <div class="row" style="gap: 8px">
-        <span class="quota-title">AtomCode 账号池</span>
-        <span class="badge" :class="auth?.status === 'ready' ? 'ok' : 'muted'">
+  <div class="pool-panel">
+    <div class="pool-panel-head">
+      <div class="row" style="gap: 8px; flex-wrap: wrap">
+        <span class="pool-panel-title">AtomCode 账号池</span>
+        <span class="badge" :class="auth?.status === 'ready' ? 'ok' : 'off'">
           {{
             auth?.status === 'pending'
               ? '等待授权'
@@ -237,21 +237,21 @@ function formatExpiry(unix?: number): string {
       </div>
       <div class="row" style="gap: 6px; flex-wrap: wrap">
         <button
+          v-if="(auth?.accounts.length ?? 0) > 0"
           type="button"
-          class="btn btn-sm btn-primary"
+          class="ghost sm"
+          :disabled="checking"
+          @click="runCheckin()"
+        >
+          {{ checking ? '领取中…' : '全部领取' }}
+        </button>
+        <button
+          type="button"
+          class="primary sm"
           :disabled="startingLogin"
           @click="startBrowserLogin"
         >
           {{ startingLogin ? '发起中…' : '添加账号（OAuth）' }}
-        </button>
-        <button
-          v-if="(auth?.accounts.length ?? 0) > 0"
-          type="button"
-          class="btn btn-sm"
-          :disabled="checking"
-          @click="runCheckin()"
-        >
-          {{ checking ? '领取中…' : '领取/签到' }}
         </button>
       </div>
     </div>
@@ -259,40 +259,48 @@ function formatExpiry(unix?: number): string {
     <p v-if="errorText || auth?.error" class="small status-bad">
       {{ errorText || auth?.error }}
     </p>
-    <p v-if="noticeText" class="small muted">{{ noticeText }}</p>
+    <p v-if="noticeText" class="small status-ok">{{ noticeText }}</p>
 
-    <div v-if="auth?.status === 'pending'" class="row space-between small" style="gap: 8px">
-      <span class="muted">
-        请在浏览器完成 AtomGit 授权
-        <a v-if="auth.login_url" :href="auth.login_url" target="_blank" rel="noopener noreferrer">
-          重新打开登录页
-        </a>
-      </span>
-      <button type="button" class="btn btn-sm" :disabled="cancellingLogin" @click="cancelLogin">
-        取消登录
-      </button>
+    <div v-if="auth?.status === 'pending'" class="pool-subcard">
+      <div class="row space-between small" style="gap: 8px; flex-wrap: wrap">
+        <span class="muted">
+          请在浏览器完成 AtomGit 授权
+          <a v-if="auth.login_url" :href="auth.login_url" target="_blank" rel="noopener noreferrer">
+            重新打开登录页
+          </a>
+        </span>
+        <button
+          type="button"
+          class="ghost danger sm"
+          :disabled="cancellingLogin"
+          @click="cancelLogin"
+        >
+          取消登录
+        </button>
+      </div>
     </div>
 
-    <div v-if="(auth?.accounts.length ?? 0) > 0" class="stack" style="gap: 6px">
-      <div
-        v-for="acct in auth?.accounts ?? []"
-        :key="acct.uid"
-        class="stack"
-        style="gap: 4px; padding: 8px; border: 1px solid var(--border); border-radius: 6px"
-      >
-        <div class="row space-between" style="flex-wrap: wrap; gap: 6px">
+    <div v-if="(auth?.accounts.length ?? 0) === 0 && auth?.status !== 'pending'" class="field-hint">
+      暂无已登录账号，请点击右上角「添加账号（OAuth）」完成 AtomGit 浏览器授权。
+    </div>
+
+    <div v-else-if="(auth?.accounts.length ?? 0) > 0" class="pool-account-list">
+      <div v-for="acct in auth?.accounts ?? []" :key="acct.uid" class="pool-account-card">
+        <div class="row space-between" style="flex-wrap: wrap; gap: 8px">
           <div class="row" style="gap: 6px; flex-wrap: wrap">
-            <strong>{{ acct.email || acct.name || acct.account_id || acct.uid }}</strong>
-            <span class="badge" :class="acct.status === 'active' ? 'ok' : 'bad'">
+            <strong class="small">{{
+              acct.email || acct.name || acct.account_id || acct.uid
+            }}</strong>
+            <span class="badge" :class="acct.status === 'active' ? 'ok' : 'danger'">
               {{ acct.status === 'active' ? '有效' : '过期' }}
             </span>
-            <span v-if="acct.source" class="badge muted">{{ acct.source }}</span>
-            <span v-if="acct.quota?.plan" class="badge muted">{{ acct.quota.plan }}</span>
+            <span v-if="acct.source" class="badge">{{ acct.source }}</span>
+            <span v-if="acct.quota?.plan" class="badge accent">{{ acct.quota.plan }}</span>
           </div>
           <div class="row" style="gap: 6px; flex-wrap: wrap">
             <button
               type="button"
-              class="btn btn-sm"
+              class="ghost sm"
               :disabled="busyUid === acct.uid"
               @click="runCheckin(acct.uid)"
             >
@@ -300,7 +308,7 @@ function formatExpiry(unix?: number): string {
             </button>
             <button
               type="button"
-              class="btn btn-sm"
+              class="ghost sm"
               title="后台会自动续期，点击可立即刷新令牌与套餐状态"
               :disabled="busyUid === acct.uid"
               @click="refreshAccount(acct.uid)"
@@ -309,7 +317,7 @@ function formatExpiry(unix?: number): string {
             </button>
             <button
               type="button"
-              class="btn btn-sm"
+              class="ghost sm"
               :disabled="busyUid === acct.uid"
               @click="startEditProxy(acct)"
             >
@@ -317,7 +325,7 @@ function formatExpiry(unix?: number): string {
             </button>
             <button
               type="button"
-              class="btn btn-sm"
+              class="ghost danger sm"
               :disabled="busyUid === acct.uid"
               @click="removeAccount(acct)"
             >
@@ -325,26 +333,22 @@ function formatExpiry(unix?: number): string {
             </button>
           </div>
         </div>
-        <div class="row small muted" style="gap: 12px; flex-wrap: wrap">
+        <div class="pool-account-meta">
           <span
-            >UID：<code>{{ acct.uid }}</code></span
+            >UID <code>{{ acct.uid }}</code></span
           >
-          <span v-if="acct.expires_at">令牌到期：{{ formatExpiry(acct.expires_at) }}</span>
+          <span v-if="acct.expires_at">· 令牌到期 {{ formatExpiry(acct.expires_at) }}</span>
           <span v-if="acct.proxy_url"
-            >代理：<code>{{ acct.proxy_url }}</code></span
+            >· 代理 <code>{{ acct.proxy_url }}</code></span
           >
           <span v-if="acct.last_checkin_date">
-            最近领取：{{ acct.last_checkin_date }}
+            · 最近领取 {{ acct.last_checkin_date }}
             <template v-if="acct.last_checkin_message"
               >（{{ acct.last_checkin_message }}）</template
             >
           </span>
         </div>
-        <div
-          v-if="acct.quota?.windows?.length"
-          class="row small muted"
-          style="gap: 12px; flex-wrap: wrap"
-        >
+        <div v-if="acct.quota?.windows?.length" class="pool-account-meta">
           <span v-for="w in acct.quota.windows" :key="`${w.unit}:${w.span_seconds}`">
             {{ w.name }}：
             <template v-if="w.limit">
@@ -355,12 +359,12 @@ function formatExpiry(unix?: number): string {
             <template v-else>{{ Math.round(w.used_pct) }}%</template>
           </span>
           <span v-if="acct.quota.expires_at">
-            套餐到期：{{ new Date(acct.quota.expires_at).toLocaleString() }}
+            · 套餐到期 {{ new Date(acct.quota.expires_at).toLocaleString() }}
           </span>
         </div>
         <p v-if="acct.last_error" class="small status-bad">{{ acct.last_error }}</p>
-        <div v-if="editingProxyUid === acct.uid" class="row" style="gap: 6px">
-          <label :for="`atomcode-proxy-${instanceId}-${acct.uid}`" class="sr-only">
+        <div v-if="editingProxyUid === acct.uid" class="row" style="gap: 6px; margin-top: 2px">
+          <label :for="`atomcode-proxy-${instanceId}-${acct.uid}`" class="visually-hidden">
             账号代理地址
           </label>
           <input
@@ -370,10 +374,8 @@ function formatExpiry(unix?: number): string {
             placeholder="http://127.0.0.1:7890（留空清除）"
             style="flex: 1"
           />
-          <button type="button" class="btn btn-sm btn-primary" @click="saveProxy(acct.uid)">
-            保存
-          </button>
-          <button type="button" class="btn btn-sm" @click="cancelEditProxy">取消</button>
+          <button type="button" class="primary sm" @click="saveProxy(acct.uid)">保存</button>
+          <button type="button" class="ghost sm" @click="cancelEditProxy">取消</button>
         </div>
       </div>
     </div>

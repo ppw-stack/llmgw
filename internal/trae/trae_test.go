@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -464,6 +465,41 @@ func TestV5StreamErrorEventPropagated(t *testing.T) {
 	}
 	if strings.Contains(sText, "data: [DONE]") {
 		t.Fatalf("did not expect [DONE] after error event, got: %s", sText)
+	}
+}
+
+func TestFetchModelsReturnsStructuredHTTPError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		status int
+	}{
+		{"unauthorized", http.StatusUnauthorized},
+		{"forbidden", http.StatusForbidden},
+		{"server-error", http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"message":"trae upstream error (HTTP ` + http.StatusText(tc.status) + `)"}`))
+			}))
+			defer srv.Close()
+
+			c := &Client{HTTP: srv.Client(), Site: Site{APIHost: srv.URL}}
+			_, err := c.FetchModels(context.Background(), AuthState{AccessToken: "tok", DeviceID: "123456789012345"})
+			if err == nil {
+				t.Fatalf("expected error for HTTP %d", tc.status)
+			}
+			var httpErr *HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("expected *HTTPError, got %T: %v", err, err)
+			}
+			if httpErr.Status != tc.status {
+				t.Fatalf("HTTPError.Status = %d, want %d", httpErr.Status, tc.status)
+			}
+		})
 	}
 }
 

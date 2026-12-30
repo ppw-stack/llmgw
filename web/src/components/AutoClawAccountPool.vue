@@ -399,10 +399,11 @@ function formatWallets(acct: AutoClawAccountView): string {
             <button
               type="button"
               class="ghost sm"
+              title="后台会自动续期，点击可立即刷新令牌与余额"
               :disabled="busyUid === acct.uid || !acct.has_refresh_token"
               @click="refreshAccount(acct.uid)"
             >
-              刷新令牌
+              刷新
             </button>
             <button type="button" class="ghost sm" @click="openProxyEdit(acct)">代理</button>
             <button

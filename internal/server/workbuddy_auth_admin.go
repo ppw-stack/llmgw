@@ -446,6 +446,79 @@ func formatOptionalTime(t time.Time) string {
 // /models route, so the query uses a stored logged-in account token against
 // /v2/enterprises/personal/models. Without a saved logged-in instance it
 // falls back to the preset suggestions together with a warning.
+func (s *Server) testWorkBuddyInstance(parent context.Context, rec store.InstanceRecord) instanceTestResponse {
+	res := endpointTestResult{
+		Protocol: "openai",
+		BaseURL:  presetOpenAIBaseURL(rec),
+	}
+	accounts, err := s.decryptWorkBuddyAccounts(rec)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("读取 WorkBuddy 账号池失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	now := s.workbuddy.now()
+	var chosen *workbuddy.StoredAuth
+	for i := range accounts {
+		if accounts[i].AccessToken == "" || accounts[i].SessionDead {
+			continue
+		}
+		if !accounts[i].RefreshExpiresAt.IsZero() && !now.Before(accounts[i].RefreshExpiresAt) {
+			continue
+		}
+		chosen = &accounts[i]
+		break
+	}
+	if chosen == nil {
+		for i := range accounts {
+			if accounts[i].AccessToken != "" && !accounts[i].SessionDead {
+				chosen = &accounts[i]
+				break
+			}
+		}
+	}
+	if chosen == nil || chosen.AccessToken == "" {
+		res.Status = "auth_error"
+		res.Message = "暂无可用 WorkBuddy 登录账号，请先在「管理账号」中登录"
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	client, err := s.workBuddyClient(rec)
+	if err != nil {
+		sanitized := netproxy.SanitizeError(err, s.workBuddyAccountProxyURL(rec, chosen.ProxyURL))
+		s.log.Warn("workbuddy client init failed", "instance_id", rec.ID, "err", sanitized)
+		res.Status = "error"
+		res.Message = sanitized
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, rec, *chosen), instanceTestTimeout)
+	defer cancel()
+	start := time.Now()
+	models, err := client.ListModels(ctx, chosen.AccessToken, chosen.Account.UID, chosen.Domain)
+	res.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		sanitized := netproxy.SanitizeError(err, s.workBuddyAccountProxyURL(rec, chosen.ProxyURL))
+		var apiErr *workbuddy.APIError
+		if workbuddy.IsUnauthorized(err) || (errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden) {
+			res.Status = "auth_error"
+			res.Message = "账号凭证已失效，请刷新或重新登录 WorkBuddy 账号"
+		} else {
+			res.Status = "error"
+			res.Message = sanitized
+		}
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	res.OK = true
+	res.Status = "ok"
+	res.HTTPStatus = http.StatusOK
+	res.ModelCount = len(models)
+	if len(models) > 0 {
+		res.Message = fmt.Sprintf("连接正常（返回 %d 个模型）", len(models))
+	} else {
+		res.Message = "连接正常"
+	}
+	return instanceTestResponse{OK: true, Endpoints: []endpointTestResult{res}}
+}
+
 func (s *Server) adminWorkBuddyPresetModels(w http.ResponseWriter, r *http.Request, existing *store.InstanceRecord, pr preset.Preset) {
 	suggested, err := config.PresetModels(pr.ID)
 	if err != nil {
@@ -1537,9 +1610,11 @@ func (s *Server) refreshWorkBuddyOnce(parent context.Context) {
 	s.refreshWorkBuddyCheckinStatusOnce(parent)
 	s.refreshWorkBuddyCreditsOnce(parent)
 	s.checkinMiniMaxCodeOnce(parent)
+	s.refreshTraeOnce(parent)
 	s.checkinTraeOnce(parent)
 	s.refreshLoomyOnce(parent)
 	s.checkinLoomyOnce(parent)
+	s.refreshAtomCodeOnce(parent)
 	s.checkinAtomCodeOnce(parent)
 	s.refreshAutoClawOnce(parent)
 	s.checkinAutoClawOnce(parent)

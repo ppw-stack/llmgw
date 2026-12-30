@@ -11,6 +11,23 @@ import (
 	"strings"
 )
 
+// HTTPError reports a non-2xx HTTP response from the Trae CN model catalog
+// endpoints so callers can classify failures by status code instead of
+// matching substrings in the error text.
+type HTTPError struct {
+	Status int
+	Op     string
+}
+
+// Error formats the HTTP error as "<Op> HTTP <Status>" when Op is set,
+// falling back to "trae HTTP <Status>" otherwise.
+func (e *HTTPError) Error() string {
+	if e.Op != "" {
+		return fmt.Sprintf("%s HTTP %d", e.Op, e.Status)
+	}
+	return fmt.Sprintf("trae HTTP %d", e.Status)
+}
+
 // ModelInfo describes a model returned by Trae CN's detail param endpoint.
 type ModelInfo struct {
 	ID            string `json:"id"`
@@ -102,10 +119,10 @@ func (c *Client) fetchBatchModels(ctx context.Context, a AuthState, ver, code, c
 		return nil, fmt.Errorf("read batch_get_detail_param: %w", err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("batch_get_detail_param unauthorized (HTTP 401)")
+		return nil, fmt.Errorf("batch_get_detail_param unauthorized (HTTP 401): %w", &HTTPError{Status: resp.StatusCode, Op: "batch_get_detail_param"})
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("batch_get_detail_param HTTP %d", resp.StatusCode)
+		return nil, &HTTPError{Status: resp.StatusCode, Op: "batch_get_detail_param"}
 	}
 	return parseBatchModels(raw, clientKind)
 }
@@ -142,7 +159,12 @@ func (c *Client) fetchPerFunctionModels(ctx context.Context, a AuthState, ver, c
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		_ = resp.Body.Close()
-		if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if err != nil {
+			lastErr = fmt.Errorf("read get_detail_param for %s: %w", fn, err)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = &HTTPError{Status: resp.StatusCode, Op: "get_detail_param"}
 			continue
 		}
 		var env map[string]any

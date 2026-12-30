@@ -807,6 +807,78 @@ func (s *Server) adminAutoClawPresetModels(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, view)
 }
 
+func (s *Server) testAutoClawInstance(r *http.Request, rec store.InstanceRecord) instanceTestResponse {
+	parent := r.Context()
+	res := endpointTestResult{
+		Protocol: "openai",
+		BaseURL:  presetOpenAIBaseURL(rec),
+	}
+	accounts, err := s.decryptAutoClawAccounts(rec)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("读取 AutoClaw 账号池失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	var chosen *autoclaw.StoredAuth
+	for i := range accounts {
+		if !accounts[i].SessionDead && autoclaw.BareToken(accounts[i].AccessToken) != "" {
+			chosen = &accounts[i]
+			break
+		}
+	}
+	if chosen == nil {
+		res.Status = "auth_error"
+		res.Message = "暂无可用 AutoClaw 登录账号，请先在「管理账号」中登录"
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	ctx, cancel := context.WithTimeout(parent, instanceTestTimeout)
+	defer cancel()
+	pCtx, err := autoClawProxyContext(ctx, chosen.ProxyURL)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("代理配置无效：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	start := time.Now()
+	infos, err := s.newAutoClawClient().FetchModels(pCtx, chosen.AccessToken)
+	res.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		// FromContext returns (nil, false) when no explicit proxy is attached;
+		// the boolean is not an error, so there is nothing to log.
+		var proxyURL *url.URL
+		if u, viaProxy := netproxy.FromContext(pCtx); viaProxy {
+			proxyURL = u
+		}
+		sanitized := netproxy.SanitizeError(err, proxyURL)
+		s.log.Warn("autoclaw instance test fetch models failed",
+			"request_id", requestID(r),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"instance_id", rec.ID,
+			"ctx_err", pCtx.Err(),
+			"err", sanitized)
+		var apiErr *autoclaw.APIError
+		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.SignedOut) {
+			res.Status = "auth_error"
+			res.Message = "账号凭证已失效，请刷新或重新登录 AutoClaw 账号"
+		} else {
+			res.Status = "error"
+			res.Message = "获取 AutoClaw 模型列表失败"
+		}
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	res.OK = true
+	res.Status = "ok"
+	res.HTTPStatus = http.StatusOK
+	res.ModelCount = len(infos)
+	if len(infos) > 0 {
+		res.Message = fmt.Sprintf("连接正常（返回 %d 个模型）", len(infos))
+	} else {
+		res.Message = "连接正常"
+	}
+	return instanceTestResponse{OK: true, Endpoints: []endpointTestResult{res}}
+}
+
 func (s *Server) refreshAutoClawOnce(ctx context.Context) {
 	records, err := s.store.ListInstanceRecords()
 	if err != nil {

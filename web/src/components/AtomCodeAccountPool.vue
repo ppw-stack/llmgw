@@ -301,10 +301,11 @@ function formatExpiry(unix?: number): string {
             <button
               type="button"
               class="btn btn-sm"
+              title="后台会自动续期，点击可立即刷新令牌与套餐状态"
               :disabled="busyUid === acct.uid"
               @click="refreshAccount(acct.uid)"
             >
-              续期
+              刷新
             </button>
             <button
               type="button"

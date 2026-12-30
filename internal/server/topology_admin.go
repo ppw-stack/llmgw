@@ -244,6 +244,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 		s.adminTestSavedInstance(w, r, instanceID)
 		return
 	}
+	if strings.HasSuffix(rawID, "/test-model") {
+		instanceID, ok := parseID(strings.TrimSuffix(rawID, "/test-model"))
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminTestInstanceModel(w, r, instanceID)
+		return
+	}
 	if strings.HasSuffix(rawID, "/reset-breaker") {
 		instanceID, ok := parseID(strings.TrimSuffix(rawID, "/reset-breaker"))
 		if !ok {

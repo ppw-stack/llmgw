@@ -581,6 +581,17 @@ export interface InstanceTestResponse {
   endpoints: EndpointTestResult[];
 }
 
+/** POST /admin/api/instances/{id}/test-model 返回的单个模型连通性测试结果 */
+export interface ModelTestResponse {
+  model: string;
+  protocol: string;
+  ok: boolean;
+  status: 'ok' | 'auth_error' | 'error';
+  http_status?: number;
+  latency_ms: number;
+  message: string;
+}
+
 /** POST /admin/api/instances/test 测试未保存草稿时提交的内容 */
 export interface InstanceTestPayload {
   instance_id?: number;

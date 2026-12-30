@@ -16,6 +16,7 @@ import type {
   InstancePreset,
   InstanceTestPayload,
   InstanceTestResponse,
+  ModelTestResponse,
   AtomCodeAuthView,
   AutoClawAuthView,
   LoomyAuthView,
@@ -121,6 +122,8 @@ const candidatesError = ref('');
 const testingIds = ref<Record<number, boolean>>({});
 const testResults = ref<Record<number, InstanceTestResponse>>({});
 const testErrors = ref<Record<number, string>>({});
+const modelTestResults = ref<Record<number, Record<string, ModelTestResponse>>>({});
+const modelTestingKeys = ref<Record<string, boolean>>({});
 
 /** MiniMax Code 手动签到进行中：按接入点 id 索引。 */
 const mmChecking = ref<Record<number, boolean>>({});
@@ -384,6 +387,15 @@ function quotaLevel(pct: number): string {
 /** 已用百分比。 */
 function quotaPercent(pct: number): string {
   return `${Math.round(pct)}%`;
+}
+
+/** 格式化积分/额度数值，最多保留 2 位小数并去掉末尾多余的 0。 */
+function formatNumber(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return '0';
+  }
+  const rounded = Math.round(value * 100) / 100;
+  return rounded === 0 ? '0' : String(rounded);
 }
 
 /** 距窗口重置还有多久；上游没给重置时间时显示短横线。 */
@@ -1141,6 +1153,60 @@ function omitKey<T>(record: Record<number, T>, id: number): Record<number, T> {
 function clearCardTest(id: number) {
   testResults.value = omitKey(testResults.value, id);
   testErrors.value = omitKey(testErrors.value, id);
+  modelTestResults.value = omitKey(modelTestResults.value, id);
+}
+
+function modelTestKey(id: number, model: string): string {
+  return `${id}:${model}`;
+}
+
+function instanceModelTestList(id: number): ModelTestResponse[] {
+  const map = modelTestResults.value[id];
+  return map ? Object.values(map) : [];
+}
+
+/** 点击卡片上的模型标签进行单模型连通性测试。 */
+async function testModel(inst: Instance, model: string) {
+  const key = modelTestKey(inst.id, model);
+  if (modelTestingKeys.value[key]) {
+    return;
+  }
+  modelTestingKeys.value = { ...modelTestingKeys.value, [key]: true };
+  try {
+    const res = await api<ModelTestResponse>(`/instances/${inst.id}/test-model`, {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    });
+    const prev = modelTestResults.value[inst.id] ?? {};
+    modelTestResults.value = {
+      ...modelTestResults.value,
+      [inst.id]: { ...prev, [model]: res },
+    };
+  } catch (e) {
+    const prev = modelTestResults.value[inst.id] ?? {};
+    modelTestResults.value = {
+      ...modelTestResults.value,
+      [inst.id]: {
+        ...prev,
+        [model]: {
+          model,
+          protocol: inst.endpoints[0]?.protocol ?? 'openai',
+          ok: false,
+          status: 'error',
+          latency_ms: 0,
+          message: errorMessage(e),
+        },
+      },
+    };
+  } finally {
+    const next: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(modelTestingKeys.value)) {
+      if (k !== key) {
+        next[k] = v;
+      }
+    }
+    modelTestingKeys.value = next;
+  }
 }
 
 /** 测试已保存的接入点。 */
@@ -1192,9 +1258,16 @@ async function testDraft() {
     }
     payload.endpoints = endpoints;
   }
+  const needsApiKey =
+    !isWorkBuddyPreset.value &&
+    !isMiniMaxCodePreset.value &&
+    !isTraePreset.value &&
+    !isLoomyPreset.value &&
+    !isAtomCodePreset.value &&
+    !isAutoClawPreset.value;
   if (f.apiKey.trim()) {
     payload.api_key = f.apiKey.trim();
-  } else if (f.id === null) {
+  } else if (f.id === null && needsApiKey) {
     draftTestError.value = '请先填写上游 API Key';
     return;
   }
@@ -2884,10 +2957,28 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="instance-body-col">
-          <span class="instance-col-label">可用模型</span>
+          <span class="instance-col-label">可用模型（点击测试）</span>
           <div class="tag-list">
             <span v-if="!inst.models.length" class="muted small">未声明支持的模型</span>
-            <span v-for="model in inst.models" :key="model" class="tag">{{ model }}</span>
+            <button
+              v-for="model in inst.models"
+              :key="model"
+              type="button"
+              class="tag tag-btn"
+              :class="{ 'is-testing': Boolean(modelTestingKeys[modelTestKey(inst.id, model)]) }"
+              :disabled="Boolean(modelTestingKeys[modelTestKey(inst.id, model)])"
+              :title="`点击测试模型 ${model} 的连通性`"
+              @click="testModel(inst, model)"
+            >
+              <span>{{ model }}</span>
+              <span
+                v-if="modelTestingKeys[modelTestKey(inst.id, model)]"
+                class="muted"
+                style="font-size: 11px"
+              >
+                测试中…
+              </span>
+            </button>
           </div>
         </div>
       </div>
@@ -2900,7 +2991,10 @@ onUnmounted(() => {
         <span>{{ instanceAutomationSummary(inst) }}</span>
       </div>
 
-      <div v-if="testResults[inst.id] || testErrors[inst.id]" class="quota-box">
+      <div
+        v-if="testResults[inst.id] || testErrors[inst.id] || instanceModelTestList(inst.id).length"
+        class="quota-box"
+      >
         <div class="row space-between">
           <span class="quota-title">连通性测试</span>
           <button
@@ -2925,6 +3019,20 @@ onUnmounted(() => {
           </span>
           <span class="mono muted">{{ formatMs(ep.latency_ms) }}</span>
           <span>{{ ep.message }}</span>
+        </div>
+        <div
+          v-for="mr in instanceModelTestList(inst.id)"
+          :key="`model:${mr.model}`"
+          class="row small"
+          style="flex-wrap: wrap; gap: 8px"
+        >
+          <span class="badge" :class="mr.protocol">{{ mr.protocol }}</span>
+          <code class="tag">{{ mr.model }}</code>
+          <span class="badge" :class="testStatusClass(mr.status)">
+            {{ testStatusLabel(mr.status) }}
+          </span>
+          <span class="mono muted">{{ formatMs(mr.latency_ms) }}</span>
+          <span>{{ mr.message }}</span>
         </div>
       </div>
 
@@ -2969,7 +3077,9 @@ onUnmounted(() => {
           <span class="quota-value">
             余额 {{ quotaCredits(inst)?.balance }}
             <span class="muted">
-              · 已用 {{ quotaCredits(inst)?.used }}/{{ quotaCredits(inst)?.total }}
+              · 已用 {{ formatNumber(quotaCredits(inst)?.used) }}/{{
+                formatNumber(quotaCredits(inst)?.total)
+              }}
             </span>
             <span v-if="quotaCredits(inst)?.free" class="muted"> · 含签到积分</span>
           </span>
@@ -3245,9 +3355,10 @@ onUnmounted(() => {
               <span class="quota-value">
                 余额 {{ acct.credits.Balance }}
                 <span class="muted">
-                  · 已用 {{ acct.credits.Used }}/{{ acct.credits.Total }} （{{
-                    quotaPercent(acct.credits.UsedPct)
-                  }}）
+                  · 已用 {{ formatNumber(acct.credits.Used) }}/{{
+                    formatNumber(acct.credits.Total)
+                  }}
+                  （{{ quotaPercent(acct.credits.UsedPct) }}）
                 </span>
               </span>
             </div>

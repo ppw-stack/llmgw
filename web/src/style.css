@@ -837,6 +837,26 @@ tbody tr.hoverable:hover {
   color: var(--text-primary);
 }
 
+.tag-btn {
+  gap: 6px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.tag-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--bg-subtle, var(--bg-elevated));
+}
+
+.tag-btn.is-testing,
+.tag-btn:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
 .chip-btn {
   display: inline-flex;
   align-items: center;
@@ -1115,7 +1135,7 @@ tbody tr.hoverable:hover {
 
 .quota-row {
   display: grid;
-  grid-template-columns: 64px 1fr auto;
+  grid-template-columns: minmax(64px, max-content) minmax(80px, 1fr) auto;
   align-items: center;
   gap: 12px;
   font-size: 12.5px;
@@ -1127,6 +1147,7 @@ tbody tr.hoverable:hover {
 }
 
 .quota-track {
+  min-width: 0;
   height: 7px;
   border-radius: 999px;
   background: var(--bg-subtle);

@@ -891,6 +891,76 @@ func (s *Server) fetchTraeModels(w http.ResponseWriter, r *http.Request, rec sto
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
+func (s *Server) testTraeInstance(r *http.Request, rec store.InstanceRecord) instanceTestResponse {
+	parent := r.Context()
+	res := endpointTestResult{
+		Protocol: "openai",
+		BaseURL:  presetOpenAIBaseURL(rec),
+	}
+	pool, err := s.loadTraePool(rec)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("读取 Trae CN 账号池失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	indices := pool.ActiveIndices(s.trae.nextRR())
+	if len(indices) == 0 {
+		res.Status = "auth_error"
+		res.Message = "暂无可用 Trae CN 登录账号，请先在「管理账号」中登录"
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	auth, err := s.ensureFreshAccount(parent, rec, pool.Accounts[indices[0]].AccountKey())
+	if err != nil {
+		res.Status = "auth_error"
+		res.Message = fmt.Sprintf("刷新 Trae CN 账号凭证失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	ctx, cancel, err := s.traeContext(parent, rec, instanceTestTimeout)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("准备 Trae CN 请求失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	defer cancel()
+
+	start := time.Now()
+	models, err := s.traeClientFor(rec).FetchModels(ctx, auth)
+	res.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		var proxyURL *url.URL
+		if u, viaProxy := netproxy.FromContext(ctx); viaProxy {
+			proxyURL = u
+		}
+		sanitized := netproxy.SanitizeError(err, proxyURL)
+		s.log.Warn("trae instance test fetch models failed",
+			"request_id", requestID(r),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"instance_id", rec.ID,
+			"ctx_err", ctx.Err(),
+			"err", sanitized)
+		var httpErr *trae.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden) {
+			res.Status = "auth_error"
+			res.Message = "账号凭证已失效，请刷新或重新登录 Trae CN 账号"
+		} else {
+			res.Status = "error"
+			res.Message = "获取 Trae CN 模型列表失败"
+		}
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	res.OK = true
+	res.Status = "ok"
+	res.HTTPStatus = http.StatusOK
+	res.ModelCount = len(models)
+	if len(models) > 0 {
+		res.Message = fmt.Sprintf("连接正常（返回 %d 个模型）", len(models))
+	} else {
+		res.Message = "连接正常"
+	}
+	return instanceTestResponse{OK: true, Endpoints: []endpointTestResult{res}}
+}
+
 // traeCancelBody cancels the request context when the caller closes the
 // response body, so a retained streaming response stays fully readable until
 // the client finishes consuming it.
@@ -990,6 +1060,62 @@ func (s *Server) traeRoundTrip(ctx context.Context, instanceName string, payload
 
 // checkinTraeOnce runs daily check-in for every account not yet settled today
 // across all trae-cn instances with auto check-in enabled.
+func (s *Server) refreshTraeOnce(parent context.Context) {
+	records, err := s.store.ListInstanceRecords()
+	if err != nil {
+		s.log.Warn("background Trae CN refresh: list instances failed", "err", err)
+		return
+	}
+	now := time.Now()
+	renewedAny := false
+	for _, rec := range records {
+		if parent.Err() != nil {
+			return
+		}
+		if rec.Preset != trae.PresetID || rec.EncryptedTraeAuth == "" {
+			continue
+		}
+		lock := s.trae.instanceLock(rec.ID)
+		lock.Lock()
+		pool, err := s.loadTraePool(rec)
+		var keys []string
+		if err == nil {
+			for _, acct := range pool.Accounts {
+				if acct.RefreshToken == "" || acct.Status == "expired" {
+					continue
+				}
+				if !acct.NeedsRefresh(now) {
+					continue
+				}
+				keys = append(keys, acct.AccountKey())
+			}
+		}
+		lock.Unlock()
+		if err != nil {
+			s.log.Warn("background Trae CN refresh: load pool failed", "instance", rec.Name, "err", err)
+			continue
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		for _, key := range keys {
+			if parent.Err() != nil {
+				return
+			}
+			if _, err := s.ensureFreshAccount(parent, rec, key); err != nil {
+				s.log.Warn("background Trae CN token refresh failed", "instance", rec.Name, "account", key, "err", err)
+				continue
+			}
+			renewedAny = true
+		}
+	}
+	if renewedAny {
+		if err := s.reloadTopology(); err != nil {
+			s.log.Warn("reload topology after background Trae CN refresh", "err", err)
+		}
+	}
+}
+
 func (s *Server) checkinTraeOnce(parent context.Context) {
 	records, err := s.store.ListInstanceRecords()
 	if err != nil {

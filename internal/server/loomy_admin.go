@@ -649,6 +649,86 @@ func (s *Server) adminLoomyDeleteAccount(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, s.loomyAuthView(rec))
 }
 
+func (s *Server) testLoomyInstance(parent context.Context, rec store.InstanceRecord) instanceTestResponse {
+	res := endpointTestResult{
+		Protocol: "openai",
+		BaseURL:  presetOpenAIBaseURL(rec),
+	}
+	accounts, err := s.decryptLoomyAccounts(rec)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("读取 Loomy 账号池失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	var chosen *loomy.StoredAuth
+	for i := range accounts {
+		if !accounts[i].SessionDead && accounts[i].Session != "" {
+			chosen = &accounts[i]
+			break
+		}
+	}
+	if chosen == nil {
+		res.Status = "auth_error"
+		res.Message = "暂无可用 Loomy 登录账号，请先在「管理账号」中完成短信登录"
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	ctx, cancel, err := s.loomyContext(parent, rec.EncryptedProxyURL, chosen.ProxyURL)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("代理配置无效：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	defer cancel()
+	endpoint := loomy.DefaultGatewayBaseURL + "/api/v1/models"
+	if s.loomyResolveURL != nil {
+		endpoint = s.loomyResolveURL(endpoint)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		res.Status = "error"
+		res.Message = err.Error()
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	req.Header.Set("token", chosen.Session)
+	req.Header.Set("Authorization", "Bearer "+chosen.Session)
+	req.Header.Set("Accept", "application/json")
+
+	start := time.Now()
+	resp, err := s.loomyClient().HTTP.Do(req)
+	res.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		res.Status = "error"
+		res.Message = err.Error()
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	defer resp.Body.Close()
+	res.HTTPStatus = resp.StatusCode
+	body, err := io.ReadAll(io.LimitReader(resp.Body, instanceTestMaxResponseBytes))
+	if err != nil {
+		res.Status = "error"
+		res.Message = err.Error()
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		res.OK = true
+		res.Status = "ok"
+		if count := countModelsInBody(body); count > 0 {
+			res.ModelCount = count
+			res.Message = fmt.Sprintf("连接正常（返回 %d 个模型）", count)
+		} else {
+			res.Message = "连接正常"
+		}
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		res.Status = "auth_error"
+		res.Message = fmt.Sprintf("账号凭证已失效（HTTP %d），请重新登录 Loomy 账号", resp.StatusCode)
+	default:
+		res.Status = "error"
+		res.Message = fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
+	}
+	return instanceTestResponse{OK: res.OK, Endpoints: []endpointTestResult{res}}
+}
+
 // adminLoomyPresetModels answers POST /admin/api/preset-models for the loomy
 // preset, returning presetModelsView with discovery.Candidate items.
 func (s *Server) adminLoomyPresetModels(w http.ResponseWriter, r *http.Request, existing *store.InstanceRecord, pr preset.Preset) {

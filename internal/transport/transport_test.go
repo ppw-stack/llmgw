@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -982,6 +983,109 @@ func TestRewriteLoomyResponseBoundedRead(t *testing.T) {
 		}
 		if !strings.Contains(string(got), "upstream_refusal") {
 			t.Fatalf("rewritten body = %q, want refusal error JSON", got)
+		}
+	})
+}
+
+func TestAlignWorkBuddyChatPayloadSanitizesSystemMessages(t *testing.T) {
+	trace := conversationTrace{
+		seed:      "seed-1",
+		convID:    "conv-1",
+		convReqID: "creq-1",
+		traceID:   "trace-1",
+	}
+
+	t.Run("string system removes billing line and neutralizes identity", func(t *testing.T) {
+		in := `{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":"x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli;\n\nYou are Claude Code, Anthropic's official CLI for Claude.\nFollow repository rules."},{"role":"user","content":"hi"}]}`
+		out := alignWorkBuddyChatPayload([]byte(in), "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs, ok := obj["messages"].([]any)
+		if !ok || len(msgs) != 2 {
+			t.Fatalf("got %d messages, want 2", len(msgs))
+		}
+		sys := msgs[0].(map[string]any)["content"].(string)
+		if strings.Contains(sys, "x-anthropic-billing-header") {
+			t.Fatalf("billing header leaked: %q", sys)
+		}
+		if strings.Contains(sys, "Claude Code") {
+			t.Fatalf("Claude Code identity leaked: %q", sys)
+		}
+		if !strings.Contains(sys, "You are an AI coding assistant.") {
+			t.Fatalf("expected neutral identity, got %q", sys)
+		}
+		if !strings.Contains(sys, "Follow repository rules.") {
+			t.Fatalf("custom instruction lost: %q", sys)
+		}
+	})
+
+	t.Run("array developer message drops empty billing block and neutralizes text", func(t *testing.T) {
+		in := `{"model":"deepseek-v4.1-flash","messages":[{"role":"developer","content":[{"type":"text","text":"X-Anthropic-Billing-Header: cc_version=2.1.0;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"Keep this block."}]},{"role":"user","content":"hi"}]}`
+		out := alignWorkBuddyChatPayload([]byte(in), "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs := obj["messages"].([]any)
+		if len(msgs) != 2 {
+			t.Fatalf("got %d messages, want 2", len(msgs))
+		}
+		blocks := msgs[0].(map[string]any)["content"].([]any)
+		if len(blocks) != 2 {
+			t.Fatalf("got %d blocks, want 2", len(blocks))
+		}
+		if got := blocks[0].(map[string]any)["text"].(string); got != "You are an AI coding assistant." {
+			t.Fatalf("block[0] = %q, want neutral identity", got)
+		}
+		if got := blocks[1].(map[string]any)["text"].(string); got != "Keep this block." {
+			t.Fatalf("block[1] = %q, want preserved text", got)
+		}
+	})
+
+	t.Run("system message containing only billing line is dropped", func(t *testing.T) {
+		in := `{"model":"deepseek-v4.1-flash","messages":[{"role":"system","content":"  x-anthropic-billing-header: cc_version=2.1.0;  "},{"role":"user","content":"hi"}]}`
+		out := alignWorkBuddyChatPayload([]byte(in), "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs := obj["messages"].([]any)
+		if len(msgs) != 1 {
+			t.Fatalf("got %d messages, want 1", len(msgs))
+		}
+		if role := msgs[0].(map[string]any)["role"].(string); role != "user" {
+			t.Fatalf("remaining message role = %q, want user", role)
+		}
+		if reqID := msgs[0].(map[string]any)["conversationRequestId"].(string); reqID != "creq-1" {
+			t.Fatalf("conversationRequestId = %q, want creq-1", reqID)
+		}
+	})
+
+	t.Run("user message containing quoted text is untouched", func(t *testing.T) {
+		quoted := "x-anthropic-billing-header: keep\nYou are Claude Code, Anthropic's official CLI for Claude."
+		inBytes, err := json.Marshal(map[string]any{
+			"model": "deepseek-v4.1-flash",
+			"messages": []any{
+				map[string]any{"role": "system", "content": "Be concise."},
+				map[string]any{"role": "user", "content": quoted},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal input: %v", err)
+		}
+		out := alignWorkBuddyChatPayload(inBytes, "uid-1", trace)
+		var obj map[string]any
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		msgs := obj["messages"].([]any)
+		if got := msgs[0].(map[string]any)["content"].(string); got != "Be concise." {
+			t.Fatalf("system message altered: %q", got)
+		}
+		if got := msgs[1].(map[string]any)["content"].(string); got != quoted {
+			t.Fatalf("user message altered: %q", got)
 		}
 	})
 }

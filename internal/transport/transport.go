@@ -1936,6 +1936,7 @@ func alignWorkBuddyChatPayload(payload []byte, uid string, trace conversationTra
 		}
 	}
 	if msgs, ok := obj["messages"].([]any); ok && len(msgs) > 0 {
+		msgs = sanitizeWorkBuddySystemMessages(msgs)
 		if trace.traceID != "" {
 			for i, raw := range msgs {
 				m, ok := raw.(map[string]any)
@@ -2002,6 +2003,119 @@ func workBuddyReasoningRequested(obj map[string]any) bool {
 		}
 	}
 	return false
+}
+
+const (
+	workBuddyClaudeCodeIdentity  = "You are Claude Code, Anthropic's official CLI for Claude."
+	workBuddyNeutralIdentity     = "You are an AI coding assistant."
+	workBuddyBillingHeaderPrefix = "x-anthropic-billing-header:"
+)
+
+// sanitizeWorkBuddySystemMessages removes Claude Code billing header lines and
+// neutralizes the built-in Claude Code identity sentence in outbound WorkBuddy
+// system/developer messages. Non-system messages and unrelated prompt text are
+// left untouched.
+func sanitizeWorkBuddySystemMessages(msgs []any) []any {
+	out := make([]any, 0, len(msgs))
+	for _, raw := range msgs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		role, _ := m["role"].(string)
+		r := strings.ToLower(strings.TrimSpace(role))
+		if r != "system" && r != "developer" {
+			out = append(out, raw)
+			continue
+		}
+		sanitized, keep := sanitizeWorkBuddySystemMessage(m)
+		if keep {
+			out = append(out, sanitized)
+		}
+	}
+	return out
+}
+
+func sanitizeWorkBuddySystemMessage(msg map[string]any) (map[string]any, bool) {
+	switch c := msg["content"].(type) {
+	case string:
+		next, changed := sanitizeWorkBuddySystemText(c)
+		if !changed {
+			return msg, true
+		}
+		if strings.TrimSpace(next) == "" {
+			return nil, false
+		}
+		msg["content"] = next
+		return msg, true
+	case []any:
+		anyChanged := false
+		blocks := make([]any, 0, len(c))
+		for _, rawBlock := range c {
+			block, ok := rawBlock.(map[string]any)
+			if !ok {
+				blocks = append(blocks, rawBlock)
+				continue
+			}
+			typ, _ := block["type"].(string)
+			text, hasText := block["text"].(string)
+			if !strings.EqualFold(strings.TrimSpace(typ), "text") || !hasText {
+				blocks = append(blocks, rawBlock)
+				continue
+			}
+			next, changed := sanitizeWorkBuddySystemText(text)
+			if changed {
+				anyChanged = true
+				if strings.TrimSpace(next) == "" {
+					continue
+				}
+				block["text"] = next
+			}
+			blocks = append(blocks, block)
+		}
+		if !anyChanged {
+			return msg, true
+		}
+		if len(blocks) == 0 {
+			return nil, false
+		}
+		msg["content"] = blocks
+		return msg, true
+	default:
+		return msg, true
+	}
+}
+
+func sanitizeWorkBuddySystemText(text string) (string, bool) {
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	changed := false
+	prevBlank := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(trimmed), workBuddyBillingHeaderPrefix) {
+			changed = true
+			continue
+		}
+		if strings.Contains(line, workBuddyClaudeCodeIdentity) {
+			line = strings.ReplaceAll(line, workBuddyClaudeCodeIdentity, workBuddyNeutralIdentity)
+			changed = true
+		}
+		if trimmed == "" {
+			if prevBlank && changed {
+				continue
+			}
+			prevBlank = true
+		} else {
+			prevBlank = false
+		}
+		out = append(out, line)
+	}
+	if !changed {
+		return text, false
+	}
+	return strings.TrimSpace(strings.Join(out, "\n")), true
 }
 
 func workBuddyTrailingInitiator(obj map[string]any) string {

@@ -69,6 +69,9 @@ type instanceInput struct {
 	// AtomCodeAutoCheckin enables daily CodingPlan check-in/re-claim for an
 	// atomcode preset instance. Nil keeps the stored value on update.
 	AtomCodeAutoCheckin *bool `json:"atomcode_auto_checkin"`
+	// AutoClawAutoCheckin enables daily check-in card claiming for an
+	// autoclaw-cn preset instance. Nil keeps the stored value on update.
+	AutoClawAutoCheckin *bool `json:"autoclaw_auto_checkin"`
 }
 
 // magpieWebInput is the write form of the magpie management page
@@ -156,6 +159,10 @@ type instanceView struct {
 	AtomCodeAutoCheckin bool `json:"atomcode_auto_checkin"`
 	// AtomCodeLastCheckinDate is the last settled AtomCode check-in day.
 	AtomCodeLastCheckinDate string `json:"atomcode_last_checkin_date,omitempty"`
+	// AutoClaw is the multi-account pool state of an autoclaw-cn preset instance.
+	AutoClaw *autoClawAuthView `json:"autoclaw_auth,omitempty"`
+	// AutoClawAutoCheckin reports whether daily AutoClaw CN check-in is enabled.
+	AutoClawAutoCheckin bool `json:"autoclaw_auto_checkin"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -288,6 +295,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminLoomy(w, r, id, instanceID, rawID[idx+len("/loomy/"):])
+		return
+	}
+	if idx := strings.Index(rawID, "/autoclaw/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminAutoClaw(w, r, id, instanceID, rawID[idx+len("/autoclaw/"):])
 		return
 	}
 	if idx := strings.Index(rawID, "/trae/"); idx > 0 {
@@ -479,6 +495,10 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		s.adminAtomCodePresetModels(w, r, existing, pr)
 		return
 	}
+	if pr.ID == "autoclaw-cn" {
+		s.adminAutoClawPresetModels(w, r, existing, pr)
+		return
+	}
 	if isMiniMaxCodePreset(pr.ID) {
 		// MiniMax Code exposes its live model config at /mavis/api/v1/models
 		// using the OAuth access token (or unauthenticated fallback).
@@ -658,6 +678,7 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		LoomyAutoCheckin:           rec.LoomyAutoCheckin,
 		AtomCodeAutoCheckin:        rec.AtomCodeAutoCheckin,
 		AtomCodeLastCheckinDate:    miniMaxCodeCheckinDay(rec.AtomCodeLastCheckinDate),
+		AutoClawAutoCheckin:        rec.AutoClawAutoCheckin,
 		SessionHeader:              rec.SessionHeader,
 		FailoverStatuses:           append([]int{}, rec.FailoverStatuses...),
 		CreatedAt:                  rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
@@ -717,6 +738,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 	}
 	if rec.Preset == "atomcode" {
 		view.AtomCode = s.atomCodeAuthViewFor(rec)
+	}
+	if rec.Preset == "autoclaw-cn" {
+		view.AutoClaw = s.autoClawAuthView(rec)
 	}
 	if isMiniMaxCodePreset(rec.Preset) {
 		view.MiniMaxCode = s.miniMaxCodeAuthView(rec)
@@ -781,7 +805,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" && instance.Preset != "loomy" && instance.Preset != "atomcode" && !isMiniMaxCodePreset(instance.Preset) {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" && instance.Preset != "loomy" && instance.Preset != "atomcode" && instance.Preset != "autoclaw-cn" && !isMiniMaxCodePreset(instance.Preset) {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
@@ -828,6 +852,14 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 	if atomCodeAutoCheckin && instance.Preset != "atomcode" {
 		writeAdminError(w, http.StatusBadRequest, "atomcode_auto_checkin is only supported on atomcode preset instances")
+		return
+	}
+	autoClawAutoCheckin := false
+	if in.AutoClawAutoCheckin != nil {
+		autoClawAutoCheckin = *in.AutoClawAutoCheckin
+	}
+	if autoClawAutoCheckin && instance.Preset != "autoclaw-cn" {
+		writeAdminError(w, http.StatusBadRequest, "autoclaw_auto_checkin is only supported on autoclaw-cn preset instances")
 		return
 	}
 
@@ -894,6 +926,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		TraeAutoCheckin:          traeAutoCheckin,
 		LoomyAutoCheckin:         loomyAutoCheckin,
 		AtomCodeAutoCheckin:      atomCodeAutoCheckin,
+		AutoClawAutoCheckin:      autoClawAutoCheckin,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -1019,6 +1052,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "atomcode_auto_checkin is only supported on atomcode preset instances")
 		return
 	}
+	autoClawAutoCheckin := existing.AutoClawAutoCheckin
+	if in.AutoClawAutoCheckin != nil {
+		autoClawAutoCheckin = *in.AutoClawAutoCheckin
+	}
+	if autoClawAutoCheckin && instance.Preset != "autoclaw-cn" {
+		writeAdminError(w, http.StatusBadRequest, "autoclaw_auto_checkin is only supported on autoclaw-cn preset instances")
+		return
+	}
 	// The quota credential is only replaced when the request carries one;
 	// an omitted field keeps the stored credential.
 	encryptedCredential := existing.EncryptedQuotaCredential
@@ -1127,6 +1168,8 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		EncryptedAtomCodeAuth:         existing.EncryptedAtomCodeAuth,
 		AtomCodeAutoCheckin:           atomCodeAutoCheckin,
 		AtomCodeLastCheckinDate:       existing.AtomCodeLastCheckinDate,
+		EncryptedAutoClawAuth:         existing.EncryptedAutoClawAuth,
+		AutoClawAutoCheckin:           autoClawAutoCheckin,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -1162,6 +1205,11 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	if loomyAutoCheckin {
 		s.workbuddy.spawn(func(ctx context.Context) {
 			s.checkinLoomyInstance(ctx, instanceID)
+		})
+	}
+	if autoClawAutoCheckin {
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.checkinAutoClawInstance(ctx, instanceID)
 		})
 	}
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{

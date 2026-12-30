@@ -142,6 +142,11 @@ type Preset struct {
 	// auto-tracked User-Agent: atomcode/<ver>, x-atomcode-session-id, and
 	// stream_options.include_usage injection on streaming chat requests.
 	AtomCodeCompat bool `json:"-"`
+	// AutoClawCompat enables AutoClaw CN managed gateway compatibility:
+	// AutoClaw 2.1.0 headers (X-Authorization instead of Authorization),
+	// system prompt prefixing, harness identity unflagging, max_tokens
+	// removal, and 403 810000/410004 response rewriting.
+	AutoClawCompat bool `json:"-"`
 }
 
 var all = []Preset{
@@ -358,6 +363,29 @@ var all = []Preset{
 			"deepseek-flash",
 		},
 		Quota: &QuotaSpec{Kind: "atomcode", URL: "https://api.gitcode.com/api/v5"},
+	},
+	// AutoClaw CN is Zhipu's domestic OpenClaw cloud coding agent. Chat
+	// requests go to the managed gateway (/autoclaw-proxy/proxy/autoclaw/chat/completions)
+	// using X-Authorization: Bearer <access_token> and require AutoClaw's
+	// official system prefix and stripped harness identity strings.
+	{
+		ID:                 "autoclaw-cn",
+		Family:             "autoclaw",
+		FamilyName:         "AutoClaw",
+		VariantName:        "国内",
+		DefaultName:        "autoclaw-cn",
+		DocsURL:            "https://autoglm.zhipuai.cn",
+		OpenAIBaseURL:      "https://autoglm-acceleration-api.zhipuai.cn/autoclaw-proxy/proxy/autoclaw",
+		NoResponses:        true,
+		StripClientHeaders: true,
+		AutoClawCompat:     true,
+		Models: []string{
+			"zai_auto",
+			"zai_auto-fast",
+			"zaicoding_glm-5.3",
+			"zai_glm-5.3-flash",
+		},
+		Quota: &QuotaSpec{Kind: "autoclaw-cn", URL: "https://autoglm-acceleration-api.zhipuai.cn"},
 	},
 }
 

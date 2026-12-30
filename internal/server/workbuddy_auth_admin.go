@@ -1541,6 +1541,8 @@ func (s *Server) refreshWorkBuddyOnce(parent context.Context) {
 	s.refreshLoomyOnce(parent)
 	s.checkinLoomyOnce(parent)
 	s.checkinAtomCodeOnce(parent)
+	s.refreshAutoClawOnce(parent)
+	s.checkinAutoClawOnce(parent)
 }
 
 // workBuddyCheckinDay returns the WorkBuddy check-in day (China time) for now.

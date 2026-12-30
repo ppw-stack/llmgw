@@ -93,6 +93,7 @@ type Server struct {
 	workbuddy    *workBuddyManager
 	loomy        *loomyManager
 	atomCode     *atomCodeManager
+	autoclaw     *autoClawManager
 	miniMaxCode  *miniMaxCodeManager
 	deviceTokens *workbuddy.DeviceTokenManager
 	trae         *traeManager
@@ -117,6 +118,10 @@ type Server struct {
 	// in-flight AtomCode OAuth polling goroutines.
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
+	// autoclawHTTP and autoclawResolveURL let tests point AutoClaw CN APIs
+	// at a local server. Production leaves both nil.
+	autoclawHTTP       *http.Client
+	autoclawResolveURL func(string) string
 }
 
 func New(o Options) (*Server, error) {
@@ -171,6 +176,7 @@ func New(o Options) (*Server, error) {
 		workbuddy:      newWorkBuddyManager(),
 		loomy:          newLoomyManager(),
 		atomCode:       newAtomCodeManager(),
+		autoclaw:       newAutoClawManager(),
 		miniMaxCode:    newMiniMaxCodeManager(),
 		deviceTokens:   workbuddy.NewDeviceTokenManager(o.DataDir, o.Log),
 		trae:           newTraeManager(),

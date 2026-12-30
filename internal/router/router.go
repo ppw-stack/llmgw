@@ -83,6 +83,9 @@ type Target struct {
 	LoomyCompat bool
 	// AtomCodeCompat enables AtomCode (AtomGit CodingPlan) signing and headers.
 	AtomCodeCompat bool
+	// AutoClawCompat enables AutoClaw CN managed gateway compatibility
+	// (X-Authorization, system prefix, unflag, max_tokens strip, 403 rewrite).
+	AutoClawCompat bool
 }
 
 // ModelInfo is one model visible on a protocol endpoint together with the
@@ -267,6 +270,7 @@ func Build(cfg *config.Config) (*Snapshot, error) {
 					DeviceTokenHeaders:  inst.DeviceTokenHeaders,
 					LoomyCompat:         inst.LoomyCompat,
 					AtomCodeCompat:      inst.AtomCodeCompat,
+					AutoClawCompat:      inst.AutoClawCompat,
 				})
 				if models[ingressProto] == nil {
 					models[ingressProto] = map[string]struct{}{}

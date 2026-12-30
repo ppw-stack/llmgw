@@ -359,6 +359,39 @@ export interface AtomCodeAuthView {
   accounts: AtomCodeAccountView[];
 }
 
+/** AutoClaw CN 单账号积分钱包快照 */
+export interface AutoClawWallets {
+  total_balance: number;
+  wallets?: { name?: string; scope?: string; balance: number }[];
+  expiring_at?: string;
+  expiring_amount?: number;
+  fetched_at?: string;
+}
+
+/** AutoClaw CN 账号池中的单个账号（脱敏视图） */
+export interface AutoClawAccountView {
+  uid: string;
+  display_name?: string;
+  phone_mask?: string;
+  signed_in_at?: string;
+  expires_at?: string;
+  has_refresh_token: boolean;
+  proxy_url?: string;
+  proxy_has_auth?: boolean;
+  session_dead?: boolean;
+  dead_reason?: string;
+  wallets?: AutoClawWallets;
+  last_checkin_date?: string;
+  last_checkin_outcome?: string;
+  last_checkin_message?: string;
+}
+
+/** autoclaw-cn 预设接入点的多账号池状态 */
+export interface AutoClawAuthView {
+  logged_in: boolean;
+  accounts: AutoClawAccountView[];
+}
+
 export interface Instance {
   id: number;
   name: string;
@@ -412,6 +445,10 @@ export interface Instance {
   atomcode_auto_checkin: boolean;
   /** atomcode 最近一次签到或结算的日期（Asia/Shanghai） */
   atomcode_last_checkin_date?: string;
+  /** autoclaw-cn 预设接入点的多账号池状态 */
+  autoclaw_auth?: AutoClawAuthView;
+  /** autoclaw-cn 预设接入点是否开启每日自动签到 */
+  autoclaw_auto_checkin: boolean;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -470,6 +507,8 @@ export interface InstancePayload {
   loomy_auto_checkin?: boolean;
   /** atomcode 预设接入点是否开启每日自动领取/签到 */
   atomcode_auto_checkin?: boolean;
+  /** autoclaw-cn 预设接入点是否开启每日自动签到 */
+  autoclaw_auto_checkin?: boolean;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;

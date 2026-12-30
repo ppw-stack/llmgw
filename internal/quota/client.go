@@ -21,6 +21,8 @@ const (
 	KindLoomy = "loomy"
 	// KindAtomCode identifies quota requests for the AtomCode (AtomGit) endpoint.
 	KindAtomCode = "atomcode"
+	// KindAutoClawCN identifies quota requests for the AutoClaw CN endpoint.
+	KindAutoClawCN = "autoclaw-cn"
 )
 
 // HTTPError is an upstream answer that is not a successful one.
@@ -71,6 +73,8 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 		return c.fetchLoomy(ctx, apiKey)
 	case KindAtomCode:
 		return c.fetchAtomCode(ctx, spec.URL, apiKey)
+	case KindAutoClawCN:
+		return c.fetchAutoClawCN(ctx, apiKey)
 	default:
 		return nil, nil, fmt.Errorf("unknown quota kind %q", spec.Kind)
 	}

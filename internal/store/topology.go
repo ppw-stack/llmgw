@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pw/llmgw/internal/atomcode"
+	"github.com/pw/llmgw/internal/autoclaw"
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/loomy"
 	"github.com/pw/llmgw/internal/minimaxcode"
@@ -84,6 +85,11 @@ type InstanceSpec struct {
 	// AtomCodeLastCheckinDate is the China-time day of the last settled
 	// AtomCode check-in.
 	AtomCodeLastCheckinDate time.Time
+	// EncryptedAutoClawAuth holds the encrypted AutoClaw CN multi-account pool JSON.
+	EncryptedAutoClawAuth string
+	// AutoClawAutoCheckin enables the daily check-in card job for accounts of
+	// an autoclaw-cn preset instance.
+	AutoClawAutoCheckin bool
 }
 
 // InstanceRecord is the storage form of an instance.
@@ -149,7 +155,7 @@ const instanceRecordColumns = `id, name, preset, key_enc, quota_cred_enc, endpoi
 	workbuddy_device_token_enc, workbuddy_auto_checkin, workbuddy_auto_travel, minimax_code_auth_enc,
 	minimax_code_auto_checkin, minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin,
 	trae_last_checkin_date, loomy_auth_enc, loomy_auto_checkin, atomcode_auth_enc, atomcode_auto_checkin,
-	atomcode_last_checkin_date, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
+	atomcode_last_checkin_date, autoclaw_auth_enc, autoclaw_auto_checkin, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
 type rowScanner interface {
@@ -205,6 +211,7 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 		loomyAutoCheckin    int
 		atomCodeAutoCheckin int
 		atomCodeLastCheckin string
+		autoClawAutoCheckin int
 		statuses            string
 		created             string
 		updated             string
@@ -216,6 +223,7 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 		&rec.EncryptedTraeAuth, &traeAutoCheckin, &traeLastCheckin,
 		&rec.EncryptedLoomyAuth, &loomyAutoCheckin,
 		&rec.EncryptedAtomCodeAuth, &atomCodeAutoCheckin, &atomCodeLastCheckin,
+		&rec.EncryptedAutoClawAuth, &autoClawAutoCheckin,
 		&rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs, &created, &updated); err != nil {
 		return InstanceRecord{}, err
 	}
@@ -226,6 +234,7 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 	rec.TraeAutoCheckin = traeAutoCheckin != 0
 	rec.LoomyAutoCheckin = loomyAutoCheckin != 0
 	rec.AtomCodeAutoCheckin = atomCodeAutoCheckin != 0
+	rec.AutoClawAutoCheckin = autoClawAutoCheckin != 0
 	if lastCheckin != "" {
 		parsedDay, err := time.ParseInLocation(checkinDayLayout, lastCheckin, chinaLocation())
 		if err != nil {
@@ -296,8 +305,8 @@ func (s *Store) CreateInstance(spec InstanceSpec) (*InstanceRecord, error) {
 		workbuddy_auth_enc, workbuddy_device_token_enc, workbuddy_auto_checkin, workbuddy_auto_travel,
 		minimax_code_auth_enc, minimax_code_auto_checkin, minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin,
 		trae_last_checkin_date, loomy_auth_enc, loomy_auto_checkin, atomcode_auth_enc, atomcode_auto_checkin,
-		atomcode_last_checkin_date, max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		atomcode_last_checkin_date, autoclaw_auth_enc, autoclaw_auto_checkin, max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
 		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, spec.EncryptedWorkBuddyDeviceToken,
@@ -306,6 +315,7 @@ func (s *Store) CreateInstance(spec InstanceSpec) (*InstanceRecord, error) {
 		spec.EncryptedTraeAuth, boolInt(spec.TraeAutoCheckin), formatCheckinDay(spec.TraeLastCheckinDate),
 		spec.EncryptedLoomyAuth, boolInt(spec.LoomyAutoCheckin),
 		spec.EncryptedAtomCodeAuth, boolInt(spec.AtomCodeAutoCheckin), formatCheckinDay(spec.AtomCodeLastCheckinDate),
+		spec.EncryptedAutoClawAuth, boolInt(spec.AutoClawAutoCheckin),
 		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, now, now)
 	if err != nil {
 		return nil, err
@@ -342,7 +352,7 @@ func (s *Store) UpdateInstance(id int64, spec InstanceSpec) error {
 		workbuddy_auth_enc=?, workbuddy_device_token_enc=?, workbuddy_auto_checkin=?, workbuddy_auto_travel=?,
 		minimax_code_auth_enc=?, minimax_code_auto_checkin=?, minimax_code_last_checkin_date=?, trae_auth_enc=?, trae_auto_checkin=?,
 		trae_last_checkin_date=?, loomy_auth_enc=?, loomy_auto_checkin=?, atomcode_auth_enc=?, atomcode_auto_checkin=?,
-		atomcode_last_checkin_date=?, max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
+		atomcode_last_checkin_date=?, autoclaw_auth_enc=?, autoclaw_auto_checkin=?, max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
 		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, spec.EncryptedWorkBuddyDeviceToken,
@@ -351,6 +361,7 @@ func (s *Store) UpdateInstance(id int64, spec InstanceSpec) error {
 		spec.EncryptedTraeAuth, boolInt(spec.TraeAutoCheckin), formatCheckinDay(spec.TraeLastCheckinDate),
 		spec.EncryptedLoomyAuth, boolInt(spec.LoomyAutoCheckin),
 		spec.EncryptedAtomCodeAuth, boolInt(spec.AtomCodeAutoCheckin), formatCheckinDay(spec.AtomCodeLastCheckinDate),
+		spec.EncryptedAutoClawAuth, boolInt(spec.AutoClawAutoCheckin),
 		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
 	if err != nil {
 		return fmt.Errorf("update instance %d: %w", id, err)
@@ -394,6 +405,24 @@ func (s *Store) SetInstanceLoomyAuth(id int64, encrypted string) error {
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("read Loomy auth update count for %d: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetInstanceAutoClawAuth replaces the encrypted AutoClaw CN account pool of
+// one instance. An empty encrypted value clears the stored pool.
+func (s *Store) SetInstanceAutoClawAuth(id int64, encrypted string) error {
+	res, err := s.db.Exec(`UPDATE instances SET autoclaw_auth_enc=?, updated_at=? WHERE id=?`,
+		encrypted, nowStamp(), id)
+	if err != nil {
+		return fmt.Errorf("update AutoClaw auth for instance %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read AutoClaw auth update count for %d: %w", id, err)
 	}
 	if n == 0 {
 		return ErrNotFound
@@ -844,6 +873,37 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 					DeviceID:    acct.EnsureSessionID(),
 					ProxyURL:    acct.ProxyURL,
 					SessionDead: acct.Status == "expired",
+				})
+			}
+		}
+		if rec.EncryptedAutoClawAuth != "" {
+			plain, err := box.Decrypt(rec.EncryptedAutoClawAuth)
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: cannot decrypt AutoClaw auth: %w", rec.Name, err)
+			}
+			accounts, err := autoclaw.DecodeStoredAccounts([]byte(plain))
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: decode AutoClaw auth: %w", rec.Name, err)
+			}
+			for _, acct := range accounts {
+				tok := autoclaw.BareToken(acct.AccessToken)
+				if tok == "" {
+					continue
+				}
+				apiKeys = append(apiKeys, tok)
+				var creditsExpire time.Time
+				if acct.Wallets != nil && acct.Wallets.ExpiringAt != "" {
+					if t, err := time.Parse(time.RFC3339, acct.Wallets.ExpiringAt); err == nil {
+						creditsExpire = t
+					}
+				}
+				accountCredentials = append(accountCredentials, config.AccountCredential{
+					Token:           tok,
+					UID:             acct.AccountKey(),
+					DeviceID:        acct.DeviceID,
+					ProxyURL:        acct.ProxyURL,
+					SessionDead:     acct.SessionDead,
+					CreditsExpireAt: creditsExpire,
 				})
 			}
 			if key == "" && len(apiKeys) > 0 {

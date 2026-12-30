@@ -26,6 +26,7 @@ import (
 
 	"github.com/pw/llmgw/internal/alert"
 	"github.com/pw/llmgw/internal/atomcode"
+	"github.com/pw/llmgw/internal/autoclaw"
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/health"
 	"github.com/pw/llmgw/internal/ingress"
@@ -1228,6 +1229,19 @@ func (f *Forwarder) sendAccountRequest(
 			return nil, fmt.Errorf("sign atomcode request: %w", signErr)
 		}
 	}
+	if target.AutoClawCompat {
+		model := ""
+		if strings.HasSuffix(req.URL.Path, "/chat/completions") {
+			payload, model = autoclaw.AdaptChatBody(payload)
+		}
+		for k, vals := range autoclaw.ManagedChatHeaders(cred.Token, model, time.Now()) {
+			req.Header.Del(k)
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		req.Header.Del("Authorization")
+	}
 	sentBytes := len(payload)
 	req.Body = io.NopCloser(bytes.NewReader(payload))
 	req.ContentLength = int64(sentBytes)
@@ -1235,10 +1249,53 @@ func (f *Forwarder) sendAccountRequest(
 		return io.NopCloser(bytes.NewReader(payload)), nil
 	}
 	resp, err := f.clientFor(target.Instance, proxyURL, cred, target.DeviceTokenHeaders).Do(req)
-	if err != nil || !target.LoomyCompat {
+	if err != nil {
 		return resp, err
 	}
-	return rewriteLoomyResponse(resp, sentBytes, f.log), nil
+	if target.LoomyCompat {
+		return rewriteLoomyResponse(resp, sentBytes, f.log), nil
+	}
+	if target.AutoClawCompat {
+		return rewriteAutoClawResponse(resp, f.log), nil
+	}
+	return resp, nil
+}
+
+// rewriteAutoClawResponse converts AutoClaw 403 quota-exhausted (810000)
+// responses to 429 rate_limit_error and normalizes banned (410004) responses.
+func rewriteAutoClawResponse(resp *http.Response, log *slog.Logger) *http.Response {
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		return resp
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, autoclaw.MaxRefusalBytes))
+	if err != nil {
+		if log != nil {
+			method, path := "", ""
+			if resp.Request != nil {
+				method = resp.Request.Method
+				if resp.Request.URL != nil {
+					path = resp.Request.URL.Path
+				}
+			}
+			log.Warn("read autoclaw response body failed", "err", err, "method", method, "path", path)
+		}
+		return resp
+	}
+	if act := autoclaw.InspectErrorResponse(resp.StatusCode, raw); act.Rewrite {
+		return &http.Response{
+			StatusCode: act.Status,
+			Status:     fmt.Sprintf("%d %s", act.Status, http.StatusText(act.Status)),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(act.Body)),
+			Request:    resp.Request,
+		}
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	resp.ContentLength = int64(len(raw))
+	resp.Header.Del("Content-Length")
+	resp.Header.Del("Content-Encoding")
+	return resp
 }
 
 // applyAtomCodeCompat ensures streaming Chat Completions requests include

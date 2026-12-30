@@ -85,28 +85,12 @@ type Report struct {
 	Error string `json:"error,omitempty"`
 }
 
-// Credential is the extra credential a vendor needs to read the quota of an
-// instance. Volcengine, for example, publishes the plan windows of a Coding
-// Plan only on its account control plane, which asks for an AccessKey pair
-// instead of the inference key.
-type Credential struct {
-	AccessKeyID     string
-	SecretAccessKey string
-}
-
-// Empty reports whether the credential carries nothing.
-func (c Credential) Empty() bool {
-	return c.AccessKeyID == "" && c.SecretAccessKey == ""
-}
-
 // Target is one instance whose quota can be queried.
 type Target struct {
 	ID       int64
 	Name     string
 	PresetID string
 	APIKey   string
-	// Credential is the extra credential the vendor needs, if any.
-	Credential Credential
 	// ProxyURL is the optional outbound proxy configured on this instance.
 	ProxyURL string
 	// Err replaces the upstream query when the key cannot be read.
@@ -183,7 +167,7 @@ func (s *Service) Report(ctx context.Context, target Target) Report {
 		report.Error = target.Err
 		return report
 	}
-	if strings.TrimSpace(target.APIKey) == "" && target.Credential.Empty() {
+	if strings.TrimSpace(target.APIKey) == "" {
 		if p.Quota.Kind == KindTrae {
 			if cached, ok := s.cache.get(target.ID, s.ttl); ok {
 				return cached
@@ -220,7 +204,7 @@ func (s *Service) Report(ctx context.Context, target Target) Report {
 		ctx = netproxy.WithURL(ctx, proxyURL)
 	}
 
-	windows, credits, err := s.client.Fetch(ctx, *p.Quota, target.APIKey, target.Credential)
+	windows, credits, err := s.client.Fetch(ctx, *p.Quota, target.APIKey)
 	report.FetchedAt = time.Now().UTC().Format(time.RFC3339)
 	if err != nil {
 		report.Error = describeError(err, proxyURL)

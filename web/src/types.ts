@@ -400,8 +400,6 @@ export interface Instance {
   source: 'builtin' | 'custom';
   docs_url?: string;
   key_hint: string;
-  /** 额度查询凭证：火山方舟等厂商用它读取套餐额度 */
-  quota_credential?: QuotaCredentialView;
   endpoints: InstanceEndpoint[];
   /** 该接入点支持的上游模型名，模型引用它的前提 */
   models: string[];
@@ -433,8 +431,6 @@ export interface Instance {
   trae_auth?: TraeAuthView;
   /** trae-cn 预设接入点是否开启每日自动签到 */
   trae_auto_checkin: boolean;
-  /** trae-cn 最近一次签到或结算的日期（Asia/Shanghai） */
-  trae_last_checkin_date?: string;
   /** loomy 预设接入点的多账号池状态 */
   loomy_auth?: LoomyAuthView;
   /** loomy 预设接入点是否开启每日自动签到 */
@@ -443,8 +439,6 @@ export interface Instance {
   atomcode_auth?: AtomCodeAuthView;
   /** atomcode 预设接入点是否开启每日自动领取/签到 */
   atomcode_auto_checkin: boolean;
-  /** atomcode 最近一次签到或结算的日期（Asia/Shanghai） */
-  atomcode_last_checkin_date?: string;
   /** autoclaw-cn 预设接入点的多账号池状态 */
   autoclaw_auth?: AutoClawAuthView;
   /** autoclaw-cn 预设接入点是否开启每日自动签到 */
@@ -465,11 +459,6 @@ export interface InstancePayload {
   preset?: string;
   /** 新建必填；编辑时留空表示保留原有 Key */
   api_key?: string;
-  /** 额度查询凭证：新建时可选；编辑时整组提交才替换，留空表示保留原有凭证 */
-  quota_credential?: {
-    access_key_id: string;
-    secret_access_key: string;
-  };
   /** 仅自定义端点模式提交 */
   endpoints?: InstanceEndpoint[];
   /** 必填：该接入点支持的上游模型名 */
@@ -647,12 +636,6 @@ export interface PresetQuota {
   kind: string;
   /** 额度接口地址 */
   url?: string;
-}
-
-/** 额度查询凭证的只读视图：密钥只回显掩码 */
-export interface QuotaCredentialView {
-  access_key_id?: string;
-  secret_hint?: string;
 }
 
 /** 套餐额度的一个窗口：5 小时、每周或每月 */

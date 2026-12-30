@@ -63,7 +63,7 @@ func NewClient() *Client {
 // It returns the windows and, for vendors that also publish a credits balance
 // (MiniMax Code), that balance as a separate Credits value. Credits is nil
 // for vendors without one.
-func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string, _ Credential) ([]Window, *Credits, error) {
+func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string) ([]Window, *Credits, error) {
 	switch spec.Kind {
 	case KindMiniMaxCode:
 		return c.fetchMiniMaxCode(ctx, spec.URL, apiKey)

@@ -174,7 +174,6 @@ var all = []Preset{
 		FamilyName:         "MiniMax Code",
 		DefaultName:        "minimax-code",
 		DocsURL:            "https://agent.minimax.cn",
-		OpenAIBaseURL:      "https://agent.minimax.cn/mavis/api/v1/llm/v1",
 		AnthropicBaseURL:   "https://agent.minimax.cn/mavis/api/v1/llm",
 		SessionHeader:      "X-Mavis-Session-Id",
 		StripClientHeaders: true,

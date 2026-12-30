@@ -306,7 +306,7 @@ func TestPresetInstanceCRUD(t *testing.T) {
 	if len(presets) == 0 || presets[0].ID != "minimax-code" {
 		t.Fatalf("presets = %+v", presets)
 	}
-	if presets[0].OpenAIBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" ||
+	if presets[0].OpenAIBaseURL != "" ||
 		presets[0].AnthropicBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("preset urls = %+v", presets[0])
 	}
@@ -339,11 +339,11 @@ func TestPresetInstanceCRUD(t *testing.T) {
 	if created.PresetName == "" || created.DocsURL == "" {
 		t.Fatalf("missing preset metadata: %+v", created)
 	}
-	if len(created.Endpoints) != 2 {
+	if len(created.Endpoints) != 1 {
 		t.Fatalf("resolved endpoints = %+v", created.Endpoints)
 	}
-	if created.Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" ||
-		created.Endpoints[1].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
+	if created.Endpoints[0].Protocol != config.ProtocolAnthropic ||
+		created.Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("resolved endpoints = %+v", created.Endpoints)
 	}
 
@@ -387,9 +387,9 @@ func TestPresetWithoutVariantNamesThePreset(t *testing.T) {
 	if created.PresetName != "MiniMax Code" {
 		t.Fatalf("preset name = %q", created.PresetName)
 	}
-	if len(created.Endpoints) != 2 ||
-		created.Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" ||
-		created.Endpoints[1].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
+	if len(created.Endpoints) != 1 ||
+		created.Endpoints[0].Protocol != config.ProtocolAnthropic ||
+		created.Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("resolved endpoints = %+v", created.Endpoints)
 	}
 }

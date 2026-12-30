@@ -51,11 +51,11 @@ func TestMiniMaxCodePreset(t *testing.T) {
 	if p.Label() != "MiniMax Code" || p.DefaultName != "minimax-code" {
 		t.Fatalf("minimax-code label/name = %q / %q", p.Label(), p.DefaultName)
 	}
-	// The gateway appends /chat/completions to the OpenAI base and
-	// /v1/messages to the Anthropic base, so the OpenAI base is the /v1
-	// path and the Anthropic base is one segment above it.
-	if p.OpenAIBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
-		t.Fatalf("minimax-code openai base url = %q", p.OpenAIBaseURL)
+	// Upstream only implements Anthropic /v1/messages; OpenAI /chat/completions
+	// returns 404 "unsupported llm endpoint". Leaving OpenAIBaseURL empty makes
+	// the gateway translate OpenAI-ingress calls through the Anthropic endpoint.
+	if p.OpenAIBaseURL != "" {
+		t.Fatalf("minimax-code openai base url = %q, want empty", p.OpenAIBaseURL)
 	}
 	if p.AnthropicBaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("minimax-code anthropic base url = %q", p.AnthropicBaseURL)

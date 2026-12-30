@@ -186,7 +186,7 @@ providers:
 	if cfg.Instances[0].APIKey != "sk-cp-test" {
 		t.Fatalf("api key = %q", cfg.Instances[0].APIKey)
 	}
-	if len(cfg.Instances[0].Endpoints) != 2 {
+	if len(cfg.Instances[0].Endpoints) != 1 || cfg.Instances[0].Endpoints[0].Protocol != ProtocolAnthropic {
 		t.Fatalf("preset endpoints = %v", cfg.Instances[0].Endpoints)
 	}
 	if len(cfg.Models) == 0 {
@@ -205,10 +205,11 @@ providers:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(eff.Instances) != 1 || len(eff.Instances[0].Endpoints) != 2 {
+	if len(eff.Instances) != 1 || len(eff.Instances[0].Endpoints) != 1 {
 		t.Fatalf("effective = %+v", eff)
 	}
-	if eff.Instances[0].Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
+	if eff.Instances[0].Endpoints[0].Protocol != ProtocolAnthropic ||
+		eff.Instances[0].Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("effective url = %+v", eff.Instances[0].Endpoints[0])
 	}
 }
@@ -648,10 +649,11 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Instances[0].Endpoints) != 2 {
+	if len(cfg.Instances[0].Endpoints) != 1 {
 		t.Fatalf("preset endpoints = %v", cfg.Instances[0].Endpoints)
 	}
-	if cfg.Instances[0].Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
+	if cfg.Instances[0].Endpoints[0].Protocol != ProtocolAnthropic ||
+		cfg.Instances[0].Endpoints[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm" {
 		t.Fatalf("preset url = %+v", cfg.Instances[0].Endpoints[0])
 	}
 }
@@ -711,20 +713,23 @@ models:
 
 func TestPresetModelsEndpoint(t *testing.T) {
 	t.Parallel()
-	cases := map[string]string{
-		"minimax-code": "https://agent.minimax.cn/mavis/api/v1/llm/v1/models",
-		"workbuddy":    "https://www.workbuddy.cn/v2/models",
+	cases := map[string]struct {
+		url      string
+		protocol string
+	}{
+		"minimax-code": {url: "https://agent.minimax.cn/mavis/api/v1/llm/v1/models", protocol: ProtocolAnthropic},
+		"workbuddy":    {url: "https://www.workbuddy.cn/v2/models", protocol: ProtocolOpenAI},
 	}
 	for id, want := range cases {
 		got, protocol, err := PresetModelsEndpoint(id)
 		if err != nil {
 			t.Fatalf("preset %q: %v", id, err)
 		}
-		if got != want {
-			t.Fatalf("preset %q endpoint = %q, want %q", id, got, want)
+		if got != want.url {
+			t.Fatalf("preset %q endpoint = %q, want %q", id, got, want.url)
 		}
-		if protocol != ProtocolOpenAI {
-			t.Fatalf("preset %q protocol = %q", id, protocol)
+		if protocol != want.protocol {
+			t.Fatalf("preset %q protocol = %q, want %q", id, protocol, want.protocol)
 		}
 	}
 	if _, _, err := PresetModelsEndpoint("missing"); err == nil {

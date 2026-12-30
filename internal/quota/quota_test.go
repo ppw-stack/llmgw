@@ -91,7 +91,7 @@ func TestFetchUnknownKind(t *testing.T) {
 	}
 
 	if _, _, err := client.Fetch(context.Background(),
-		preset.QuotaSpec{Kind: "nope", URL: "https://example.test/usage"}, testQuotaKey(), Credential{}); err == nil {
+		preset.QuotaSpec{Kind: "nope", URL: "https://example.test/usage"}, testQuotaKey()); err == nil {
 		t.Fatal("expected an error for an unknown kind")
 	}
 	if calls.Load() != 0 {

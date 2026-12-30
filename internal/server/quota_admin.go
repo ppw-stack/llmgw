@@ -2,13 +2,11 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"sync"
 	"time"
 
-	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/preset"
 	"github.com/pw/llmgw/internal/quota"
 	"github.com/pw/llmgw/internal/trae"
@@ -154,14 +152,6 @@ func (s *Server) quotaTargets() ([]quota.Target, error) {
 				target.APIKey = key
 			}
 		}
-		if rec.EncryptedQuotaCredential != "" {
-			credential, err := s.decryptQuotaCredential(rec.EncryptedQuotaCredential)
-			if err != nil {
-				target.Err = "无法解密额度查询凭证"
-			} else {
-				target.Credential = credential
-			}
-		}
 		if rec.EncryptedProxyURL != "" {
 			proxyURL, err := s.box.Decrypt(rec.EncryptedProxyURL)
 			if err != nil {
@@ -176,20 +166,4 @@ func (s *Server) quotaTargets() ([]quota.Target, error) {
 		targets = append(targets, target)
 	}
 	return targets, nil
-}
-
-// decryptQuotaCredential reads the quota credential of an instance back.
-func (s *Server) decryptQuotaCredential(encrypted string) (quota.Credential, error) {
-	raw, err := s.box.Decrypt(encrypted)
-	if err != nil {
-		return quota.Credential{}, fmt.Errorf("decrypt quota credential: %w", err)
-	}
-	var cred config.QuotaCredential
-	if err := json.Unmarshal([]byte(raw), &cred); err != nil {
-		return quota.Credential{}, fmt.Errorf("decode quota credential: %w", err)
-	}
-	return quota.Credential{
-		AccessKeyID:     cred.AccessKeyID,
-		SecretAccessKey: cred.SecretAccessKey,
-	}, nil
 }

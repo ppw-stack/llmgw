@@ -84,7 +84,7 @@ func TestFetchMiniMaxCode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	windows, credits, err := client.Fetch(ctx,
-		preset.QuotaSpec{Kind: KindMiniMaxCode, URL: "https://www.minimaxi.com"}, testQuotaKey(), Credential{})
+		preset.QuotaSpec{Kind: KindMiniMaxCode, URL: "https://www.minimaxi.com"}, testQuotaKey())
 	if err != nil {
 		t.Fatalf("fetch (ctx error: %v): %v", ctx.Err(), err)
 	}

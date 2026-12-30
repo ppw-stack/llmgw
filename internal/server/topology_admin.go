@@ -29,15 +29,14 @@ type endpointInput struct {
 
 // instanceInput is the write form of an instance.
 type instanceInput struct {
-	Name            string                `json:"name"`
-	Preset          *string               `json:"preset"`
-	APIKey          *string               `json:"api_key"`
-	QuotaCredential *quotaCredentialInput `json:"quota_credential"`
-	Endpoints       []endpointInput       `json:"endpoints"`
-	Models          []string              `json:"models"`
-	MaxFails        *int                  `json:"max_fails"`
-	CooldownSecs    *int                  `json:"cooldown_secs"`
-	TimeoutSecs     *int                  `json:"timeout_secs"`
+	Name         string          `json:"name"`
+	Preset       *string         `json:"preset"`
+	APIKey       *string         `json:"api_key"`
+	Endpoints    []endpointInput `json:"endpoints"`
+	Models       []string        `json:"models"`
+	MaxFails     *int            `json:"max_fails"`
+	CooldownSecs *int            `json:"cooldown_secs"`
+	TimeoutSecs  *int            `json:"timeout_secs"`
 	// AllowPrivateUpstream opts an instance into loopback/private endpoints.
 	AllowPrivateUpstream bool `json:"allow_private_upstream"`
 	// SessionHeader is the header the upstream needs for session affinity.
@@ -88,36 +87,20 @@ type magpieWebView struct {
 	KeyHint string `json:"key_hint,omitempty"`
 }
 
-// quotaCredentialInput is the write form of the extra credential some
-// vendors need to read the subscription quota. The secret is only written,
-// never read back.
-type quotaCredentialInput struct {
-	AccessKeyID     string `json:"access_key_id"`
-	SecretAccessKey string `json:"secret_access_key"`
-}
-
-// quotaCredentialView is the read form of the quota credential: the access
-// key id identifies the credential, the secret stays masked.
-type quotaCredentialView struct {
-	AccessKeyID string `json:"access_key_id,omitempty"`
-	SecretHint  string `json:"secret_hint,omitempty"`
-}
-
 // instanceView is the read form of an instance.
 type instanceView struct {
-	ID              int64                `json:"id"`
-	Name            string               `json:"name"`
-	Preset          string               `json:"preset,omitempty"`
-	PresetName      string               `json:"preset_name,omitempty"`
-	Source          string               `json:"source"`
-	DocsURL         string               `json:"docs_url,omitempty"`
-	KeyHint         string               `json:"key_hint"`
-	QuotaCredential *quotaCredentialView `json:"quota_credential,omitempty"`
-	Endpoints       []endpointView       `json:"endpoints"`
-	Models          []string             `json:"models"`
-	MaxFails        int                  `json:"max_fails"`
-	CooldownSecs    int                  `json:"cooldown_secs"`
-	TimeoutSecs     int                  `json:"timeout_secs"`
+	ID           int64          `json:"id"`
+	Name         string         `json:"name"`
+	Preset       string         `json:"preset,omitempty"`
+	PresetName   string         `json:"preset_name,omitempty"`
+	Source       string         `json:"source"`
+	DocsURL      string         `json:"docs_url,omitempty"`
+	KeyHint      string         `json:"key_hint"`
+	Endpoints    []endpointView `json:"endpoints"`
+	Models       []string       `json:"models"`
+	MaxFails     int            `json:"max_fails"`
+	CooldownSecs int            `json:"cooldown_secs"`
+	TimeoutSecs  int            `json:"timeout_secs"`
 	// AllowPrivateUpstream is the instance's loopback/private opt-in.
 	AllowPrivateUpstream bool `json:"allow_private_upstream"`
 	// SessionHeader mirrors the instance field.
@@ -684,17 +667,6 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		CreatedAt:                  rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
 		UpdatedAt:                  rec.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z"),
 	}
-	if rec.EncryptedQuotaCredential != "" {
-		credential, err := s.quotaCredentialView(rec.EncryptedQuotaCredential)
-		if err != nil {
-			// A broken or foreign credential must not hide the whole
-			// instance list: log it with the request and instance context
-			// and degrade to an empty credential.
-			s.log.Error("read quota credential", "method", r.Method, "path", r.URL.Path, "request_id", requestID(r), "instance", rec.Name, "err", err)
-		} else {
-			view.QuotaCredential = credential
-		}
-	}
 	if rec.EncryptedProxyURL != "" {
 		plain, err := s.box.Decrypt(rec.EncryptedProxyURL)
 		if err != nil {
@@ -893,11 +865,6 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	encryptedCredential, err := s.encryptQuotaCredential(instance.QuotaCredential)
-	if err != nil {
-		writeAdminError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	encryptedProxyURL, err := s.encryptKey(instance.ProxyURL)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -909,27 +876,26 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		return
 	}
 	rec, err := s.store.CreateInstance(store.InstanceSpec{
-		Name:                     instance.Name,
-		Preset:                   instance.Preset,
-		EncryptedKey:             encrypted,
-		EncryptedQuotaCredential: encryptedCredential,
-		Endpoints:                instance.Endpoints,
-		Models:                   instance.Models,
-		MaxFails:                 instance.MaxFails,
-		CooldownSecs:             instance.CooldownSecs,
-		TimeoutSecs:              instance.TimeoutSecs,
-		AllowPrivateUpstream:     instance.AllowPrivateUpstream,
-		SessionHeader:            instance.SessionHeader,
-		FailoverStatuses:         instance.FailoverStatuses,
-		EncryptedProxyURL:        encryptedProxyURL,
-		EncryptedMagpieWeb:       encryptedMagpieWeb,
-		WorkBuddyAutoCheckin:     autoCheckin,
-		WorkBuddyAutoTravel:      autoTravel,
-		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
-		TraeAutoCheckin:          traeAutoCheckin,
-		LoomyAutoCheckin:         loomyAutoCheckin,
-		AtomCodeAutoCheckin:      atomCodeAutoCheckin,
-		AutoClawAutoCheckin:      autoClawAutoCheckin,
+		Name:                   instance.Name,
+		Preset:                 instance.Preset,
+		EncryptedKey:           encrypted,
+		Endpoints:              instance.Endpoints,
+		Models:                 instance.Models,
+		MaxFails:               instance.MaxFails,
+		CooldownSecs:           instance.CooldownSecs,
+		TimeoutSecs:            instance.TimeoutSecs,
+		AllowPrivateUpstream:   instance.AllowPrivateUpstream,
+		SessionHeader:          instance.SessionHeader,
+		FailoverStatuses:       instance.FailoverStatuses,
+		EncryptedProxyURL:      encryptedProxyURL,
+		EncryptedMagpieWeb:     encryptedMagpieWeb,
+		WorkBuddyAutoCheckin:   autoCheckin,
+		WorkBuddyAutoTravel:    autoTravel,
+		MiniMaxCodeAutoCheckin: mmAutoCheckin,
+		TraeAutoCheckin:        traeAutoCheckin,
+		LoomyAutoCheckin:       loomyAutoCheckin,
+		AtomCodeAutoCheckin:    atomCodeAutoCheckin,
+		AutoClawAutoCheckin:    autoClawAutoCheckin,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -1060,16 +1026,6 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "autoclaw_auto_checkin is only supported on autoclaw-cn preset instances")
 		return
 	}
-	// The quota credential is only replaced when the request carries one;
-	// an omitted field keeps the stored credential.
-	encryptedCredential := existing.EncryptedQuotaCredential
-	if in.QuotaCredential != nil {
-		encryptedCredential, err = s.encryptQuotaCredential(instance.QuotaCredential)
-		if err != nil {
-			writeAdminError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
 	// ProxyURL follows the same preservation rule: omitted keeps the stored
 	// proxy (so edits that do not touch it never lose its password), an empty
 	// string clears it, and a non-empty value replaces it.
@@ -1142,7 +1098,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		Name:                          instance.Name,
 		Preset:                        instance.Preset,
 		EncryptedKey:                  encrypted,
-		EncryptedQuotaCredential:      encryptedCredential,
+		EncryptedQuotaCredential:      existing.EncryptedQuotaCredential,
 		Endpoints:                     instance.Endpoints,
 		Models:                        instance.Models,
 		MaxFails:                      instance.MaxFails,
@@ -1218,7 +1174,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			Name:                          instance.Name,
 			Preset:                        instance.Preset,
 			EncryptedKey:                  encrypted,
-			EncryptedQuotaCredential:      encryptedCredential,
+			EncryptedQuotaCredential:      existing.EncryptedQuotaCredential,
 			Endpoints:                     instance.Endpoints,
 			Models:                        instance.Models,
 			MaxFails:                      instance.MaxFails,
@@ -1550,12 +1506,6 @@ func (in instanceInput) toInstance(presetID string) (config.Instance, error) {
 			Key: strings.TrimSpace(in.MagpieWeb.Key),
 		}
 	}
-	if in.QuotaCredential != nil {
-		instance.QuotaCredential = config.QuotaCredential{
-			AccessKeyID:     strings.TrimSpace(in.QuotaCredential.AccessKeyID),
-			SecretAccessKey: strings.TrimSpace(in.QuotaCredential.SecretAccessKey),
-		}
-	}
 	for _, ep := range in.Endpoints {
 		instance.Endpoints = append(instance.Endpoints, config.Endpoint{
 			Protocol: strings.TrimSpace(ep.Protocol),
@@ -1682,22 +1632,6 @@ func (s *Server) encryptKey(key string) (string, error) {
 	return s.box.Encrypt(strings.TrimSpace(key))
 }
 
-// encryptQuotaCredential encrypts the extra credential of an instance.
-func (s *Server) encryptQuotaCredential(cred config.QuotaCredential) (string, error) {
-	if cred.Empty() {
-		return "", nil
-	}
-	raw, err := json.Marshal(cred)
-	if err != nil {
-		return "", fmt.Errorf("encode quota credential: %w", err)
-	}
-	encrypted, err := s.box.Encrypt(string(raw))
-	if err != nil {
-		return "", fmt.Errorf("encrypt quota credential: %w", err)
-	}
-	return encrypted, nil
-}
-
 // encryptMagpieWeb encrypts the management page configuration of a magpie
 // gateway for storage.
 func (s *Server) encryptMagpieWeb(web config.MagpieWeb) (string, error) {
@@ -1727,23 +1661,6 @@ func (s *Server) decryptMagpieWeb(encrypted string) (config.MagpieWeb, error) {
 		return config.MagpieWeb{}, fmt.Errorf("decode magpie web: %w", err)
 	}
 	return web, nil
-}
-
-// quotaCredentialView masks the secret of the quota credential. The access key
-// id stays visible: it identifies the credential without granting access.
-func (s *Server) quotaCredentialView(encrypted string) (*quotaCredentialView, error) {
-	raw, err := s.box.Decrypt(encrypted)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt quota credential: %w", err)
-	}
-	var cred config.QuotaCredential
-	if err := json.Unmarshal([]byte(raw), &cred); err != nil {
-		return nil, fmt.Errorf("decode quota credential: %w", err)
-	}
-	return &quotaCredentialView{
-		AccessKeyID: cred.AccessKeyID,
-		SecretHint:  secretHint(cred.SecretAccessKey),
-	}, nil
 }
 
 // secretHint masks a secret the way the upstream key hint does.

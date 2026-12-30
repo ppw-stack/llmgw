@@ -14,16 +14,40 @@ import (
 
 func TestAutoClawMultiAccountAdminLifecycle(t *testing.T) {
 	t.Parallel()
+	loginAccess := "test-at-" + autoclaw.RandomUUID()
+	loginRefresh := "test-rt-" + autoclaw.RandomUUID()
+	refreshedAccess := "test-at-" + autoclaw.RandomUUID()
+	refreshedRefresh := "test-rt-" + autoclaw.RandomUUID()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/userapi/v1/agent-send-code":
 			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 		case "/userapi/v1/agent-login/":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"user_id":"ac-u1","access_token":"ac-at-1","refresh_token":"ac-rt-1","expires_in":3600}}`))
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"user_id":       "ac-u1",
+					"access_token":  loginAccess,
+					"refresh_token": loginRefresh,
+					"expires_in":    3600,
+				},
+			}); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 		case "/userapi/v1/user-profile":
 			_, _ = w.Write([]byte(`{"code":0,"data":{"user_id":"ac-u1","user_name":"测试用户","user_phone":"13800138000"}}`))
 		case "/userapi/v1/refresh":
-			_, _ = w.Write([]byte(`{"code":0,"data":{"user_id":"ac-u1","access_token":"ac-at-2","refresh_token":"ac-rt-2","expires_in":3600}}`))
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"user_id":       "ac-u1",
+					"access_token":  refreshedAccess,
+					"refresh_token": refreshedRefresh,
+					"expires_in":    3600,
+				},
+			}); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 		case "/agent-assetmgr/api/v2/wallets":
 			if r.Header.Get("Authorization") == "Bearer invalid-tok" {
 				_, _ = w.Write([]byte(`{"code":410000,"msg":"Please log in"}`))
@@ -33,7 +57,7 @@ func TestAutoClawMultiAccountAdminLifecycle(t *testing.T) {
 		case "/agent-assetmgr/api/v1/points/expiring-instances":
 			exp := time.Now().Add(72 * time.Hour).Unix()
 			eff := time.Now().Add(-time.Hour).Unix()
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{
 					"instances": []map[string]any{
@@ -41,7 +65,9 @@ func TestAutoClawMultiAccountAdminLifecycle(t *testing.T) {
 					},
 					"next_page_token": "",
 				},
-			})
+			}); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 		case autoclaw.CheckinCardPath:
 			today := autoclaw.BusinessDate(time.Now())
 			_, _ = w.Write([]byte(`{"code":0,"data":{"biz_date":"` + today + `","card_visible":true,"claim_status":"unclaimed","daily":{"streak":{"current_streak_days":1,"projected_current_streak_days":2}}}}`))

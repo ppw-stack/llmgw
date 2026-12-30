@@ -322,7 +322,9 @@ func (s *Server) adminAutoClawSMSVerify(w http.ResponseWriter, r *http.Request, 
 	}
 	wallets, _ := client.QueryWallets(ctx, bundle.AccessToken)
 	if wallets != nil {
-		if exp, expErr := client.QueryExpiring(ctx, bundle.AccessToken); expErr == nil && exp != nil && exp.Amount > 0 {
+		if exp, expErr := client.QueryExpiring(ctx, bundle.AccessToken); expErr != nil {
+			s.log.Warn("query autoclaw expiring points after sms login failed", "instance", rec.Name, "uid", uid, "err", expErr)
+		} else if exp != nil && exp.Amount > 0 {
 			wallets.ExpiringAt = exp.ExpiresAt.UTC().Format(time.RFC3339)
 			wallets.ExpiringAmount = exp.Amount
 		}
@@ -341,7 +343,7 @@ func (s *Server) adminAutoClawSMSVerify(w http.ResponseWriter, r *http.Request, 
 		Wallets:      wallets,
 	}
 	if err := s.upsertAutoClawAccount(rec.ID, acct); err != nil {
-		s.log.Error("save autoclaw account after sms login", "instance", rec.Name, "err", err)
+		s.log.Error("save autoclaw account after sms login", "request_id", requestID(r), "instance", rec.Name, "err", err)
 		writeAdminError(w, http.StatusInternalServerError, "保存账号失败")
 		return
 	}
@@ -417,7 +419,9 @@ func (s *Server) adminAutoClawTokenLogin(w http.ResponseWriter, r *http.Request,
 	}
 	wallets, _ := client.QueryWallets(ctx, at)
 	if wallets != nil {
-		if exp, expErr := client.QueryExpiring(ctx, at); expErr == nil && exp != nil && exp.Amount > 0 {
+		if exp, expErr := client.QueryExpiring(ctx, at); expErr != nil {
+			s.log.Warn("query autoclaw expiring points after token login failed", "instance", rec.Name, "uid", uid, "err", expErr)
+		} else if exp != nil && exp.Amount > 0 {
 			wallets.ExpiringAt = exp.ExpiresAt.UTC().Format(time.RFC3339)
 			wallets.ExpiringAmount = exp.Amount
 		}
@@ -436,7 +440,7 @@ func (s *Server) adminAutoClawTokenLogin(w http.ResponseWriter, r *http.Request,
 		Wallets:      wallets,
 	}
 	if err := s.upsertAutoClawAccount(rec.ID, acct); err != nil {
-		s.log.Error("save autoclaw account after token login", "instance", rec.Name, "err", err)
+		s.log.Error("save autoclaw account after token login", "request_id", requestID(r), "instance", rec.Name, "err", err)
 		writeAdminError(w, http.StatusInternalServerError, "保存账号失败")
 		return
 	}
@@ -543,7 +547,9 @@ func (s *Server) runAutoClawAccountCheckin(ctx context.Context, instanceID int64
 	accounts[idx].LastCheckinOutcome = res.Outcome
 	accounts[idx].LastCheckinMessage = res.Message
 	if wallets, wErr := client.QueryWallets(pCtx, accounts[idx].AccessToken); wErr == nil {
-		if exp, expErr := client.QueryExpiring(pCtx, accounts[idx].AccessToken); expErr == nil && exp != nil && exp.Amount > 0 {
+		if exp, expErr := client.QueryExpiring(pCtx, accounts[idx].AccessToken); expErr != nil {
+			s.log.Warn("query autoclaw expiring points after checkin failed", "instance", rec.Name, "uid", accounts[idx].AccountKey(), "err", expErr)
+		} else if exp != nil && exp.Amount > 0 {
 			wallets.ExpiringAt = exp.ExpiresAt.UTC().Format(time.RFC3339)
 			wallets.ExpiringAmount = exp.Amount
 		}
@@ -639,7 +645,9 @@ func (s *Server) refreshAutoClawAccount(ctx context.Context, instanceID int64, u
 	accounts[idx].SessionDead = false
 	accounts[idx].DeadReason = ""
 	if wallets, wErr := client.QueryWallets(pCtx, bundle.AccessToken); wErr == nil {
-		if exp, expErr := client.QueryExpiring(pCtx, bundle.AccessToken); expErr == nil && exp != nil && exp.Amount > 0 {
+		if exp, expErr := client.QueryExpiring(pCtx, bundle.AccessToken); expErr != nil {
+			s.log.Warn("query autoclaw expiring points after refresh failed", "instance", rec.Name, "uid", accounts[idx].AccountKey(), "err", expErr)
+		} else if exp != nil && exp.Amount > 0 {
 			wallets.ExpiringAt = exp.ExpiresAt.UTC().Format(time.RFC3339)
 			wallets.ExpiringAmount = exp.Amount
 		}

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	expiringWindowSeconds = 31 * 86400
+	expiringWindowSeconds = int(31 * 24 * time.Hour / time.Second)
 	expiringPageSize      = 100
 	expiringMaxPages      = 5
 	catalogMaxBytes       = 512 * 1024

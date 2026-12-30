@@ -9,13 +9,17 @@ import (
 	"strings"
 )
 
-// Checkin outcomes returned by Checkin.
 const (
-	OutcomeClaimed    = "claimed"
-	OutcomeDone       = "done"
-	OutcomeInactive   = "inactive"
+	// OutcomeClaimed indicates the check-in reward was claimed in this call.
+	OutcomeClaimed = "claimed"
+	// OutcomeDone indicates today's check-in was already completed.
+	OutcomeDone = "done"
+	// OutcomeInactive indicates the account has no active check-in card.
+	OutcomeInactive = "inactive"
+	// OutcomeIneligible indicates the account is currently ineligible to claim.
 	OutcomeIneligible = "ineligible"
-	OutcomeFailed     = "failed"
+	// OutcomeFailed indicates the check-in attempt failed.
+	OutcomeFailed = "failed"
 )
 
 // CheckinResult summarizes one AutoClaw CN daily check-in card attempt.
@@ -70,10 +74,7 @@ func (c *Client) checkinCall(ctx context.Context, method, path, accessToken stri
 		}
 		return status, env, nil
 	}
-	if lastErr != nil {
-		return 0, envelopeResponse{}, lastErr
-	}
-	return 0, envelopeResponse{}, errors.New("autoclaw checkin host unreachable")
+	return 0, envelopeResponse{}, lastErr
 }
 
 // Checkin reads today's AutoClaw 2.6 continuous check-in card and claims it
@@ -94,8 +95,11 @@ func (c *Client) Checkin(ctx context.Context, accessToken string) (CheckinResult
 		return cardRefusalResult(date, status, code, env.message(), "卡片读取")
 	}
 	var card checkinCardData
-	if err := json.Unmarshal(env.Data, &card); err != nil || strings.TrimSpace(card.BizDate) == "" {
-		return CheckinResult{Date: date, Outcome: OutcomeFailed, Message: "连续签到卡片无法解析"}, errors.New("invalid autoclaw checkin card payload")
+	if err := json.Unmarshal(env.Data, &card); err != nil {
+		return CheckinResult{Date: date, Outcome: OutcomeFailed, Message: "连续签到卡片无法解析"}, fmt.Errorf("decode autoclaw checkin card: %w", err)
+	}
+	if strings.TrimSpace(card.BizDate) == "" {
+		return CheckinResult{Date: date, Outcome: OutcomeFailed, Message: "连续签到卡片无法解析"}, errors.New("autoclaw checkin card missing biz_date")
 	}
 	date = strings.TrimSpace(card.BizDate)
 	streakBefore := 0

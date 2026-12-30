@@ -1259,14 +1259,21 @@ func rewriteAutoClawResponse(resp *http.Response, log *slog.Logger) *http.Respon
 	if resp == nil || resp.StatusCode != http.StatusForbidden {
 		return resp
 	}
+	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, autoclaw.MaxRefusalBytes))
 	if err != nil {
 		if log != nil {
-			log.Warn("read autoclaw response body failed", "err", err)
+			method, path := "", ""
+			if resp.Request != nil {
+				method = resp.Request.Method
+				if resp.Request.URL != nil {
+					path = resp.Request.URL.Path
+				}
+			}
+			log.Warn("read autoclaw response body failed", "err", err, "method", method, "path", path)
 		}
 		return resp
 	}
-	resp.Body.Close()
 	if act := autoclaw.InspectErrorResponse(resp.StatusCode, raw); act.Rewrite {
 		return &http.Response{
 			StatusCode: act.Status,

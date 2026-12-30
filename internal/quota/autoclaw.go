@@ -32,6 +32,8 @@ func (c *Client) fetchAutoClawCN(ctx context.Context, accessToken string) ([]Win
 		Balance: fmt.Sprintf("%.0f", snap.TotalBalance),
 		UsedPct: usedPct,
 	}
+	// QueryExpiring is optional enrichment; ignore errors so a flaky expiry
+	// endpoint does not hide the primary wallet balance.
 	if exp, err := client.QueryExpiring(ctx, accessToken); err == nil && exp != nil && exp.Amount > 0 {
 		runsOut := exp.ExpiresAt.UTC().Format(time.RFC3339)
 		win.ResetsAt = runsOut

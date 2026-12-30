@@ -428,23 +428,23 @@ func (c *Client) callEnvelope(ctx context.Context, method, fullURL string, heade
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return resp.StatusCode, envelopeResponse{}, fmt.Errorf("read autoclaw response: %w", err)
+		return 0, envelopeResponse{}, fmt.Errorf("read autoclaw response: %w", err)
 	}
 	var env envelopeResponse
 	if len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &env); err != nil {
 			if resp.StatusCode >= 400 {
-				return resp.StatusCode, envelopeResponse{}, &APIError{
+				return 0, envelopeResponse{}, &APIError{
 					Status:    resp.StatusCode,
 					Message:   truncateText(string(raw), 200),
 					SignedOut: resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden,
 				}
 			}
-			return resp.StatusCode, envelopeResponse{}, fmt.Errorf("decode autoclaw response (http=%d): %w", resp.StatusCode, err)
+			return 0, envelopeResponse{}, fmt.Errorf("decode autoclaw response (http=%d): %w", resp.StatusCode, err)
 		}
 	}
 	if env.Code == nil && resp.StatusCode >= 400 {
-		return resp.StatusCode, env, &APIError{
+		return 0, envelopeResponse{}, &APIError{
 			Status:    resp.StatusCode,
 			Message:   truncateText(string(raw), 200),
 			SignedOut: resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden,

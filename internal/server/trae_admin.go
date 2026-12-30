@@ -402,7 +402,10 @@ func (s *Server) submitTraeCallback(w http.ResponseWriter, r *http.Request, id *
 	}
 	s.trae.cancelPendingIf(rec.ID, pending)
 	s.audit(r, id.Username, "instance.trae_login_callback", rec.Name, auth.AccountKey())
-	cur, _ := s.store.GetInstanceRecord(rec.ID)
+	cur, err := s.store.GetInstanceRecord(rec.ID)
+	if err != nil {
+		s.log.Warn("Trae CN get instance record failed", "instance", rec.Name, "err", err)
+	}
 	if cur == nil {
 		cur = &rec
 	}

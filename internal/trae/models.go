@@ -126,6 +126,7 @@ func (c *Client) fetchPerFunctionModels(ctx context.Context, a AuthState, ver, c
 			"agent_type":          nil,
 		})
 		if err != nil {
+			lastErr = fmt.Errorf("marshal get_detail_param for %s: %w", fn, err)
 			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -146,6 +147,7 @@ func (c *Client) fetchPerFunctionModels(ctx context.Context, a AuthState, ver, c
 		}
 		var env map[string]any
 		if err := json.Unmarshal(raw, &env); err != nil {
+			lastErr = fmt.Errorf("decode get_detail_param for %s: %w", fn, err)
 			continue
 		}
 		list, _ := env["config_info_list"].([]any)

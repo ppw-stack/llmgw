@@ -263,16 +263,21 @@ func ParseCallbackParams(q url.Values, device Device) (AuthState, error) {
 		}
 		return AuthState{}, fmt.Errorf("trae authorization failed: %s", errMsg)
 	}
+	var parseErr error
 	var jwtObj map[string]any
 	if raw := strings.TrimSpace(q.Get("userJwt")); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &jwtObj); err != nil {
 			jwtObj = nil
+			parseErr = fmt.Errorf("parse userJwt: %w", err)
 		}
 	}
 	var infoObj map[string]any
 	if raw := strings.TrimSpace(q.Get("userInfo")); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &infoObj); err != nil {
 			infoObj = nil
+			if parseErr == nil {
+				parseErr = fmt.Errorf("parse userInfo: %w", err)
+			}
 		}
 	}
 
@@ -282,6 +287,9 @@ func ParseCallbackParams(q url.Values, device Device) (AuthState, error) {
 		refresh = strings.TrimSpace(q.Get("refreshToken"))
 	}
 	if token == "" && refresh == "" {
+		if parseErr != nil {
+			return AuthState{}, fmt.Errorf("callback contained neither userJwt nor refreshToken: %w", parseErr)
+		}
 		return AuthState{}, errors.New("callback contained neither userJwt nor refreshToken")
 	}
 

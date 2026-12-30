@@ -90,6 +90,27 @@ func (m *traeManager) cancelPending(instanceID int64) {
 	}
 }
 
+// cancelPendingIf cancels and removes the pending login only when it is still
+// the registered entry for instanceID, so an older session's callback or
+// timeout goroutine cannot tear down a newer login attempt.
+func (m *traeManager) cancelPendingIf(instanceID int64, target *traePendingLogin) {
+	if target == nil {
+		return
+	}
+	m.mu.Lock()
+	p, ok := m.pending[instanceID]
+	if !ok || p != target {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.pending, instanceID)
+	m.mu.Unlock()
+	p.cancel()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = p.server.Shutdown(shutdownCtx)
+}
+
 func (m *traeManager) getPending(instanceID int64) (authURL string, expiresAt int64, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -314,6 +335,7 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 
 	loginCtx, cancel := context.WithTimeout(context.Background(), traeLoginTimeout)
 	var doneOnce sync.Once
+	var pending *traePendingLogin
 	mux := http.NewServeMux()
 	mux.HandleFunc("/authorize", func(cw http.ResponseWriter, cr *http.Request) {
 		cw.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -322,7 +344,7 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 		if err != nil {
 			s.log.Warn("Trae CN OAuth callback failed", "instance", rec.Name, "err", err)
 			_, _ = cw.Write([]byte("<html><body><h3>登录失败</h3><p>请返回控制台重试。</p></body></html>"))
-			doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+			doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
 			return
 		}
 		if auth.RefreshToken != "" {
@@ -335,7 +357,7 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 				} else if auth.AccessToken == "" {
 					s.log.Warn("Trae CN OAuth token exchange failed", "instance", rec.Name, "err", renewErr)
 					_, _ = cw.Write([]byte("<html><body><h3>换取登录令牌失败</h3><p>请返回控制台重试。</p></body></html>"))
-					doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+					doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
 					return
 				}
 			}
@@ -343,7 +365,7 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 		cur, err := s.store.GetInstanceRecord(rec.ID)
 		if err != nil {
 			_, _ = cw.Write([]byte("<html><body><h3>实例不存在</h3><p>请返回控制台。</p></body></html>"))
-			doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+			doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
 			return
 		}
 		poolLock := s.trae.instanceLock(rec.ID)
@@ -358,7 +380,7 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 		if saveErr != nil {
 			s.log.Warn("Trae CN save pool failed", "instance", rec.Name, "err", err)
 			_, _ = cw.Write([]byte("<html><body><h3>保存账号失败</h3><p>请返回控制台查看日志。</p></body></html>"))
-			doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+			doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
 			return
 		}
 		s.log.Info("Trae CN account added to pool",
@@ -368,17 +390,18 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 			"pool_size", len(pool.Accounts),
 		)
 		_, _ = cw.Write([]byte("<html><body><h3>Trae CN 登录成功</h3><p>账号已加入账号池，可以关闭此页面并返回控制台。</p></body></html>"))
-		doneOnce.Do(func() { go s.trae.cancelPending(rec.ID) })
+		doneOnce.Do(func() { go s.trae.cancelPendingIf(rec.ID, pending) })
 	})
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	s.trae.setPending(rec.ID, &traePendingLogin{
+	pending = &traePendingLogin{
 		instanceID: rec.ID,
 		authURL:    authURL,
 		expiresAt:  expiresAt,
 		server:     srv,
 		cancel:     cancel,
-	})
+	}
+	s.trae.setPending(rec.ID, pending)
 	go func() {
 		defer ln.Close()
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -387,7 +410,7 @@ func (s *Server) startTraeLogin(w http.ResponseWriter, r *http.Request, id *admi
 	}()
 	go func() {
 		<-loginCtx.Done()
-		s.trae.cancelPending(rec.ID)
+		s.trae.cancelPendingIf(rec.ID, pending)
 	}()
 
 	s.audit(r, id.Username, "instance.trae_login_start", rec.Name, "")
@@ -442,28 +465,30 @@ func (s *Server) removeTraeAccount(w http.ResponseWriter, r *http.Request, id *a
 }
 
 func (s *Server) refreshTraePool(w http.ResponseWriter, r *http.Request, id *adminIdentity, rec store.InstanceRecord, key string) {
+	// Snapshot target accounts briefly under the per-instance lock so Renew
+	// network calls never block chat requests or check-ins on this instance.
 	lock := s.trae.instanceLock(rec.ID)
 	lock.Lock()
-	defer lock.Unlock()
-
 	pool, err := s.loadTraePool(rec)
 	if err != nil || len(pool.Accounts) == 0 {
+		lock.Unlock()
 		writeAdminError(w, http.StatusBadRequest, "trae-cn pool has no accounts")
 		return
 	}
-	targets := make([]int, 0, len(pool.Accounts))
+	var snapshots []trae.AuthState
 	if key != "" {
 		idx, ok := pool.Find(key)
 		if !ok {
+			lock.Unlock()
 			writeAdminError(w, http.StatusNotFound, "account not found in pool")
 			return
 		}
-		targets = append(targets, idx)
+		snapshots = []trae.AuthState{pool.Accounts[idx]}
 	} else {
-		for i := range pool.Accounts {
-			targets = append(targets, i)
-		}
+		snapshots = append([]trae.AuthState(nil), pool.Accounts...)
 	}
+	lock.Unlock()
+
 	ctx, cancel, err := s.traeContext(r.Context(), rec, 30*time.Second)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "prepare trae request failed")
@@ -471,28 +496,61 @@ func (s *Server) refreshTraePool(w http.ResponseWriter, r *http.Request, id *adm
 	}
 	defer cancel()
 
+	type renewOutcome struct {
+		key     string
+		updated trae.AuthState
+		err     error
+	}
+	outcomes := make([]renewOutcome, 0, len(snapshots))
 	refreshed := 0
 	var lastErr error
-	for _, idx := range targets {
-		updated, err := s.traeClientFor(rec).Renew(ctx, pool.Accounts[idx])
+	for _, snap := range snapshots {
+		updated, err := s.traeClientFor(rec).Renew(ctx, snap)
+		outcomes = append(outcomes, renewOutcome{
+			key:     snap.AccountKey(),
+			updated: updated,
+			err:     err,
+		})
 		if err != nil {
-			pool.Accounts[idx].Status = "expired"
-			pool.Accounts[idx].LastErr = err.Error()
 			lastErr = err
 			continue
 		}
-		updated.LastCheckinDate = pool.Accounts[idx].LastCheckinDate
-		updated.LastCheckinOutcome = pool.Accounts[idx].LastCheckinOutcome
-		updated.LastCheckinCredit = pool.Accounts[idx].LastCheckinCredit
-		pool.Accounts[idx] = updated
 		refreshed++
 	}
-	_ = s.saveTraePool(rec.ID, pool)
+
+	// Re-acquire the lock briefly and reload the latest pool state before
+	// writing back matched by AccountKey so concurrent updates are preserved.
+	lock.Lock()
+	latestRec := rec
+	if cur, err := s.store.GetInstanceRecord(rec.ID); err == nil && cur != nil {
+		latestRec = *cur
+	}
+	if latestPool, err := s.loadTraePool(latestRec); err == nil {
+		for _, o := range outcomes {
+			idx, ok := latestPool.Find(o.key)
+			if !ok {
+				continue
+			}
+			if o.err != nil {
+				latestPool.Accounts[idx].Status = "expired"
+				latestPool.Accounts[idx].LastErr = o.err.Error()
+				continue
+			}
+			updated := o.updated
+			updated.LastCheckinDate = latestPool.Accounts[idx].LastCheckinDate
+			updated.LastCheckinOutcome = latestPool.Accounts[idx].LastCheckinOutcome
+			updated.LastCheckinCredit = latestPool.Accounts[idx].LastCheckinCredit
+			latestPool.Accounts[idx] = updated
+		}
+		_ = s.saveTraePool(rec.ID, latestPool)
+	}
+	lock.Unlock()
+
 	if refreshed == 0 && lastErr != nil {
 		writeAdminError(w, http.StatusBadGateway, "trae token renewal failed")
 		return
 	}
-	s.audit(r, id.Username, "instance.trae_refresh", rec.Name, fmt.Sprintf("%d/%d", refreshed, len(targets)))
+	s.audit(r, id.Username, "instance.trae_refresh", rec.Name, fmt.Sprintf("%d/%d", refreshed, len(snapshots)))
 	cur, _ := s.store.GetInstanceRecord(rec.ID)
 	if cur == nil {
 		cur = &rec
@@ -500,10 +558,11 @@ func (s *Server) refreshTraePool(w http.ResponseWriter, r *http.Request, id *adm
 	writeJSON(w, http.StatusOK, s.traeAuthViewFor(*cur))
 }
 
-// ensureFreshAccount returns the account at idx, renewing its token when
-// needed. The pool load→renew→save cycle runs under the per-instance lock so
-// concurrent requests cannot overwrite each other's pool writes.
-func (s *Server) ensureFreshAccount(parent context.Context, rec store.InstanceRecord, idx int) (trae.AuthState, error) {
+// ensureFreshAccount returns the account matching key (UID or DeviceID),
+// renewing its token when needed. The pool load→renew→save cycle runs under
+// the per-instance lock so concurrent requests cannot overwrite each other's
+// pool writes or drift by numeric index.
+func (s *Server) ensureFreshAccount(parent context.Context, rec store.InstanceRecord, key string) (trae.AuthState, error) {
 	lock := s.trae.instanceLock(rec.ID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -512,8 +571,9 @@ func (s *Server) ensureFreshAccount(parent context.Context, rec store.InstanceRe
 	if err != nil {
 		return trae.AuthState{}, err
 	}
-	if idx < 0 || idx >= len(pool.Accounts) {
-		return trae.AuthState{}, errors.New("trae account index out of range")
+	idx, ok := pool.Find(key)
+	if !ok {
+		return trae.AuthState{}, errors.New("trae account not found in pool")
 	}
 	auth := pool.Accounts[idx]
 	if !auth.NeedsRefresh(time.Now()) {
@@ -596,34 +656,41 @@ type traeCheckinSettle struct {
 }
 
 func (s *Server) runTraePoolCheckin(parent context.Context, rec store.InstanceRecord, key string, update bool) ([]trae.CheckinResult, error) {
+	lock := s.trae.instanceLock(rec.ID)
+	lock.Lock()
 	pool, err := s.loadTraePool(rec)
 	if err != nil {
+		lock.Unlock()
 		return nil, err
 	}
 	if len(pool.Accounts) == 0 {
+		lock.Unlock()
 		return nil, errors.New("trae-cn pool has no accounts")
 	}
-	targets := make([]int, 0, len(pool.Accounts))
+	targetKeys := make([]string, 0, len(pool.Accounts))
 	if key != "" {
 		idx, ok := pool.Find(key)
 		if !ok {
+			lock.Unlock()
 			return nil, errors.New("account not found in pool")
 		}
-		targets = append(targets, idx)
+		targetKeys = append(targetKeys, pool.Accounts[idx].AccountKey())
 	} else {
 		for i := range pool.Accounts {
-			targets = append(targets, i)
+			targetKeys = append(targetKeys, pool.Accounts[i].AccountKey())
 		}
 	}
+	lock.Unlock()
+
 	today := workBuddyCheckinDay(time.Now())
 	var results []trae.CheckinResult
 	anySettled := false
 	var settlements []traeCheckinSettle
-	for _, idx := range targets {
+	for _, targetKey := range targetKeys {
 		if parent.Err() != nil {
 			break
 		}
-		auth, err := s.ensureFreshAccount(parent, rec, idx)
+		auth, err := s.ensureFreshAccount(parent, rec, targetKey)
 		if err != nil {
 			results = append(results, trae.CheckinResult{Outcome: "failed", Message: err.Error()})
 			continue
@@ -702,7 +769,7 @@ func (s *Server) adminTraePresetModels(w http.ResponseWriter, r *http.Request, e
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
-	auth, err := s.ensureFreshAccount(r.Context(), *existing, indices[0])
+	auth, err := s.ensureFreshAccount(r.Context(), *existing, pool.Accounts[indices[0]].AccountKey())
 	if err != nil {
 		view.Warning = joinWarnings(view.Warning, "刷新 Trae CN 账号令牌失败，请检查账号状态")
 		writeJSON(w, http.StatusOK, view)
@@ -742,7 +809,7 @@ func (s *Server) fetchTraeModels(w http.ResponseWriter, r *http.Request, rec sto
 		writeAdminError(w, http.StatusBadRequest, "trae-cn pool has no active account")
 		return
 	}
-	auth, err := s.ensureFreshAccount(r.Context(), rec, indices[0])
+	auth, err := s.ensureFreshAccount(r.Context(), rec, pool.Accounts[indices[0]].AccountKey())
 	if err != nil {
 		writeAdminError(w, http.StatusBadGateway, "renew trae account failed")
 		return
@@ -812,10 +879,15 @@ func (s *Server) traeRoundTrip(ctx context.Context, instanceName string, payload
 		return nil, true, errors.New("trae-cn pool has no active accounts")
 	}
 
+	keys := make([]string, 0, len(indices))
+	for _, idx := range indices {
+		keys = append(keys, pool.Accounts[idx].AccountKey())
+	}
+
 	var lastResp *http.Response
 	var lastErr error
-	for _, idx := range indices {
-		auth, err := s.ensureFreshAccount(ctx, *found, idx)
+	for _, accountKey := range keys {
+		auth, err := s.ensureFreshAccount(ctx, *found, accountKey)
 		if err != nil {
 			lastErr = err
 			continue
@@ -832,13 +904,13 @@ func (s *Server) traeRoundTrip(ctx context.Context, instanceName string, payload
 			continue
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
-			s.setTraeAccountStatus(*found, auth.AccountKey(), idx, "expired", "HTTP 401")
+			s.setTraeAccountStatus(*found, auth.AccountKey(), -1, "expired", "HTTP 401")
 			_ = resp.Body.Close()
 			cancel()
 			lastErr = errors.New("trae-cn account unauthorized: HTTP 401")
 			continue
 		}
-		if resp.StatusCode == http.StatusTooManyRequests && len(indices) > 1 {
+		if resp.StatusCode == http.StatusTooManyRequests && len(keys) > 1 {
 			if lastResp != nil {
 				_ = lastResp.Body.Close()
 			}
@@ -870,22 +942,35 @@ func (s *Server) checkinTraeOnce(parent context.Context) {
 		if rec.Preset != trae.PresetID || !rec.TraeAutoCheckin {
 			continue
 		}
+		lock := s.trae.instanceLock(rec.ID)
+		lock.Lock()
 		pool, err := s.loadTraePool(rec)
-		if err != nil || len(pool.Accounts) == 0 {
+		type checkinTarget struct {
+			key string
+			uid string
+		}
+		var targets []checkinTarget
+		if err == nil {
+			for _, acct := range pool.Accounts {
+				if acct.LastCheckinDate == today {
+					continue
+				}
+				targets = append(targets, checkinTarget{key: acct.AccountKey(), uid: acct.UID})
+			}
+		}
+		lock.Unlock()
+		if err != nil || len(targets) == 0 {
 			continue
 		}
 		anyUpdated := false
 		var settlements []traeCheckinSettle
-		for idx := range pool.Accounts {
+		for _, target := range targets {
 			if parent.Err() != nil {
 				return
 			}
-			if pool.Accounts[idx].LastCheckinDate == today {
-				continue
-			}
-			auth, err := s.ensureFreshAccount(parent, rec, idx)
+			auth, err := s.ensureFreshAccount(parent, rec, target.key)
 			if err != nil {
-				s.log.Warn("Trae CN daily check-in refresh failed", "instance", rec.Name, "uid", pool.Accounts[idx].UID, "err", err)
+				s.log.Warn("Trae CN daily check-in refresh failed", "instance", rec.Name, "uid", target.uid, "err", err)
 				continue
 			}
 			ctx, cancel, err := s.traeContext(parent, rec, 25*time.Second)

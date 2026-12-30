@@ -398,3 +398,55 @@ func TestAccountPoolDecodeUpsertRemoveAndRotate(t *testing.T) {
 		t.Fatalf("Remove u-2 failed: %+v", legacy.PublicViews())
 	}
 }
+
+func TestParseCallbackParamsIncludesJSONError(t *testing.T) {
+	dev, err := GenerateDevice()
+	if err != nil {
+		t.Fatalf("GenerateDevice: %v", err)
+	}
+	q := url.Values{}
+	q.Set("userJwt", `{not-json`)
+	if _, err := ParseCallbackParams(q, dev); err == nil || !strings.Contains(err.Error(), "parse userJwt") {
+		t.Fatalf("expected parse userJwt error, got: %v", err)
+	}
+}
+
+func TestV5StreamErrorEventPropagated(t *testing.T) {
+	stream := strings.Join([]string{
+		"event: output_text_delta",
+		`data: {"delta":"partial"}`,
+		"",
+		"event: error",
+		`data: {"message":"upstream boom"}`,
+		"",
+		"",
+	}, "\n")
+
+	// Non-streaming returns 502 error response instead of 200 partial completion.
+	resp, err := collectV5ToOpenAI(strings.NewReader(stream), "GLM-5.2")
+	if err != nil {
+		t.Fatalf("collectV5ToOpenAI: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(raw), "upstream boom") {
+		t.Fatalf("expected 502 upstream boom, got %d: %s", resp.StatusCode, raw)
+	}
+
+	// Streaming writes OpenAI error event and does not emit [DONE].
+	upResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(stream)),
+	}
+	c := NewClient()
+	sResp := streamV5ToOpenAI(context.Background(), c, AuthState{}, upResp, "GLM-5.2")
+	sRaw, _ := io.ReadAll(sResp.Body)
+	_ = sResp.Body.Close()
+	sText := string(sRaw)
+	if !strings.Contains(sText, `"error"`) || !strings.Contains(sText, "upstream boom") {
+		t.Fatalf("expected error chunk in stream, got: %s", sText)
+	}
+	if strings.Contains(sText, "data: [DONE]") {
+		t.Fatalf("did not expect [DONE] after error event, got: %s", sText)
+	}
+}

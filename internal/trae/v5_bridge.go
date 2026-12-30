@@ -446,6 +446,7 @@ func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *
 		completed := false
 		var contextID string
 		var finalUsage *usageCounts
+		var streamErrMsg string
 		finish := "stop"
 
 		writeChunk := func(delta map[string]any, finishReason any, usage any) {
@@ -488,7 +489,7 @@ func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *
 				writeChunk(map[string]any{"content": text}, nil, nil)
 			}
 			if errMsg != "" {
-				writeChunk(map[string]any{}, "stop", nil)
+				streamErrMsg = errMsg
 				completed = true
 				return false
 			}
@@ -502,6 +503,18 @@ func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *
 
 		if !completed && ctx.Err() != nil {
 			client.sendV5Stop(a, contextID)
+			return
+		}
+		if streamErrMsg != "" {
+			errBody, err := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"message": streamErrMsg,
+					"type":    "upstream_error",
+				},
+			})
+			if err == nil {
+				_, _ = fmt.Fprintf(pw, "data: %s\n\n", errBody)
+			}
 			return
 		}
 		if readErr != nil && !completed {
@@ -540,6 +553,7 @@ func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *
 func collectV5ToOpenAI(body io.Reader, model string) (*http.Response, error) {
 	var textBuf, reasonBuf strings.Builder
 	var usage usageCounts
+	var streamErrMsg string
 	finish := "stop"
 	if err := readSSEEvents(body, func(ev sseEvent) bool {
 		text, reasoning, _, fin, errMsg, u := parseV5EventData(ev)
@@ -553,6 +567,7 @@ func collectV5ToOpenAI(body io.Reader, model string) (*http.Response, error) {
 			usage = *u
 		}
 		if errMsg != "" {
+			streamErrMsg = errMsg
 			return false
 		}
 		if fin != "" {
@@ -565,6 +580,9 @@ func collectV5ToOpenAI(body io.Reader, model string) (*http.Response, error) {
 		// completion response built from partial content.
 		return errorResponse(http.StatusBadGateway,
 			fmt.Sprintf("read trae v5 stream: %v", err), "upstream_error"), nil
+	}
+	if streamErrMsg != "" {
+		return errorResponse(http.StatusBadGateway, streamErrMsg, "upstream_error"), nil
 	}
 	return jsonCompletionResponse(model, textBuf.String(), reasonBuf.String(), finish, usage), nil
 }

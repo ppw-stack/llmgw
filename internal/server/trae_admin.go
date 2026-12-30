@@ -891,6 +891,63 @@ func (s *Server) fetchTraeModels(w http.ResponseWriter, r *http.Request, rec sto
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
+func (s *Server) testTraeInstance(parent context.Context, rec store.InstanceRecord) instanceTestResponse {
+	res := endpointTestResult{
+		Protocol: "openai",
+		BaseURL:  presetOpenAIBaseURL(rec),
+	}
+	pool, err := s.loadTraePool(rec)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("读取 Trae CN 账号池失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	indices := pool.ActiveIndices(s.trae.nextRR())
+	if len(indices) == 0 {
+		res.Status = "auth_error"
+		res.Message = "暂无可用 Trae CN 登录账号，请先在「管理账号」中登录"
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	auth, err := s.ensureFreshAccount(parent, rec, pool.Accounts[indices[0]].AccountKey())
+	if err != nil {
+		res.Status = "auth_error"
+		res.Message = fmt.Sprintf("刷新 Trae CN 账号凭证失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	ctx, cancel, err := s.traeContext(parent, rec, instanceTestTimeout)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("准备 Trae CN 请求失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	defer cancel()
+
+	start := time.Now()
+	models, err := s.traeClientFor(rec).FetchModels(ctx, auth)
+	res.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "401") || strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "unauthorized") {
+			res.Status = "auth_error"
+			res.Message = "账号凭证已失效，请刷新或重新登录 Trae CN 账号"
+		} else {
+			res.Status = "error"
+			res.Message = msg
+		}
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	res.OK = true
+	res.Status = "ok"
+	res.HTTPStatus = http.StatusOK
+	res.ModelCount = len(models)
+	if len(models) > 0 {
+		res.Message = fmt.Sprintf("连接正常（返回 %d 个模型）", len(models))
+	} else {
+		res.Message = "连接正常"
+	}
+	return instanceTestResponse{OK: true, Endpoints: []endpointTestResult{res}}
+}
+
 // traeCancelBody cancels the request context when the caller closes the
 // response body, so a retained streaming response stays fully readable until
 // the client finishes consuming it.

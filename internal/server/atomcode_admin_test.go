@@ -160,3 +160,73 @@ func TestRefreshAtomCodeAccountAndOnce(t *testing.T) {
 		t.Fatalf("expected no additional refresh calls on second tick, got %d", got)
 	}
 }
+
+func TestAdminTestSavedAtomCodeInstanceUsesAccountPool(t *testing.T) {
+	t.Parallel()
+
+	var authHeader string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/coding-plan/status-v2":
+			authHeader = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"plan":{"plan_name":"Lite"}}`))
+		case "/coding-plan/models-v2":
+			_, _ = w.Write([]byte(`[{"display_model_name":"deepseek-flash","plan_available":true},{"display_model_name":"glm5.3-flash","plan_available":true}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	srv.atomCodeHTTP = upstream.Client()
+	srv.atomCodePlatformURL = upstream.URL
+	srv.atomCodeCodingPlanURL = upstream.URL
+
+	createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"atom-test","preset":"atomcode","models":["deepseek-flash"]}`)
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createResp.Body)
+		t.Fatalf("create atomcode instance failed: %d %s", createResp.StatusCode, body)
+	}
+	var created instanceView
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created instance: %v", err)
+	}
+
+	// Without any logged-in account, error must guide the user to account login, not API Key.
+	noAcctResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/test", "")
+	defer noAcctResp.Body.Close()
+	var noAcctResult instanceTestResponse
+	if err := json.NewDecoder(noAcctResp.Body).Decode(&noAcctResult); err != nil {
+		t.Fatalf("decode no-account test response: %v", err)
+	}
+	if noAcctResult.OK || len(noAcctResult.Endpoints) != 1 || noAcctResult.Endpoints[0].Status != "auth_error" {
+		t.Fatalf("unexpected no-account test result: %+v", noAcctResult)
+	}
+
+	// With an active pool account, test should authenticate with the account Bearer token.
+	pool := atomcode.AccountPool{
+		Accounts: []atomcode.Account{
+			{UID: "u-1", Email: "tester@example.com", AccessToken: "at-valid", RefreshToken: "rt-1", Status: "active"},
+		},
+	}
+	if err := srv.saveAtomCodePool(created.ID, pool); err != nil {
+		t.Fatalf("saveAtomCodePool: %v", err)
+	}
+
+	okResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/test", "")
+	defer okResp.Body.Close()
+	var okResult instanceTestResponse
+	if err := json.NewDecoder(okResp.Body).Decode(&okResult); err != nil {
+		t.Fatalf("decode test response: %v", err)
+	}
+	if !okResult.OK || len(okResult.Endpoints) != 1 || okResult.Endpoints[0].Status != "ok" || okResult.Endpoints[0].ModelCount != 2 {
+		t.Fatalf("unexpected test result: %+v", okResult)
+	}
+	if authHeader != "Bearer at-valid" {
+		t.Fatalf("expected Authorization header Bearer at-valid, got %q", authHeader)
+	}
+}

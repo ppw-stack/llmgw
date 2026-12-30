@@ -983,6 +983,87 @@ func (s *Server) adminAtomCodePresetModels(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"models": models, "source": "live"})
 }
 
+func (s *Server) testAtomCodeInstance(parent context.Context, rec store.InstanceRecord) instanceTestResponse {
+	baseURL := ""
+	for _, ep := range rec.Endpoints {
+		if ep.Protocol == "openai" && ep.BaseURL != "" {
+			baseURL = ep.BaseURL
+			break
+		}
+	}
+	if baseURL == "" {
+		if pr, ok := preset.Lookup(rec.Preset); ok {
+			baseURL = strings.TrimRight(pr.OpenAIBaseURL, "/")
+		}
+	}
+	res := endpointTestResult{
+		Protocol: "openai",
+		BaseURL:  baseURL,
+	}
+	pool, err := s.loadAtomCodePool(rec)
+	if err != nil {
+		res.Status = "error"
+		res.Message = fmt.Sprintf("读取 AtomCode 账号池失败：%v", err)
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	active := pool.ActiveAccounts()
+	if len(active) == 0 {
+		res.Status = "auth_error"
+		res.Message = "暂无可用 AtomCode 登录账号，请先在「管理账号」中登录"
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+	acct := active[0]
+	client := s.atomCodeClient(acct.ProxyURL)
+	ctx, cancel := context.WithTimeout(parent, instanceTestTimeout)
+	defer cancel()
+
+	start := time.Now()
+	status, err := client.FetchStatus(ctx, acct.AccessToken)
+	res.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		var he *atomcode.HTTPError
+		if errors.As(err, &he) {
+			res.HTTPStatus = he.Status
+			if he.Expired || he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden {
+				res.Status = "auth_error"
+				res.Message = fmt.Sprintf("账号凭证已失效（HTTP %d），请刷新或重新登录 AtomCode 账号", he.Status)
+				return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+			}
+			res.Status = "error"
+			res.Message = fmt.Sprintf("上游返回 HTTP %d", he.Status)
+			return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+		}
+		res.Status = "error"
+		res.Message = err.Error()
+		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
+	}
+
+	res.OK = true
+	res.Status = "ok"
+	res.HTTPStatus = http.StatusOK
+	tier := ""
+	if plan := atomcode.PlanOf(status); plan != nil {
+		tier, _ = plan["plan_name"].(string)
+	}
+	if rows, mErr := client.FetchModels(ctx, acct.AccessToken, atomcode.PlanTier(tier)); mErr == nil && len(rows) > 0 {
+		res.ModelCount = len(rows)
+		res.Message = fmt.Sprintf("连接正常（使用账号 %s，返回 %d 个模型）", atomCodeAccountLabel(acct), len(rows))
+	} else {
+		res.Message = fmt.Sprintf("连接正常（使用账号 %s）", atomCodeAccountLabel(acct))
+	}
+	return instanceTestResponse{OK: true, Endpoints: []endpointTestResult{res}}
+}
+
+func atomCodeAccountLabel(acct atomcode.Account) string {
+	if s := strings.TrimSpace(acct.Email); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(acct.Name); s != "" {
+		return s
+	}
+	return acct.UID
+}
+
 func (s *Server) checkinAtomCodeOnce(parent context.Context) {
 	records, err := s.store.ListInstanceRecords()
 	if err != nil {

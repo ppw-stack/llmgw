@@ -251,6 +251,119 @@ func TestDraftConnectivityTestViaProxyAndRedactsPassword(t *testing.T) {
 	}
 }
 
+func TestAccountPoolPresetsTestWithoutAPIKey(t *testing.T) {
+	t.Parallel()
+	gw, _, _, _ := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}, []string{"up-1"}, nil)
+
+	presets := []string{"atomcode", "workbuddy", "trae-cn", "loomy", "autoclaw-cn", "minimax-code"}
+	for _, p := range presets {
+		t.Run("draft_"+p, func(t *testing.T) {
+			resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/test", `{"preset":"`+p+`"}`)
+			defer resp.Body.Close()
+			var out instanceTestResponse
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if out.OK || len(out.Endpoints) != 1 || out.Endpoints[0].Status != "auth_error" {
+				t.Fatalf("preset %s draft test = %+v, want auth_error", p, out)
+			}
+			if strings.Contains(out.Endpoints[0].Message, "请检查 API Key") {
+				t.Fatalf("preset %s draft test should not ask to check API Key: %q", p, out.Endpoints[0].Message)
+			}
+		})
+	}
+
+	savedPresets := []string{"atomcode", "workbuddy", "trae-cn", "loomy", "autoclaw-cn"}
+	for _, p := range savedPresets {
+		t.Run("saved_no_account_"+p, func(t *testing.T) {
+			createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+				`{"name":"test-`+p+`","preset":"`+p+`","models":["m1"]}`)
+			defer createResp.Body.Close()
+			if createResp.StatusCode != http.StatusCreated {
+				body, _ := io.ReadAll(createResp.Body)
+				t.Fatalf("create %s instance failed: %d %s", p, createResp.StatusCode, body)
+			}
+			var created instanceView
+			if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+				t.Fatalf("decode created %s: %v", p, err)
+			}
+			resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/test", "")
+			defer resp.Body.Close()
+			var out instanceTestResponse
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				t.Fatalf("decode test response for %s: %v", p, err)
+			}
+			if out.OK || len(out.Endpoints) != 1 || out.Endpoints[0].Status != "auth_error" {
+				t.Fatalf("preset %s saved test = %+v, want auth_error", p, out)
+			}
+			if strings.Contains(out.Endpoints[0].Message, "API Key") {
+				t.Fatalf("preset %s saved test should not mention API Key: %q", p, out.Endpoints[0].Message)
+			}
+		})
+	}
+}
+
+func TestAdminTestInstanceModel(t *testing.T) {
+	t.Parallel()
+	var seenModel string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		seenModel = req.Model
+		w.Header().Set("Content-Type", "application/json")
+		if req.Model == "bad-model" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"model not found"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"hi"}}]}`))
+	}))
+	defer upstream.Close()
+
+	gw, _, _, _ := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	createBody := `{"name":"mt-inst","api_key":"sk-test","allow_private_upstream":true,` +
+		`"endpoints":[{"protocol":"openai","base_url":"` + upstream.URL + `"}],` +
+		`"models":["good-model","bad-model"]}`
+	createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", createBody)
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createResp.Body)
+		t.Fatalf("create instance failed: %d %s", createResp.StatusCode, body)
+	}
+	var created instanceView
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+
+	okResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/test-model", `{"model":"good-model"}`)
+	defer okResp.Body.Close()
+	var okOut modelTestResponse
+	if err := json.NewDecoder(okResp.Body).Decode(&okOut); err != nil {
+		t.Fatalf("decode ok model test: %v", err)
+	}
+	if !okOut.OK || okOut.Status != "ok" || seenModel != "good-model" {
+		t.Fatalf("unexpected ok model test result: %+v (seenModel=%q)", okOut, seenModel)
+	}
+
+	badResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances/"+itoa(created.ID)+"/test-model", `{"model":"bad-model"}`)
+	defer badResp.Body.Close()
+	var badOut modelTestResponse
+	if err := json.NewDecoder(badResp.Body).Decode(&badOut); err != nil {
+		t.Fatalf("decode bad model test: %v", err)
+	}
+	if badOut.OK || badOut.Status != "error" || badOut.Message != "model not found" {
+		t.Fatalf("unexpected bad model test result: %+v", badOut)
+	}
+}
+
 func TestDataPlaneResponsesAndCountTokensEndpoints(t *testing.T) {
 	t.Parallel()
 	var cap capture

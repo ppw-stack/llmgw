@@ -837,6 +837,26 @@ tbody tr.hoverable:hover {
   color: var(--text-primary);
 }
 
+.tag-btn {
+  gap: 6px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.tag-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--bg-subtle, var(--bg-elevated));
+}
+
+.tag-btn.is-testing,
+.tag-btn:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
 .chip-btn {
   display: inline-flex;
   align-items: center;

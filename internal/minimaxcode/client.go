@@ -41,10 +41,9 @@ const (
 	clientName     = "mcode"
 )
 
-// Site is one MiniMax Code site: the China site and the international site
-// have different hosts and do not accept each other's tokens.
+// Site describes the MiniMax Code site (China).
 type Site struct {
-	// ID is "minimax-code" or "minimax-code-global".
+	// ID is "minimax-code".
 	ID string
 	// Name is the display name.
 	Name string
@@ -76,16 +75,6 @@ func SiteByID(id string) (Site, bool) {
 			Agent:         "https://agent.minimaxi.com",
 			AgentFallback: "https://agent.minimax.cn",
 			Platform:      "https://www.minimaxi.com",
-		}, true
-	case "minimax-code-global":
-		return Site{
-			ID:       "minimax-code-global",
-			Name:     "MiniMax Code (Global)",
-			Lang:     "en",
-			Account:  "https://account.minimax.io",
-			LLM:      "https://agent.minimax.io",
-			Agent:    "https://agent.minimax.io",
-			Platform: "https://platform.minimax.io",
 		}, true
 	default:
 		return Site{}, false
@@ -186,9 +175,10 @@ func signed(site Site, path string, access, userID string, query url.Values, bod
 	q.Set("app_id", appID)
 	q.Set("version_code", versionCode)
 	q.Set("unix", strconv.FormatInt(now.UnixMilli(), 10))
-	// The client reports its local timezone offset in minutes, east positive.
+	// The client reports its local timezone offset in seconds, east positive
+	// (matching JS getTimezoneOffset() * -60; e.g. Asia/Shanghai is 28800).
 	_, localOffset := now.Zone()
-	q.Set("timezone_offset", strconv.Itoa(localOffset/60))
+	q.Set("timezone_offset", strconv.Itoa(localOffset))
 	q.Set("sys_language", site.Lang)
 	q.Set("lang", site.Lang)
 	q.Set("device_id", "0")
@@ -201,8 +191,8 @@ func signed(site Site, path string, access, userID string, query url.Values, bod
 	q.Set("user_id", userIDValue)
 	q.Set("client", clientName)
 	for k, vs := range query {
-		for _, v := range vs {
-			q.Add(k, v)
+		if len(vs) > 0 {
+			q.Set(k, vs[len(vs)-1])
 		}
 	}
 	at := u.Path + "?" + q.Encode()
@@ -215,7 +205,11 @@ func signed(site Site, path string, access, userID string, query url.Values, bod
 		}
 		bodyJSON = string(raw)
 	}
-	yy := md5Hex(jsEncodeURIComponent(at) + "_" + bodyJSON + md5Hex(strconv.FormatInt(now.UnixMilli(), 10)) + "ooui")
+	yyBody := bodyJSON
+	if body == nil {
+		yyBody = "{}"
+	}
+	yy := md5Hex(jsEncodeURIComponent(at) + "_" + yyBody + md5Hex(strconv.FormatInt(now.UnixMilli(), 10)) + "ooui")
 	signature := md5Hex(strconv.FormatInt(ts, 10) + signSecret + bodyJSON)
 
 	target := *base

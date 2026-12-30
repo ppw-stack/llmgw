@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/quota"
@@ -18,24 +20,63 @@ import (
 // TestAdminQuota checks that the quota endpoint reports the windows of a
 // built-in instance and leaves custom instances alone.
 func TestAdminQuota(t *testing.T) {
+	now := time.UnixMilli(1795417200000)
 	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"usage":{
-			"rolling":{"status":"ok","percent":12,"resetsAt":"2026-11-23T04:23:18.000Z"},
-			"weekly":{"status":"ok","percent":78,"resetsAt":"2026-11-30T00:00:00.000Z"},
-			"monthly":{"status":"ok","percent":94,"resetsAt":"2026-12-20T14:43:31.000Z"}}}`)
+		switch r.URL.Path {
+		case "/v1/api/user/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"userInfo": map[string]any{"realUserID": "u-1"}},
+			})
+		case "/matrix/api/v1/user/get_user_extra_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workspaces": []map[string]any{{"workspace_id": 7, "workspace_type": 0, "has_token_plan": true, "op_group_id": "g-1"}},
+			})
+		case "/matrix/api/v1/commerce/get_membership_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"has_token_plan": true, "op_group_id": "g-1"})
+		case "/backend/account/token_plan/remains_percent":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_remains": []map[string]any{{
+					"model_name":                         "general",
+					"current_interval_status":            1,
+					"current_interval_remaining_percent": 88,
+					"current_interval_end_time":          now.UnixMilli(),
+					"current_weekly_status":              1,
+					"current_weekly_remaining_percent":   22,
+					"current_weekly_end_time":            now.UnixMilli(),
+				}},
+				"base_resp": map[string]any{"status_code": 0},
+			})
+		case "/minimax-cloud/api/v1/credit/details":
+			_ = json.NewEncoder(w).Encode(map[string]any{"details": []map[string]any{}, "total_count": 0})
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	t.Cleanup(vendor.Close)
 
+	base, err := url.Parse(vendor.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := &quota.Client{
-		HTTP:       vendor.Client(),
-		ResolveURL: func(string) string { return vendor.URL },
+		HTTP: vendor.Client(),
+		ResolveURL: func(raw string) string {
+			in, err := url.Parse(raw)
+			if err != nil {
+				return raw
+			}
+			in.Scheme = base.Scheme
+			in.Host = base.Host
+			return in.String()
+		},
 	}
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"},
 		func(o *Options) { o.Quota = quota.NewServiceWithClient(client, 0) })
 
 	create := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
-		`{"name":"go","api_key":"sk-test","preset":"opencode-go","models":["glm-5.3"]}`)
+		`{"name":"mm","api_key":"sk-test","preset":"minimax-code","models":["MiniMax-M4"]}`)
 	if create.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(create.Body)
 		create.Body.Close()
@@ -60,7 +101,7 @@ func TestAdminQuota(t *testing.T) {
 	var builtin *quota.Report
 	for i := range payload.Reports {
 		report := payload.Reports[i]
-		if report.Preset == "opencode-go" {
+		if report.Preset == "minimax-code" {
 			builtin = &payload.Reports[i]
 			continue
 		}
@@ -72,7 +113,7 @@ func TestAdminQuota(t *testing.T) {
 	if builtin == nil {
 		t.Fatalf("the built-in instance has no report: %+v", payload.Reports)
 	}
-	if !builtin.Supported || len(builtin.Windows) != 3 {
+	if !builtin.Supported || len(builtin.Windows) != 2 {
 		t.Fatalf("report = %+v", builtin)
 	}
 	if builtin.Windows[0].ID != quota.Window5H || builtin.Windows[0].UsedPct != 12 {
@@ -126,87 +167,5 @@ func TestAdminQuotaRejectsOtherMethods(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("post = %d", resp.StatusCode)
-	}
-}
-
-// TestAdminQuotaWithTheArkCredential checks that an instance can carry its
-// own quota credential and that the secret never leaves the server.
-func TestAdminQuotaWithTheArkCredential(t *testing.T) {
-	vendor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Authorization"); !strings.HasPrefix(got, "HMAC-SHA256 Credential=AKLT-test/") {
-			t.Errorf("authorization header = %q", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"Result":{"QuotaUsage":[
-			{"Level":"session","Percent":3.5,"ResetTimestamp":1795410005},
-			{"Level":"weekly","Percent":1.2,"ResetTimestamp":1795968000},
-			{"Level":"monthly","Percent":72.4,"ResetTimestamp":1796399999}]}}`)
-	}))
-	t.Cleanup(vendor.Close)
-
-	client := &quota.Client{
-		HTTP:    vendor.Client(),
-		ArkHost: strings.TrimPrefix(vendor.URL, "https://"),
-	}
-	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"},
-		func(o *Options) { o.Quota = quota.NewServiceWithClient(client, 0) })
-
-	body := `{"name":"ark","api_key":"sk-inference","preset":"ark-coding-plan-cn",
-		"models":["ark-code-latest"],
-		"quota_credential":{"access_key_id":"AKLT-test","secret_access_key":"sk-secret"}}`
-	resp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", body)
-	if resp.StatusCode != http.StatusCreated {
-		payload, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		t.Fatalf("create = %d %s", resp.StatusCode, payload)
-	}
-	created := decodeInstance(t, resp)
-	if created.QuotaCredential == nil {
-		t.Fatal("the instance view has no quota credential")
-	}
-	if created.QuotaCredential.AccessKeyID != "AKLT-test" {
-		t.Fatalf("access key id = %q", created.QuotaCredential.AccessKeyID)
-	}
-	// The secret is masked, never returned.
-	if created.QuotaCredential.SecretHint != "****cret" {
-		t.Fatalf("secret hint = %q", created.QuotaCredential.SecretHint)
-	}
-
-	quotaResp := adminRequest(t, http.MethodGet, gw.URL+"/admin/api/quota", "")
-	defer quotaResp.Body.Close()
-	var payload quotaReportsResponse
-	if err := json.NewDecoder(quotaResp.Body).Decode(&payload); err != nil {
-		t.Fatal(err)
-	}
-	var ark *quota.Report
-	for i := range payload.Reports {
-		if payload.Reports[i].Preset == "ark-coding-plan-cn" {
-			ark = &payload.Reports[i]
-		}
-	}
-	if ark == nil {
-		t.Fatalf("the ark instance has no report: %+v", payload.Reports)
-	}
-	if !ark.Supported || len(ark.Windows) != 3 {
-		t.Fatalf("report = %+v", ark)
-	}
-	if ark.Windows[0].ID != quota.Window5H || ark.Windows[0].UsedPct != 3.5 {
-		t.Fatalf("window = %+v", ark.Windows[0])
-	}
-	if ark.Error != "" {
-		t.Fatalf("error = %q", ark.Error)
-	}
-
-	// An update without the credential keeps the stored one.
-	update := `{"name":"ark","models":["ark-code-latest"]}`
-	resp = adminRequest(t, http.MethodPut, gw.URL+"/admin/api/instances/"+itoa(created.ID), update)
-	if resp.StatusCode != http.StatusOK {
-		payload, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		t.Fatalf("update = %d %s", resp.StatusCode, payload)
-	}
-	updated := decodeInstance(t, resp)
-	if updated.QuotaCredential == nil || updated.QuotaCredential.AccessKeyID != "AKLT-test" {
-		t.Fatalf("the credential was dropped: %+v", updated.QuotaCredential)
 	}
 }

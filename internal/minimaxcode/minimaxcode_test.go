@@ -317,25 +317,3 @@ func TestSignedHeadersPresent(t *testing.T) {
 		t.Errorf("signature headers missing: %+v", got)
 	}
 }
-
-func TestCheckinGlobalIneligible(t *testing.T) {
-	t.Parallel()
-	var fake *fakeAccountServer
-	fake = newFakeAccountServer(t, func(w http.ResponseWriter, r *http.Request) {
-		fake.record(r)
-		if r.URL.Path != "/minimax-cloud/api/v1/signin/status" {
-			t.Errorf("path = %q", r.URL.Path)
-		}
-		writeJSON(t, w, http.StatusOK, map[string]any{
-			"base_resp": map[string]any{"status_code": 1406010471, "status_msg": "unavailable"},
-		})
-	})
-
-	result, err := fake.client().Checkin(context.Background(), testSite(t, "minimax-code-global"), testToken(), "u-1")
-	if err != nil {
-		t.Fatalf("checkin: %v", err)
-	}
-	if result.Outcome != "ineligible" {
-		t.Fatalf("result = %+v", result)
-	}
-}

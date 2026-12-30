@@ -915,7 +915,7 @@ func TestAdminMagpieWebStaysOnMagpiePreset(t *testing.T) {
 	}
 
 	// A page submitted for another preset is refused on creation.
-	createOther := fmt.Sprintf(`{"name":"opencode","preset":"opencode-go","api_key":%q,"models":["glm-5.3"]`,
+	createOther := fmt.Sprintf(`{"name":"minimax","preset":"minimax-code","api_key":%q,"models":["MiniMax-M4"]`,
 		magpieTestAPIKey())
 	pageInput := fmt.Sprintf(`,"magpie_web":{"url":%q,"key":%q}}`, page.URL, webKey)
 	records, err := st.ListInstanceRecords()
@@ -1113,7 +1113,7 @@ func TestNormalizeMagpieWeb(t *testing.T) {
 		{name: "ok", preset: "magpie", web: pr, private: true, wantURL: "http://magpie:3430"},
 		{name: "trimmed", preset: "magpie", web: config.MagpieWeb{URL: " http://magpie:3430/ ", Key: " k "}, private: true, wantURL: "http://magpie:3430"},
 		{name: "empty", preset: "", web: config.MagpieWeb{}},
-		{name: "other preset", preset: "minimax-mplan-global", web: pr, wantErr: "only supported on the magpie preset"},
+		{name: "other preset", preset: "minimax-code", web: pr, wantErr: "only supported on the magpie preset"},
 		{name: "missing key", preset: "magpie", web: config.MagpieWeb{URL: "http://magpie:3430"}, private: true, wantErr: "needs both url and key"},
 		{name: "missing url", preset: "magpie", web: config.MagpieWeb{Key: "k"}, private: true, wantErr: "needs both url and key"},
 		{name: "key whitespace", preset: "magpie", web: config.MagpieWeb{URL: "http://magpie:3430", Key: "a b"}, private: true, wantErr: "must not contain whitespace"},

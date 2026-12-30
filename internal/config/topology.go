@@ -237,6 +237,7 @@ type EffectiveInstance struct {
 	StripClientHeaders  bool
 	ConversationHeaders bool
 	DeviceTokenHeaders  bool
+	LoomyCompat         bool
 }
 
 // EffectiveEndpoint is one protocol entrance of an instance.
@@ -679,6 +680,7 @@ func (c *Config) Effective() (Effective, error) {
 			eff.StripClientHeaders = pr.StripClientHeaders
 			eff.ConversationHeaders = pr.ConversationHeaders
 			eff.DeviceTokenHeaders = pr.DeviceTokenHeaders
+			eff.LoomyCompat = pr.LoomyCompat
 			if len(endpoints) == 0 {
 				// A preset instance that was not expanded yet still routes.
 				endpoints = presetEndpoints(pr)

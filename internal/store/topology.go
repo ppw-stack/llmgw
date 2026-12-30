@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/pw/llmgw/internal/config"
+	"github.com/pw/llmgw/internal/loomy"
+	"github.com/pw/llmgw/internal/minimaxcode"
 	"github.com/pw/llmgw/internal/modelmeta"
 	"github.com/pw/llmgw/internal/preset"
 	"github.com/pw/llmgw/internal/secret"
@@ -51,6 +53,9 @@ type InstanceSpec struct {
 	WorkBuddyAutoCheckin bool
 	// WorkBuddyAutoTravel enables automatic Buddy (猫猫) travel dispatch.
 	WorkBuddyAutoTravel bool
+	// EncryptedMiniMaxCodeAuth holds the encrypted MiniMax Code OAuth login
+	// session (access/refresh tokens and account summary).
+	EncryptedMiniMaxCodeAuth string
 	// MiniMaxCodeAutoCheckin enables the daily check-in job for a
 	// minimax-code preset instance.
 	MiniMaxCodeAutoCheckin bool
@@ -65,6 +70,11 @@ type InstanceSpec struct {
 	// TraeLastCheckinDate is the China-time day of the last successful or
 	// settled Trae CN check-in.
 	TraeLastCheckinDate time.Time
+	// EncryptedLoomyAuth holds the encrypted Loomy multi-account pool JSON.
+	EncryptedLoomyAuth string
+	// LoomyAutoCheckin enables the daily website check-in job for accounts of
+	// a loomy preset instance.
+	LoomyAutoCheckin bool
 }
 
 // InstanceRecord is the storage form of an instance.
@@ -127,9 +137,9 @@ func (s *Store) CountInstances() (int, error) {
 // scanInstanceRecord expects them.
 const instanceRecordColumns = `id, name, preset, key_enc, quota_cred_enc, endpoints_json, models_json,
 	allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc, workbuddy_auth_enc,
-	workbuddy_device_token_enc, workbuddy_auto_checkin, workbuddy_auto_travel, minimax_code_auto_checkin,
-	minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin, trae_last_checkin_date,
-	max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
+	workbuddy_device_token_enc, workbuddy_auto_checkin, workbuddy_auto_travel, minimax_code_auth_enc,
+	minimax_code_auto_checkin, minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin,
+	trae_last_checkin_date, loomy_auth_enc, loomy_auto_checkin, max_fails, cooldown_secs, timeout_secs, created_at, updated_at`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
 type rowScanner interface {
@@ -172,25 +182,27 @@ func (s *Store) GetInstanceRecord(id int64) (*InstanceRecord, error) {
 // scanInstanceRecord decodes one instance row, including its JSON columns.
 func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 	var (
-		rec             InstanceRecord
-		endpoints       string
-		models          string
-		allowPrivate    int
-		autoCheckin     int
-		autoTravel      int
-		mmAutoCheckin   int
-		lastCheckin     string
-		traeAutoCheckin int
-		traeLastCheckin string
-		statuses        string
-		created         string
-		updated         string
+		rec              InstanceRecord
+		endpoints        string
+		models           string
+		allowPrivate     int
+		autoCheckin      int
+		autoTravel       int
+		mmAutoCheckin    int
+		lastCheckin      string
+		traeAutoCheckin  int
+		traeLastCheckin  string
+		loomyAutoCheckin int
+		statuses         string
+		created          string
+		updated          string
 	)
 	if err := row.Scan(&rec.ID, &rec.Name, &rec.Preset, &rec.EncryptedKey, &rec.EncryptedQuotaCredential,
 		&endpoints, &models, &allowPrivate, &rec.SessionHeader, &statuses, &rec.EncryptedProxyURL,
 		&rec.EncryptedMagpieWeb, &rec.EncryptedWorkBuddyAuth, &rec.EncryptedWorkBuddyDeviceToken,
-		&autoCheckin, &autoTravel, &mmAutoCheckin, &lastCheckin,
+		&autoCheckin, &autoTravel, &rec.EncryptedMiniMaxCodeAuth, &mmAutoCheckin, &lastCheckin,
 		&rec.EncryptedTraeAuth, &traeAutoCheckin, &traeLastCheckin,
+		&rec.EncryptedLoomyAuth, &loomyAutoCheckin,
 		&rec.MaxFails, &rec.CooldownSecs, &rec.TimeoutSecs, &created, &updated); err != nil {
 		return InstanceRecord{}, err
 	}
@@ -199,6 +211,7 @@ func scanInstanceRecord(row rowScanner) (InstanceRecord, error) {
 	rec.WorkBuddyAutoTravel = autoTravel != 0
 	rec.MiniMaxCodeAutoCheckin = mmAutoCheckin != 0
 	rec.TraeAutoCheckin = traeAutoCheckin != 0
+	rec.LoomyAutoCheckin = loomyAutoCheckin != 0
 	if lastCheckin != "" {
 		parsedDay, err := time.ParseInLocation(checkinDayLayout, lastCheckin, chinaLocation())
 		if err != nil {
@@ -260,15 +273,16 @@ func (s *Store) CreateInstance(spec InstanceSpec) (*InstanceRecord, error) {
 	res, err := s.db.Exec(`INSERT INTO instances(name, preset, key_enc, quota_cred_enc, endpoints_json,
 		models_json, allow_private, session_header, failover_statuses_json, proxy_url_enc, magpie_web_enc,
 		workbuddy_auth_enc, workbuddy_device_token_enc, workbuddy_auto_checkin, workbuddy_auto_travel,
-		minimax_code_auto_checkin, minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin,
-		trae_last_checkin_date, max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		minimax_code_auth_enc, minimax_code_auto_checkin, minimax_code_last_checkin_date, trae_auth_enc, trae_auto_checkin,
+		trae_last_checkin_date, loomy_auth_enc, loomy_auto_checkin, max_fails, cooldown_secs, timeout_secs, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
 		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, spec.EncryptedWorkBuddyDeviceToken,
 		boolInt(spec.WorkBuddyAutoCheckin), boolInt(spec.WorkBuddyAutoTravel),
-		boolInt(spec.MiniMaxCodeAutoCheckin), formatCheckinDay(spec.MiniMaxCodeLastCheckinDate),
+		spec.EncryptedMiniMaxCodeAuth, boolInt(spec.MiniMaxCodeAutoCheckin), formatCheckinDay(spec.MiniMaxCodeLastCheckinDate),
 		spec.EncryptedTraeAuth, boolInt(spec.TraeAutoCheckin), formatCheckinDay(spec.TraeLastCheckinDate),
+		spec.EncryptedLoomyAuth, boolInt(spec.LoomyAutoCheckin),
 		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, now, now)
 	if err != nil {
 		return nil, err
@@ -303,14 +317,15 @@ func (s *Store) UpdateInstance(id int64, spec InstanceSpec) error {
 	res, err := s.db.Exec(`UPDATE instances SET name=?, preset=?, key_enc=?, quota_cred_enc=?, endpoints_json=?,
 		models_json=?, allow_private=?, session_header=?, failover_statuses_json=?, proxy_url_enc=?, magpie_web_enc=?,
 		workbuddy_auth_enc=?, workbuddy_device_token_enc=?, workbuddy_auto_checkin=?, workbuddy_auto_travel=?,
-		minimax_code_auto_checkin=?, minimax_code_last_checkin_date=?, trae_auth_enc=?, trae_auto_checkin=?,
-		trae_last_checkin_date=?, max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
+		minimax_code_auth_enc=?, minimax_code_auto_checkin=?, minimax_code_last_checkin_date=?, trae_auth_enc=?, trae_auto_checkin=?,
+		trae_last_checkin_date=?, loomy_auth_enc=?, loomy_auto_checkin=?, max_fails=?, cooldown_secs=?, timeout_secs=?, updated_at=? WHERE id=?`,
 		spec.Name, spec.Preset, spec.EncryptedKey, spec.EncryptedQuotaCredential, string(endpointsJSON),
 		string(modelsJSON), boolInt(spec.AllowPrivateUpstream), spec.SessionHeader, string(statusesJSON),
 		spec.EncryptedProxyURL, spec.EncryptedMagpieWeb, spec.EncryptedWorkBuddyAuth, spec.EncryptedWorkBuddyDeviceToken,
 		boolInt(spec.WorkBuddyAutoCheckin), boolInt(spec.WorkBuddyAutoTravel),
-		boolInt(spec.MiniMaxCodeAutoCheckin), formatCheckinDay(spec.MiniMaxCodeLastCheckinDate),
+		spec.EncryptedMiniMaxCodeAuth, boolInt(spec.MiniMaxCodeAutoCheckin), formatCheckinDay(spec.MiniMaxCodeLastCheckinDate),
 		spec.EncryptedTraeAuth, boolInt(spec.TraeAutoCheckin), formatCheckinDay(spec.TraeLastCheckinDate),
+		spec.EncryptedLoomyAuth, boolInt(spec.LoomyAutoCheckin),
 		spec.MaxFails, spec.CooldownSecs, spec.TimeoutSecs, nowStamp(), id)
 	if err != nil {
 		return fmt.Errorf("update instance %d: %w", id, err)
@@ -336,6 +351,24 @@ func (s *Store) SetInstanceWorkBuddyAuth(id int64, encrypted string) error {
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("read WorkBuddy auth update count for %d: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetInstanceLoomyAuth replaces the encrypted Loomy account pool of one
+// instance. An empty encrypted value clears the stored pool.
+func (s *Store) SetInstanceLoomyAuth(id int64, encrypted string) error {
+	res, err := s.db.Exec(`UPDATE instances SET loomy_auth_enc=?, updated_at=? WHERE id=?`,
+		encrypted, nowStamp(), id)
+	if err != nil {
+		return fmt.Errorf("update Loomy auth for instance %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read Loomy auth update count for %d: %w", id, err)
 	}
 	if n == 0 {
 		return ErrNotFound
@@ -380,6 +413,24 @@ func formatCheckinDay(day time.Time) string {
 		return ""
 	}
 	return day.In(chinaLocation()).Format(checkinDayLayout)
+}
+
+// SetInstanceMiniMaxCodeAuth replaces the encrypted MiniMax Code OAuth login
+// session of one instance. An empty encrypted value clears the stored session.
+func (s *Store) SetInstanceMiniMaxCodeAuth(id int64, encrypted string) error {
+	res, err := s.db.Exec(`UPDATE instances SET minimax_code_auth_enc=?, updated_at=? WHERE id=?`,
+		encrypted, nowStamp(), id)
+	if err != nil {
+		return fmt.Errorf("update MiniMax Code auth for instance %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read MiniMax Code auth update count for %d: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetInstanceMiniMaxCodeLastCheckinDate records the China-time day of the
@@ -676,6 +727,75 @@ func (s *Store) Topology(box *secret.Box) ([]config.Instance, []config.Model, er
 						CreditsExpireAt:    creditsExpire,
 					})
 				}
+			}
+			if len(apiKeys) > 0 {
+				key = apiKeys[0]
+			}
+		}
+		if rec.EncryptedLoomyAuth != "" {
+			plain, err := box.Decrypt(rec.EncryptedLoomyAuth)
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: cannot decrypt Loomy auth: %w", rec.Name, err)
+			}
+			accounts, err := loomy.DecodeStoredAccounts(plain)
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: decode Loomy auth: %w", rec.Name, err)
+			}
+			for _, acct := range accounts {
+				if acct.Session == "" {
+					continue
+				}
+				apiKeys = append(apiKeys, acct.Session)
+				var creditsExpire time.Time
+				if acct.Points != nil {
+					creditsExpire = acct.Points.ExpiringAt()
+				}
+				deviceID := acct.DeviceID
+				if deviceID == "" {
+					deviceID = loomy.DeviceID(acct.UID)
+				}
+				accountCredentials = append(accountCredentials, config.AccountCredential{
+					Token:           acct.Session,
+					UID:             acct.UID,
+					DeviceID:        deviceID,
+					ProxyURL:        acct.ProxyURL,
+					SessionDead:     acct.SessionDead,
+					CreditsExpireAt: creditsExpire,
+				})
+			}
+			if key == "" && len(apiKeys) > 0 {
+				key = apiKeys[0]
+			}
+		}
+		if rec.EncryptedMiniMaxCodeAuth != "" {
+			plain, err := box.Decrypt(rec.EncryptedMiniMaxCodeAuth)
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: cannot decrypt MiniMax Code auth: %w", rec.Name, err)
+			}
+			accounts, err := minimaxcode.DecodeStoredAccounts(plain)
+			if err != nil {
+				return nil, nil, fmt.Errorf("instance %q: decode MiniMax Code auth: %w", rec.Name, err)
+			}
+			for _, auth := range accounts {
+				tok := strings.TrimSpace(auth.AccessToken)
+				if tok == "" {
+					continue
+				}
+				var creditsExpire time.Time
+				if auth.Credits != nil && auth.Credits.RunsOutAt != "" {
+					if parsed, parseErr := time.Parse(time.RFC3339, auth.Credits.RunsOutAt); parseErr == nil {
+						creditsExpire = parsed
+					}
+				}
+				if !auth.SessionDead {
+					apiKeys = append(apiKeys, tok)
+				}
+				accountCredentials = append(accountCredentials, config.AccountCredential{
+					Token:           tok,
+					ProxyURL:        auth.ProxyURL,
+					SessionDead:     auth.SessionDead,
+					CreditsExpireAt: creditsExpire,
+				})
 			}
 			if len(apiKeys) > 0 {
 				key = apiKeys[0]

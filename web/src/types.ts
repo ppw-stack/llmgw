@@ -277,6 +277,42 @@ export interface WorkBuddyLoginResponse {
   proxy_has_auth?: boolean;
 }
 
+/** Loomy 单账号双钱包积分快照 */
+export interface LoomyPointsSnapshot {
+  has_daily: boolean;
+  daily_remaining: number;
+  daily_limit?: number;
+  has_daily_limit?: boolean;
+  daily_spent?: number;
+  has_permanent: boolean;
+  permanent: number;
+  resets_at?: string;
+  fetched_at: string;
+}
+
+/** Loomy 账号池中的单个账号（脱敏视图） */
+export interface LoomyAccountView {
+  uid: string;
+  phone_mask: string;
+  signed_in_at?: string;
+  expires_at?: string;
+  has_web_session: boolean;
+  proxy_url?: string;
+  proxy_has_auth?: boolean;
+  session_dead?: boolean;
+  dead_reason?: string;
+  points?: LoomyPointsSnapshot;
+  last_checkin_date?: string;
+  last_checkin_outcome?: string;
+  last_checkin_message?: string;
+}
+
+/** loomy 预设接入点的多账号池状态 */
+export interface LoomyAuthView {
+  logged_in: boolean;
+  accounts: LoomyAccountView[];
+}
+
 export interface Instance {
   id: number;
   name: string;
@@ -308,6 +344,8 @@ export interface Instance {
   workbuddy_auto_checkin: boolean;
   /** workbuddy 预设接入点是否开启自动派猫猫旅行 */
   workbuddy_auto_travel: boolean;
+  /** minimax-code 预设接入点的 OAuth 登录状态 */
+  minimax_code_auth?: MiniMaxCodeAuthView;
   /** minimax-code 预设接入点是否开启每日自动签到 */
   minimax_code_auto_checkin: boolean;
   /** minimax-code 最近一次成功签到的日期（Asia/Shanghai） */
@@ -318,6 +356,10 @@ export interface Instance {
   trae_auto_checkin: boolean;
   /** trae-cn 最近一次签到或结算的日期（Asia/Shanghai） */
   trae_last_checkin_date?: string;
+  /** loomy 预设接入点的多账号池状态 */
+  loomy_auth?: LoomyAuthView;
+  /** loomy 预设接入点是否开启每日自动签到 */
+  loomy_auto_checkin: boolean;
   /** 实时熔断状态 */
   breaker?: BreakerStatus;
   max_fails: number;
@@ -372,9 +414,56 @@ export interface InstancePayload {
   minimax_code_auto_checkin?: boolean;
   /** trae-cn 预设接入点是否开启每日自动签到 */
   trae_auto_checkin?: boolean;
+  /** loomy 预设接入点是否开启每日自动签到 */
+  loomy_auto_checkin?: boolean;
   max_fails?: number;
   cooldown_secs?: number;
   timeout_secs?: number;
+}
+
+/** MiniMax Code 进行中的设备授权登录尝试 */
+export interface MiniMaxCodeLoginView {
+  id: string;
+  status: 'pending' | 'error';
+  verification_url?: string;
+  user_code?: string;
+  proxy_url?: string;
+  expires_at?: string;
+  error?: string;
+}
+
+/** MiniMax Code 账号池中的单个账号 */
+export interface MiniMaxCodeAccountView {
+  id: string;
+  user_id?: string;
+  name?: string;
+  email?: string;
+  plan_tier?: string;
+  has_token_plan?: boolean;
+  expires_at?: string;
+  logged_in_at?: string;
+  last_checkin_date?: string;
+  session_dead?: boolean;
+  error?: string;
+  proxy_url?: string;
+  credits?: {
+    Balance: string;
+    UsedPct: number;
+    Used: number;
+    Total: number;
+    RunsOutAt?: string;
+    Free?: boolean;
+  };
+  credits_updated_at?: string;
+}
+
+/** MiniMax Code 预设接入点的 OAuth 多账号池状态 */
+export interface MiniMaxCodeAuthView {
+  status: 'logged_out' | 'pending' | 'logged_in' | 'expired';
+  accounts: MiniMaxCodeAccountView[];
+  logins?: MiniMaxCodeLoginView[];
+  error?: string;
+  has_legacy_key?: boolean;
 }
 
 /** magpie 管理页面的读形式：地址可见，Key 只回显脱敏提示 */
@@ -461,9 +550,9 @@ export interface InstancePreset {
 
 /** 内置端点的额度查询声明 */
 export interface PresetQuota {
-  /** 额度接口的类型：opencode-go / minimax / ark */
+  /** 额度接口的类型：minimax-code */
   kind: string;
-  /** 额度接口地址；ark 由网关自己寻址，没有该字段 */
+  /** 额度接口地址 */
   url?: string;
 }
 

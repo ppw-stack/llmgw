@@ -28,31 +28,43 @@ func (c *Client) fetchMiniMaxCode(ctx context.Context, platformURL, apiKey strin
 		return nil, nil, fmt.Errorf("minimax code membership: %w", err)
 	}
 
-	plan, err := client.PlanWindows(ctx, site, apiKey, membership.OpGroupID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("minimax code plan windows: %w", err)
-	}
-	windows := make([]Window, 0, len(plan))
-	for _, w := range plan {
-		// Model-specific windows and unlimited entries are aside: they are not
-		// part of the plan's own allowance that routing counts.
-		if w.Aside {
-			continue
+	windows := []Window{}
+	var planErr error
+	hasPlan := membership.HasTokenPlan == nil || *membership.HasTokenPlan
+	if hasPlan {
+		plan, err := client.PlanWindows(ctx, site, apiKey, membership.OpGroupID)
+		if err != nil {
+			planErr = fmt.Errorf("minimax code plan windows: %w", err)
+		} else {
+			windows = make([]Window, 0, len(plan))
+			for _, w := range plan {
+				// Model-specific windows and unlimited entries are aside: they are not
+				// part of the plan's own allowance that routing counts.
+				if w.Aside {
+					continue
+				}
+				window := Window{
+					ID:      w.ID,
+					Label:   w.Label,
+					UsedPct: w.UsedPct,
+					Status:  w.Status,
+				}
+				if w.ResetsAt != "" {
+					window.ResetsAt = w.ResetsAt
+				}
+				windows = append(windows, window)
+			}
 		}
-		window := Window{
-			ID:      w.ID,
-			Label:   w.Label,
-			UsedPct: w.UsedPct,
-			Status:  w.Status,
-		}
-		if w.ResetsAt != "" {
-			window.ResetsAt = w.ResetsAt
-		}
-		windows = append(windows, window)
 	}
 
 	creditsInfo, err := client.Credits(ctx, site, apiKey, identity.RealUserID)
 	if err != nil {
+		if len(windows) > 0 {
+			return windows, nil, nil
+		}
+		if planErr != nil {
+			return nil, nil, planErr
+		}
 		return nil, nil, fmt.Errorf("minimax code credits: %w", err)
 	}
 	var credits *Credits
@@ -65,6 +77,11 @@ func (c *Client) fetchMiniMaxCode(ctx context.Context, platformURL, apiKey strin
 			RunsOutAt: creditsInfo.RunsOutAt,
 			Free:      creditsInfo.Free,
 		}
+	}
+	// If the account has no active M Plan (Free tier) but does have credits,
+	// return the credits instead of surfacing the M Plan rejection error.
+	if len(windows) == 0 && credits == nil && planErr != nil {
+		return nil, nil, planErr
 	}
 	return windows, credits, nil
 }
@@ -81,8 +98,6 @@ func siteFromPlatformURL(raw string) (minimaxcode.Site, error) {
 	switch {
 	case strings.Contains(host, "minimaxi.com"):
 		id = "minimax-code"
-	case strings.Contains(host, "minimax.io"):
-		id = "minimax-code-global"
 	default:
 		return minimaxcode.Site{}, fmt.Errorf("unknown minimax code platform host %q", u.Host)
 	}

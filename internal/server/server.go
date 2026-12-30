@@ -91,6 +91,8 @@ type Server struct {
 	magpieQuota  *magpieQuotaCache
 	magpieWeb    *magpieWebCache
 	workbuddy    *workBuddyManager
+	loomy        *loomyManager
+	miniMaxCode  *miniMaxCodeManager
 	deviceTokens *workbuddy.DeviceTokenManager
 	trae         *traeManager
 	alert        *alert.Notifier
@@ -101,6 +103,10 @@ type Server struct {
 	// traeHTTP and traeSite let tests point Trae CN APIs at a local server.
 	traeHTTP *http.Client
 	traeSite *trae.Site
+	// loomyHTTP and loomyResolveURL let tests point Loomy APIs at a local
+	// server. Production leaves both nil.
+	loomyHTTP       *http.Client
+	loomyResolveURL func(string) string
 }
 
 func New(o Options) (*Server, error) {
@@ -152,6 +158,8 @@ func New(o Options) (*Server, error) {
 		magpieQuota:    newMagpieQuotaCache(),
 		magpieWeb:      newMagpieWebCache(),
 		workbuddy:      newWorkBuddyManager(),
+		loomy:          newLoomyManager(),
+		miniMaxCode:    newMiniMaxCodeManager(),
 		deviceTokens:   workbuddy.NewDeviceTokenManager(o.DataDir, o.Log),
 		trae:           newTraeManager(),
 		alert:          o.Alert,

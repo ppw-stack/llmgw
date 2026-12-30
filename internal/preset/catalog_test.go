@@ -7,14 +7,14 @@ import (
 
 func TestModelMetadataIsCaseInsensitive(t *testing.T) {
 	t.Parallel()
-	meta, ok := ModelMetadata("  MiniMax-M3.1-Flash ")
+	meta, ok := ModelMetadata("  Kimi-K3.1-Pro ")
 	if !ok {
-		t.Fatal("MiniMax-M3.1-Flash should be in the catalog")
+		t.Fatal("kimi-k3.1-pro should be in the catalog")
 	}
-	if meta.ContextLength != 1000000 {
+	if meta.ContextLength != 1048576 {
 		t.Fatalf("context length = %d", meta.ContextLength)
 	}
-	if _, ok := ModelMetadata("minimax-m3.1-flash"); !ok {
+	if _, ok := ModelMetadata("kimi-k3.1-pro"); !ok {
 		t.Fatal("lower-case lookup should work")
 	}
 }

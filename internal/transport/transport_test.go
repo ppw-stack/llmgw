@@ -16,6 +16,7 @@ import (
 
 	"github.com/pw/llmgw/internal/config"
 	"github.com/pw/llmgw/internal/ingress"
+	"github.com/pw/llmgw/internal/loomy"
 	"github.com/pw/llmgw/internal/preset"
 	"github.com/pw/llmgw/internal/router"
 	"github.com/pw/llmgw/internal/store"
@@ -100,13 +101,13 @@ func TestCopyRequestHeadersDropsAcceptEncoding(t *testing.T) {
 // by exactly that segment.
 func TestPresetUpstreamURLs(t *testing.T) {
 	t.Parallel()
-	goPreset, ok := preset.Lookup("opencode-go")
+	mmPreset, ok := preset.Lookup("minimax-code")
 	if !ok {
-		t.Fatal("missing opencode-go preset")
+		t.Fatal("missing minimax-code preset")
 	}
-	arkPreset, ok := preset.Lookup("ark-coding-plan-cn")
+	wbPreset, ok := preset.Lookup("workbuddy")
 	if !ok {
-		t.Fatal("missing ark-coding-plan-cn preset")
+		t.Fatal("missing workbuddy preset")
 	}
 	cases := []struct {
 		name   string
@@ -114,24 +115,19 @@ func TestPresetUpstreamURLs(t *testing.T) {
 		want   string
 	}{
 		{
-			name:   "opencode go openai",
-			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: goPreset.OpenAIBaseURL},
-			want:   "https://opencode.ai/inference/go/openai/v1/chat/completions",
+			name:   "minimax code openai",
+			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: mmPreset.OpenAIBaseURL},
+			want:   "https://agent.minimax.cn/mavis/api/v1/llm/v1/chat/completions",
 		},
 		{
-			name:   "opencode go anthropic",
-			target: router.Target{Protocol: config.ProtocolAnthropic, BaseURL: goPreset.AnthropicBaseURL},
-			want:   "https://opencode.ai/inference/go/anthropic/v1/messages",
+			name:   "minimax code anthropic",
+			target: router.Target{Protocol: config.ProtocolAnthropic, BaseURL: mmPreset.AnthropicBaseURL},
+			want:   "https://agent.minimax.cn/mavis/api/v1/llm/v1/messages",
 		},
 		{
-			name:   "ark coding openai",
-			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: arkPreset.OpenAIBaseURL},
-			want:   "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions",
-		},
-		{
-			name:   "ark coding anthropic",
-			target: router.Target{Protocol: config.ProtocolAnthropic, BaseURL: arkPreset.AnthropicBaseURL},
-			want:   "https://ark.cn-beijing.volces.com/api/coding/v1/messages",
+			name:   "workbuddy openai",
+			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: wbPreset.OpenAIBaseURL},
+			want:   "https://www.workbuddy.cn/v2/chat/completions",
 		},
 	}
 	for _, tc := range cases {
@@ -871,4 +867,121 @@ func TestSessionHeaderReachesUpstream(t *testing.T) {
 	if !strings.HasPrefix(received, "ses_") {
 		t.Fatalf("upstream received session header %q", received)
 	}
+}
+
+// trackedBody records whether Close was called on an upstream response body.
+type trackedBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *trackedBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+// TestRewriteLoomyResponseBoundedRead guards the review fix for
+// rewriteLoomyResponse: reading an HTTP 200 JSON body must stay bounded by
+// MaxBusinessRefusalBytes, while oversized bodies are still streamed to the
+// client untouched instead of being buffered or truncated.
+func TestRewriteLoomyResponseBoundedRead(t *testing.T) {
+	t.Parallel()
+	const boundary = loomy.MaxBusinessRefusalBytes
+
+	base := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
+		Request:       httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", nil),
+		ContentLength: -1,
+	}
+
+	t.Run("oversized body streams through untouched", func(t *testing.T) {
+		// A legitimately large chat completion must not be truncated or
+		// rewritten, and its stream must not be fully buffered.
+		payload := `{"choices":[{"message":{"content":"` + strings.Repeat("x", boundary*2) + `"}}]}`
+		src := &trackedBody{Reader: strings.NewReader(payload)}
+		resp := *base
+		// The body is streamed untouched, so an upstream Content-Encoding
+		// must survive the rewind; deleting it would corrupt encoded bodies.
+		resp.Header = base.Header.Clone()
+		resp.Header.Set("Content-Encoding", "gzip")
+		resp.Body = src
+
+		out := rewriteLoomyResponse(&resp, 0, slog.Default())
+		if out.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", out.StatusCode)
+		}
+		if ce := out.Header.Get("Content-Encoding"); ce != "gzip" {
+			t.Fatalf("Content-Encoding header = %q, want %q", ce, "gzip")
+		}
+		got, err := io.ReadAll(out.Body)
+		if err != nil {
+			t.Fatalf("read rewritten body: %v", err)
+		}
+		if string(got) != payload {
+			t.Fatalf("oversized body altered: got %d bytes, want %d", len(got), len(payload))
+		}
+		if out.ContentLength != -1 {
+			t.Fatalf("ContentLength = %d, want -1 (unknown)", out.ContentLength)
+		}
+		if cl := out.Header.Get("Content-Length"); cl != "" {
+			t.Fatalf("Content-Length header = %q, want removed", cl)
+		}
+		if err := out.Body.Close(); err != nil {
+			t.Fatalf("close rewritten body: %v", err)
+		}
+		if !src.closed {
+			t.Fatalf("close did not propagate to the original upstream body")
+		}
+	})
+
+	t.Run("small non-refusal body replays buffered copy", func(t *testing.T) {
+		payload := `{"id":"cm_1","object":"chat.completion","choices":[]}`
+		src := &trackedBody{Reader: strings.NewReader(payload)}
+		resp := *base
+		resp.Body = src
+
+		out := rewriteLoomyResponse(&resp, 0, slog.Default())
+		if out.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", out.StatusCode)
+		}
+		got, err := io.ReadAll(out.Body)
+		if err != nil {
+			t.Fatalf("read rewritten body: %v", err)
+		}
+		if string(got) != payload {
+			t.Fatalf("body altered: got %q, want %q", got, payload)
+		}
+		if out.ContentLength != int64(len(payload)) {
+			t.Fatalf("ContentLength = %d, want %d", out.ContentLength, len(payload))
+		}
+		if err := out.Body.Close(); err != nil {
+			t.Fatalf("close rewritten body: %v", err)
+		}
+		if !src.closed {
+			t.Fatalf("close did not propagate to the original upstream body")
+		}
+	})
+
+	t.Run("small refusal body is rewritten to error", func(t *testing.T) {
+		payload := `{"code":"500001","desc":"quota exceeded"}`
+		src := &trackedBody{Reader: strings.NewReader(payload)}
+		resp := *base
+		resp.Body = src
+
+		out := rewriteLoomyResponse(&resp, 0, slog.Default())
+		if out.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", out.StatusCode)
+		}
+		if !src.closed {
+			t.Fatalf("close did not run before swapping the body")
+		}
+		got, err := io.ReadAll(out.Body)
+		if err != nil {
+			t.Fatalf("read rewritten body: %v", err)
+		}
+		if !strings.Contains(string(got), "upstream_refusal") {
+			t.Fatalf("rewritten body = %q, want refusal error JSON", got)
+		}
+	})
 }

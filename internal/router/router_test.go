@@ -265,14 +265,14 @@ func TestPresetProviderRouting(t *testing.T) {
 	cfg := &config.Config{
 		Instances: []config.Instance{{
 			Name:   "minimax",
-			Preset: "minimax-mplan-global",
+			Preset: "minimax-code",
 			APIKey: "sk-cp",
-			Models: []string{"MiniMax-M3.1-Flash"},
+			Models: []string{"MiniMax-M4"},
 		}},
 		Models: []config.Model{{
-			Name: "MiniMax-M3.1-Flash",
+			Name: "MiniMax-M4",
 			Instances: []config.ModelInstance{
-				{Name: "minimax", Upstream: "MiniMax-M3.1-Flash"},
+				{Name: "minimax", Upstream: "MiniMax-M4"},
 			},
 		}},
 	}
@@ -281,7 +281,7 @@ func TestPresetProviderRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, protocol := range []string{config.ProtocolOpenAI, config.ProtocolAnthropic} {
-		targets, err := r.Resolve(protocol, "MiniMax-M3.1-Flash")
+		targets, err := r.Resolve(protocol, "MiniMax-M4")
 		if err != nil {
 			t.Fatalf("resolve %s: %v", protocol, err)
 		}
@@ -292,8 +292,8 @@ func TestPresetProviderRouting(t *testing.T) {
 			t.Fatalf("unexpected target: %+v", targets[0])
 		}
 	}
-	targets, _ := r.Resolve(config.ProtocolOpenAI, "MiniMax-M3.1-Flash")
-	if targets[0].BaseURL != "https://api.minimax.io/v1" {
+	targets, _ := r.Resolve(config.ProtocolOpenAI, "MiniMax-M4")
+	if targets[0].BaseURL != "https://agent.minimax.cn/mavis/api/v1/llm/v1" {
 		t.Fatalf("openai base = %q", targets[0].BaseURL)
 	}
 }

@@ -3,7 +3,6 @@ package quota
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -15,32 +14,36 @@ import (
 func TestInvalidateWinsOverInFlightReport(t *testing.T) {
 	t.Parallel()
 
+	now := time.UnixMilli(1795417200000)
 	// The upstream blocks until the test releases it, so the report is
 	// guaranteed to be in flight while Invalidate runs.
 	released := make(chan struct{})
 	release := make(chan struct{})
 	var upstreamHit sync.WaitGroup
 	upstreamHit.Add(1)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client, _ := miniMaxCodeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		upstreamHit.Done()
 		select {
 		case <-release:
 		case <-released:
 		case <-time.After(5 * time.Second):
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"usage":{"rolling":{"status":"ok","percent":42,"resetsAt":"2026-11-26T08:00:00.000Z"}}}`))
-	}))
-	t.Cleanup(upstream.Close)
+		encodeJSON(t, w, map[string]any{
+			"model_remains": []map[string]any{{
+				"model_name":                         "general",
+				"current_interval_status":            1,
+				"current_interval_remaining_percent": 58,
+				"current_interval_end_time":          now.UnixMilli(),
+			}},
+			"base_resp": map[string]any{"status_code": 0},
+		})
+	})
 
-	client := NewClient()
-	client.ResolveURL = func(string) string { return upstream.URL }
 	svc := NewServiceWithClient(client, time.Minute)
-
 	target := Target{
 		ID:       9,
-		Name:     "opencode-inflight",
-		PresetID: "opencode-go",
+		Name:     "minimax-code-inflight",
+		PresetID: "minimax-code",
 		APIKey:   "sk-test-placeholder",
 	}
 

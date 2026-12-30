@@ -3225,15 +3225,6 @@ onUnmounted(() => {
         <span v-if="inst.proxy_url">
           代理：<code>{{ inst.proxy_url }}</code>
         </span>
-        <a
-          v-if="inst.docs_url"
-          :href="inst.docs_url"
-          target="_blank"
-          rel="noreferrer"
-          class="meta-doc-link"
-        >
-          文档 ↗
-        </a>
       </div>
 
       <div v-if="usedBy(inst.name).length" class="row small muted">
@@ -4133,15 +4124,6 @@ onUnmounted(() => {
         <div v-if="editing.mode === 'builtin'" class="form-section">
           <div class="row space-between">
             <span class="form-section-title">选择内置预设</span>
-            <a
-              v-if="selectedPreset?.docs_url"
-              :href="selectedPreset.docs_url"
-              target="_blank"
-              rel="noreferrer"
-              class="small"
-            >
-              官方文档 ↗
-            </a>
           </div>
           <div class="preset-grid" role="radiogroup" aria-label="内置端点预设">
             <button
@@ -5093,11 +5075,6 @@ onUnmounted(() => {
   border-top: 1px solid var(--border-subtle);
   font-size: 12.5px;
   color: var(--text-secondary);
-}
-
-.meta-doc-link {
-  margin-left: auto;
-  font-size: 12px;
 }
 
 /* 弹窗内 4x2 预设选择卡片网格 */

@@ -684,13 +684,32 @@ func parseAtomCodeUID(w http.ResponseWriter, r *http.Request) (string, error) {
 	return req.UID, nil
 }
 
+const (
+	// atomCodeRefreshLead is how far before expiry background refresh renews tokens.
+	atomCodeRefreshLead = 10 * time.Minute
+	// atomCodeDefaultTokenTTL bounds refresh frequency when the upstream token
+	// response omits expires_in.
+	atomCodeDefaultTokenTTL = 1 * time.Hour
+)
+
+func atomCodeNeedsRefresh(acct atomcode.Account, now time.Time) bool {
+	if acct.RefreshToken == "" || acct.Status == "expired" {
+		return false
+	}
+	if acct.ExpiresAt > 0 {
+		return now.Add(atomCodeRefreshLead).Unix() >= acct.ExpiresAt
+	}
+	return true
+}
+
 func (s *Server) adminAtomCodeRefresh(w http.ResponseWriter, r *http.Request, rec store.InstanceRecord) {
 	uid, err := parseAtomCodeUID(w, r)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	statusCode, err := s.refreshAtomCodeAccount(r.Context(), rec.ID, uid, true)
+	logAttrs := []any{"method", r.Method, "path", r.URL.Path, "request_id", requestID(r)}
+	statusCode, err := s.refreshAtomCodeAccount(r.Context(), rec.ID, uid, true, logAttrs...)
 	if err != nil {
 		writeAdminError(w, statusCode, err.Error())
 		return
@@ -704,63 +723,96 @@ func (s *Server) adminAtomCodeRefresh(w http.ResponseWriter, r *http.Request, re
 }
 
 // refreshAtomCodeAccount renews one AtomCode account's access/refresh tokens
-// under the per-instance lock. When force is false it skips accounts that are
-// not yet close to expiry.
-func (s *Server) refreshAtomCodeAccount(parent context.Context, instanceID int64, uid string, force bool) (int, error) {
+// while releasing the per-instance lock across upstream network calls.
+// When force is false it skips accounts that are not yet close to expiry.
+func (s *Server) refreshAtomCodeAccount(parent context.Context, instanceID int64, uid string, force bool, logAttrs ...any) (int, error) {
 	mu := s.atomCode.lockInstance(instanceID)
 	mu.Lock()
-	defer mu.Unlock()
 	latest, err := s.store.GetInstanceRecord(instanceID)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		mu.Unlock()
+		return http.StatusInternalServerError, fmt.Errorf("get instance record: %w", err)
 	}
 	pool, err := s.loadAtomCodePool(*latest)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		mu.Unlock()
+		return http.StatusInternalServerError, fmt.Errorf("load atomcode pool: %w", err)
 	}
 	acct := pool.Find(uid)
 	if acct == nil {
+		mu.Unlock()
 		return http.StatusNotFound, errors.New("account not found")
 	}
-	if !force {
-		if acct.RefreshToken == "" || acct.Status == "expired" {
-			return http.StatusOK, nil
-		}
-		if acct.ExpiresAt > 0 && time.Now().Unix() < acct.ExpiresAt-600 {
-			return http.StatusOK, nil
-		}
+	if !force && !atomCodeNeedsRefresh(*acct, time.Now()) {
+		mu.Unlock()
+		return http.StatusOK, nil
 	}
-	client := s.atomCodeClient(acct.ProxyURL)
+	refreshToken := acct.RefreshToken
+	proxyURL := acct.ProxyURL
+	mu.Unlock()
+
+	client := s.atomCodeClient(proxyURL)
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
-	tok, err := client.RefreshTokens(ctx, acct.RefreshToken)
+	tok, refreshErr := client.RefreshTokens(ctx, refreshToken)
+	var snap *atomcode.QuotaSnapshot
+	if refreshErr == nil {
+		if status, sErr := client.FetchStatus(ctx, tok.AccessToken); sErr == nil {
+			q := atomcode.QuotaFromStatus(status, time.Now())
+			snap = &q
+		}
+	}
+
+	mu.Lock()
+	latest, err = s.store.GetInstanceRecord(instanceID)
 	if err != nil {
+		mu.Unlock()
+		return http.StatusInternalServerError, fmt.Errorf("get instance record: %w", err)
+	}
+	pool, err = s.loadAtomCodePool(*latest)
+	if err != nil {
+		mu.Unlock()
+		return http.StatusInternalServerError, fmt.Errorf("load atomcode pool: %w", err)
+	}
+	acct = pool.Find(uid)
+	if acct == nil {
+		mu.Unlock()
+		return http.StatusNotFound, errors.New("account not found")
+	}
+	if refreshErr != nil {
 		var he *atomcode.HTTPError
-		if errors.Is(err, atomcode.ErrAuthExpired) || (errors.As(err, &he) && he.Expired) {
+		if errors.Is(refreshErr, atomcode.ErrAuthExpired) || (errors.As(refreshErr, &he) && he.Expired) {
 			acct.Status = "expired"
 		}
-		acct.LastError = err.Error()
+		acct.LastError = refreshErr.Error()
 		if sErr := s.saveAtomCodePool(instanceID, pool); sErr != nil {
-			s.log.Warn("save atomcode pool after failed refresh", "instance_id", instanceID, "uid", uid, "err", sErr)
+			attrs := append([]any{"instance_id", instanceID, "uid", uid, "err", sErr}, logAttrs...)
+			s.log.Warn("save atomcode pool after failed refresh", attrs...)
 		}
-		return http.StatusBadGateway, fmt.Errorf("refresh atomcode token: %w", err)
+		mu.Unlock()
+		return http.StatusBadGateway, fmt.Errorf("refresh atomcode token: %w", refreshErr)
 	}
 	acct.AccessToken = tok.AccessToken
 	acct.RefreshToken = tok.RefreshToken
 	if tok.ExpiresIn > 0 {
-		acct.ExpiresAt = time.Now().Unix() + tok.ExpiresIn
+		acct.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	} else {
+		acct.ExpiresAt = time.Now().Add(atomCodeDefaultTokenTTL).Unix()
 	}
 	acct.Status = "active"
 	acct.LastError = ""
-	if status, sErr := client.FetchStatus(ctx, acct.AccessToken); sErr == nil {
-		snap := atomcode.QuotaFromStatus(status, time.Now())
-		acct.LastQuota = &snap
+	if snap != nil {
+		acct.LastQuota = snap
 	}
 	if err := s.saveAtomCodePool(instanceID, pool); err != nil {
-		return http.StatusInternalServerError, err
+		mu.Unlock()
+		return http.StatusInternalServerError, fmt.Errorf("save atomcode pool: %w", err)
 	}
+	mu.Unlock()
+
 	if err := s.reloadTopology(); err != nil {
-		s.log.Warn("reload topology after atomcode refresh", "instance_id", instanceID, "uid", uid, "err", err)
+		attrs := append([]any{"instance_id", instanceID, "uid", uid, "err", err}, logAttrs...)
+		s.log.Warn("reload topology after atomcode refresh", attrs...)
 	}
 	return http.StatusOK, nil
 }
@@ -771,7 +823,7 @@ func (s *Server) refreshAtomCodeOnce(parent context.Context) {
 		s.log.Warn("background AtomCode refresh: list instances failed", "err", err)
 		return
 	}
-	now := time.Now().Unix()
+	now := time.Now()
 	for _, rec := range records {
 		if parent.Err() != nil {
 			return
@@ -781,16 +833,14 @@ func (s *Server) refreshAtomCodeOnce(parent context.Context) {
 		}
 		pool, err := s.loadAtomCodePool(rec)
 		if err != nil {
+			s.log.Warn("background AtomCode refresh: load pool failed", "instance", rec.Name, "err", err)
 			continue
 		}
 		for _, acct := range pool.Accounts {
 			if parent.Err() != nil {
 				return
 			}
-			if acct.RefreshToken == "" || acct.Status == "expired" {
-				continue
-			}
-			if acct.ExpiresAt > 0 && now < acct.ExpiresAt-600 {
+			if !atomCodeNeedsRefresh(acct, now) {
 				continue
 			}
 			if _, rErr := s.refreshAtomCodeAccount(parent, rec.ID, acct.UID, false); rErr != nil {

@@ -997,6 +997,7 @@ func (s *Server) refreshTraeOnce(parent context.Context) {
 		return
 	}
 	now := time.Now()
+	renewedAny := false
 	for _, rec := range records {
 		if parent.Err() != nil {
 			return
@@ -1020,10 +1021,13 @@ func (s *Server) refreshTraeOnce(parent context.Context) {
 			}
 		}
 		lock.Unlock()
-		if err != nil || len(keys) == 0 {
+		if err != nil {
+			s.log.Warn("background Trae CN refresh: load pool failed", "instance", rec.Name, "err", err)
 			continue
 		}
-		renewedAny := false
+		if len(keys) == 0 {
+			continue
+		}
 		for _, key := range keys {
 			if parent.Err() != nil {
 				return
@@ -1034,10 +1038,10 @@ func (s *Server) refreshTraeOnce(parent context.Context) {
 			}
 			renewedAny = true
 		}
-		if renewedAny {
-			if err := s.reloadTopology(); err != nil {
-				s.log.Warn("reload topology after background Trae CN refresh", "instance", rec.Name, "err", err)
-			}
+	}
+	if renewedAny {
+		if err := s.reloadTopology(); err != nil {
+			s.log.Warn("reload topology after background Trae CN refresh", "err", err)
 		}
 	}
 }

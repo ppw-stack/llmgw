@@ -167,3 +167,50 @@ func TestSaveTraePoolInvalidatesQuotaCache(t *testing.T) {
 		t.Fatalf("expected quota cache entry for %q to be invalidated after saveTraePool", created.Name)
 	}
 }
+
+func TestRefreshTraeOnceSkipsHealthyAndExpired(t *testing.T) {
+	t.Parallel()
+
+	var refreshCalls int
+	authUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Result":{"Token":"new-tok","RefreshToken":"new-rt","TokenExpireAt":1900000000}}`))
+	}))
+	defer authUpstream.Close()
+
+	gw, _, _, srv := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
+	srv.traeHTTP = authUpstream.Client()
+	site := trae.DefaultSite()
+	site.AuthHost = authUpstream.URL
+	srv.traeSite = &site
+
+	createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"trae-refresh","preset":"trae-cn","models":["GLM-5.2"]}`)
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(createResp.Body)
+		t.Fatalf("create trae instance failed: %d %s", createResp.StatusCode, body)
+	}
+	var created instanceView
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created instance: %v", err)
+	}
+
+	now := time.Now()
+	pool := trae.AccountPool{
+		Accounts: []trae.AuthState{
+			{UID: "fresh", AccessToken: "tok-fresh", RefreshToken: "rt-fresh", Status: "active", ExpiresAt: now.Add(24 * time.Hour).Unix()},
+			{UID: "expired", AccessToken: "tok-exp", RefreshToken: "rt-exp", Status: "expired", ExpiresAt: now.Add(time.Minute).Unix()},
+			{UID: "no-rt", AccessToken: "tok-nort", Status: "active", ExpiresAt: now.Add(time.Minute).Unix()},
+		},
+	}
+	if err := srv.saveTraePool(created.ID, pool); err != nil {
+		t.Fatalf("saveTraePool: %v", err)
+	}
+
+	srv.refreshTraeOnce(context.Background())
+	if refreshCalls != 0 {
+		t.Fatalf("expected 0 upstream refresh calls for healthy/expired/no-rt accounts, got %d", refreshCalls)
+	}
+}

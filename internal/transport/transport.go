@@ -76,6 +76,9 @@ type Forwarder struct {
 	// deviceTokens optionally resolves per-instance / per-account
 	// X-Device-Token and X-Client-Platform headers on the hot path.
 	deviceTokens atomic.Pointer[workbuddy.DeviceTokenResolver]
+	// traeRoundTripper optionally handles trae-cn chat requests using the
+	// instance's encrypted OAuth session and the Trae CN v5/v3 protocol bridge.
+	traeRoundTripper atomic.Pointer[TraeRoundTripper]
 	// scopedClients holds per-(proxy, account) HTTP clients with dedicated
 	// Transports so Go's HTTP/2 ClientConnPool (which keys only by host:port)
 	// never multiplexes different proxies or different upstream accounts onto
@@ -107,6 +110,20 @@ func (f *Forwarder) SetAccountUnauthorizedHook(fn func(ctx context.Context, inst
 		return
 	}
 	f.onAccountUnauthorized.Store(&fn)
+}
+
+// TraeRoundTripper optionally handles an OpenAI /chat/completions request for
+// a trae-cn instance. When handled is false, the forwarder continues with its
+// normal HTTP transport.
+type TraeRoundTripper func(ctx context.Context, instance string, payload []byte) (resp *http.Response, handled bool, err error)
+
+// SetTraeRoundTripper attaches the protocol bridge used for trae-cn instances.
+func (f *Forwarder) SetTraeRoundTripper(rt TraeRoundTripper) {
+	if rt == nil {
+		f.traeRoundTripper.Store(nil)
+		return
+	}
+	f.traeRoundTripper.Store(&rt)
 }
 
 // SetDeviceTokenResolver attaches an optional non-blocking resolver used to
@@ -1163,6 +1180,12 @@ func (f *Forwarder) sendAccountRequest(
 	reqCtx := ctx
 	if proxyURL != nil {
 		reqCtx = netproxy.WithURL(reqCtx, proxyURL)
+	}
+	if rt := f.traeRoundTripper.Load(); rt != nil && *rt != nil {
+		resp, handled, err := (*rt)(reqCtx, target.Instance, payload)
+		if handled {
+			return resp, err
+		}
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, nil)
 	if err != nil {

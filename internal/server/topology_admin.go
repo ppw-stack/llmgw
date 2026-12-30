@@ -60,6 +60,9 @@ type instanceInput struct {
 	// MiniMaxCodeAutoCheckin enables daily check-in for a minimax-code preset
 	// instance. Nil keeps the stored value on update.
 	MiniMaxCodeAutoCheckin *bool `json:"minimax_code_auto_checkin"`
+	// TraeAutoCheckin enables daily check-in for a trae-cn preset instance.
+	// Nil keeps the stored value on update.
+	TraeAutoCheckin *bool `json:"trae_auto_checkin"`
 	// LoomyAutoCheckin enables daily website check-in for a loomy preset
 	// instance. Nil keeps the stored value on update.
 	LoomyAutoCheckin *bool `json:"loomy_auto_checkin"`
@@ -134,6 +137,12 @@ type instanceView struct {
 	MiniMaxCodeAutoCheckin bool `json:"minimax_code_auto_checkin"`
 	// MiniMaxCodeLastCheckinDate is the last successful check-in day.
 	MiniMaxCodeLastCheckinDate string `json:"minimax_code_last_checkin_date,omitempty"`
+	// Trae is the login state of a trae-cn preset instance.
+	Trae *traeAuthView `json:"trae_auth,omitempty"`
+	// TraeAutoCheckin reports whether daily Trae CN check-in is enabled.
+	TraeAutoCheckin bool `json:"trae_auto_checkin"`
+	// TraeLastCheckinDate is the last settled Trae CN check-in day.
+	TraeLastCheckinDate string `json:"trae_last_checkin_date,omitempty"`
 	// Loomy is the multi-account pool state of a loomy preset instance.
 	Loomy *loomyAuthView `json:"loomy_auth,omitempty"`
 	// LoomyAutoCheckin reports whether daily Loomy website check-in is enabled.
@@ -270,6 +279,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminLoomy(w, r, id, instanceID, rawID[idx+len("/loomy/"):])
+		return
+	}
+	if idx := strings.Index(rawID, "/trae/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminTrae(w, r, id, instanceID, rawID[idx+len("/trae/"):])
 		return
 	}
 	instanceID, ok := parseID(rawID)
@@ -427,6 +445,12 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 		// WorkBuddy has no static API key; its model list uses the stored
 		// account-pool token instead of the usual /models query.
 		s.adminWorkBuddyPresetModels(w, r, existing, pr)
+		return
+	}
+	if pr.ID == "trae-cn" {
+		// Trae CN has no static API key; query batch_get_detail_param using
+		// the instance's account-pool OAuth token.
+		s.adminTraePresetModels(w, r, existing, pr)
 		return
 	}
 	if pr.ID == "loomy" {
@@ -607,6 +631,8 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		WorkBuddyAutoTravel:        rec.WorkBuddyAutoTravel,
 		MiniMaxCodeAutoCheckin:     rec.MiniMaxCodeAutoCheckin,
 		MiniMaxCodeLastCheckinDate: miniMaxCodeCheckinDay(rec.MiniMaxCodeLastCheckinDate),
+		TraeAutoCheckin:            rec.TraeAutoCheckin,
+		TraeLastCheckinDate:        miniMaxCodeCheckinDay(rec.TraeLastCheckinDate),
 		LoomyAutoCheckin:           rec.LoomyAutoCheckin,
 		SessionHeader:              rec.SessionHeader,
 		FailoverStatuses:           append([]int{}, rec.FailoverStatuses...),
@@ -658,6 +684,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 	}
 	if rec.Preset == "workbuddy" {
 		view.WorkBuddy = s.workBuddyAuthView(rec)
+	}
+	if rec.Preset == "trae-cn" {
+		view.Trae = s.traeAuthViewFor(rec)
 	}
 	if rec.Preset == "loomy" {
 		view.Loomy = s.loomyAuthView(rec)
@@ -725,7 +754,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "loomy" && !isMiniMaxCodePreset(instance.Preset) {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" && instance.Preset != "loomy" && !isMiniMaxCodePreset(instance.Preset) {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
@@ -748,6 +777,14 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	mmAutoCheckin, err := resolveMiniMaxCodeAutoCheckin(in.MiniMaxCodeAutoCheckin, false, instance.Preset)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	traeAutoCheckin := false
+	if in.TraeAutoCheckin != nil {
+		traeAutoCheckin = *in.TraeAutoCheckin
+	}
+	if traeAutoCheckin && instance.Preset != "trae-cn" {
+		writeAdminError(w, http.StatusBadRequest, "trae_auto_checkin is only supported on trae-cn preset instances")
 		return
 	}
 	loomyAutoCheckin := false
@@ -819,6 +856,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		WorkBuddyAutoCheckin:     autoCheckin,
 		WorkBuddyAutoTravel:      autoTravel,
 		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
+		TraeAutoCheckin:          traeAutoCheckin,
 		LoomyAutoCheckin:         loomyAutoCheckin,
 	})
 	if err != nil {
@@ -919,6 +957,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	mmAutoCheckin, err := resolveMiniMaxCodeAutoCheckin(in.MiniMaxCodeAutoCheckin, existing.MiniMaxCodeAutoCheckin, instance.Preset)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	traeAutoCheckin := existing.TraeAutoCheckin
+	if in.TraeAutoCheckin != nil {
+		traeAutoCheckin = *in.TraeAutoCheckin
+	}
+	if traeAutoCheckin && instance.Preset != "trae-cn" {
+		writeAdminError(w, http.StatusBadRequest, "trae_auto_checkin is only supported on trae-cn preset instances")
 		return
 	}
 	loomyAutoCheckin := existing.LoomyAutoCheckin
@@ -1029,6 +1075,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		EncryptedMiniMaxCodeAuth:      existing.EncryptedMiniMaxCodeAuth,
 		MiniMaxCodeAutoCheckin:        mmAutoCheckin,
 		MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
+		EncryptedTraeAuth:             existing.EncryptedTraeAuth,
+		TraeAutoCheckin:               traeAutoCheckin,
+		TraeLastCheckinDate:           existing.TraeLastCheckinDate,
 		EncryptedLoomyAuth:            existing.EncryptedLoomyAuth,
 		LoomyAutoCheckin:              loomyAutoCheckin,
 	}); err != nil {
@@ -1091,6 +1140,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 			WorkBuddyAutoTravel:           autoTravel,
 			MiniMaxCodeAutoCheckin:        mmAutoCheckin,
 			MiniMaxCodeLastCheckinDate:    existing.MiniMaxCodeLastCheckinDate,
+			EncryptedTraeAuth:             existing.EncryptedTraeAuth,
+			TraeAutoCheckin:               traeAutoCheckin,
+			TraeLastCheckinDate:           existing.TraeLastCheckinDate,
 			EncryptedLoomyAuth:            existing.EncryptedLoomyAuth,
 			LoomyAutoCheckin:              loomyAutoCheckin,
 		},
@@ -1101,6 +1153,7 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request, id *adminIdentity, instanceID int64) {
 	s.workbuddy.cancelInstanceAttempts(instanceID)
+	s.trae.cancelPending(instanceID)
 	s.miniMaxCode.cancelInstance(instanceID)
 	if err := s.store.DeleteInstance(instanceID); err != nil {
 		status := http.StatusInternalServerError

@@ -15,6 +15,8 @@ import (
 const (
 	// KindMiniMaxCode identifies quota requests for the MiniMax Code endpoint.
 	KindMiniMaxCode = "minimax-code"
+	// KindTrae identifies quota requests for the Trae CN endpoint.
+	KindTrae = "trae"
 	// KindLoomy identifies quota requests for the Loomy (讯飞) endpoint.
 	KindLoomy = "loomy"
 )
@@ -61,6 +63,8 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 	switch spec.Kind {
 	case KindMiniMaxCode:
 		return c.fetchMiniMaxCode(ctx, spec.URL, apiKey)
+	case KindTrae:
+		return c.fetchTrae(ctx, spec.URL, apiKey)
 	case KindLoomy:
 		return c.fetchLoomy(ctx, apiKey)
 	default:

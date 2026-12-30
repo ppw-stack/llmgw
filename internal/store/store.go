@@ -345,6 +345,18 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance minimax code last checkin: %w", err)
 	}
+	if err := migrateInstanceTraeAuth(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance trae auth: %w", err)
+	}
+	if err := migrateInstanceTraeAutoCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance trae auto checkin: %w", err)
+	}
+	if err := migrateInstanceTraeLastCheckin(ctx, db, log); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate instance trae last checkin: %w", err)
+	}
 	if err := migrateInstanceLoomyAuth(ctx, db, log); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate instance loomy auth: %w", err)
@@ -943,6 +955,77 @@ func migrateInstanceMiniMaxCodeLastCheckin(ctx context.Context, db *sql.DB, log 
 		return fmt.Errorf("add instances minimax_code_last_checkin_date column: %w", err)
 	}
 	log.Info("added the minimax_code_last_checkin_date column to instances")
+	return nil
+}
+
+// migrateInstanceTraeAuth adds the encrypted Trae CN account pool column.
+// SQLite ALTER TABLE ADD COLUMN with a DEFAULT is a metadata-only change: it
+// takes a brief write lock and rewrites no rows, so there is no downtime risk.
+// Additive and safe to roll back: the column may be dropped (or left in place)
+// without affecting existing rows, which keep the default empty value.
+func migrateInstanceTraeAuth(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["trae_auth_enc"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN trae_auth_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances trae_auth_enc column: %w", err)
+	}
+	log.Info("added the trae_auth_enc column to instances")
+	return nil
+}
+
+// migrateInstanceTraeAutoCheckin adds the per-instance toggle that enables
+// daily Trae CN check-in. SQLite ALTER TABLE ADD COLUMN with a DEFAULT is a
+// metadata-only change (brief write lock, no row rewrite, no downtime).
+// Additive and safe to roll back: existing rows keep the default 0.
+func migrateInstanceTraeAutoCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["trae_auto_checkin"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN trae_auto_checkin INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add instances trae_auto_checkin column: %w", err)
+	}
+	log.Info("added the trae_auto_checkin column to instances")
+	return nil
+}
+
+// migrateInstanceTraeLastCheckin adds the column that records the day of the
+// last successful Trae CN check-in. SQLite ALTER TABLE ADD COLUMN with a
+// DEFAULT is a metadata-only change (brief write lock, no row rewrite, no
+// downtime). Additive and safe to roll back: existing rows keep the default
+// empty value.
+func migrateInstanceTraeLastCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
+	if log == nil {
+		log = slog.Default()
+	}
+	cols, err := tableColumns(ctx, db, "instances")
+	if err != nil {
+		return fmt.Errorf("read instances table columns: %w", err)
+	}
+	if len(cols) == 0 || cols["trae_last_checkin_date"] {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE instances ADD COLUMN trae_last_checkin_date TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add instances trae_last_checkin_date column: %w", err)
+	}
+	log.Info("added the trae_last_checkin_date column to instances")
 	return nil
 }
 

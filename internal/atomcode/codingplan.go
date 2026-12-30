@@ -76,7 +76,7 @@ func PlanNeedsClaim(status map[string]any, now time.Time) bool {
 		return true
 	}
 	if expMs := parseAtomInstant(plan["expires_at"]); expMs > 0 {
-		if now.UnixMilli() > expMs+24*3600*1000 {
+		if now.After(time.UnixMilli(expMs).Add(24 * time.Hour)) {
 			return true
 		}
 	}
@@ -259,7 +259,7 @@ func (c *Client) ClaimCodingPlan(ctx context.Context, accessToken string) (Claim
 		}
 
 		if resp.StatusCode != 400 && resp.StatusCode != 404 && resp.StatusCode != 409 && resp.StatusCode != 422 {
-			return ClaimResult{Message: msg}, &HTTPError{
+			return ClaimResult{}, &HTTPError{
 				Status:  resp.StatusCode,
 				Message: msg,
 				Expired: IsCredentialError(resp.StatusCode, msg),

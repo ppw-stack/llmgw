@@ -589,7 +589,13 @@ func (s *Server) runAtomCodeCheckin(ctx context.Context, instanceID int64, targe
 				sVal := atomcode.QuotaFromStatus(status, time.Now())
 				snap = &sVal
 			} else {
-				s.log.Warn("atomcode fetch status after checkin failed", "instance_id", instanceID, "uid", cand.uid, "err", sErr)
+				s.log.Warn("atomcode fetch status after checkin failed",
+					"request_id", requestIDFromContext(ctx),
+					"ctx_err", ctx.Err(),
+					"instance_id", instanceID,
+					"uid", cand.uid,
+					"err", sErr,
+				)
 			}
 			outcomes = append(outcomes, outcome{
 				snap: snap,

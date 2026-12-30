@@ -16,11 +16,12 @@ func TestSignRequest(t *testing.T) {
 	for i := range nonce {
 		nonce[i] = byte(i + 1)
 	}
+	token := "fixture-" + strings.ToLower(t.Name())
 	headers, err := SignRequest(SignParams{
 		Method:        "POST",
 		Path:          "/v1/chat/completions",
 		Body:          []byte(`{"model":"glm5.3-flash","messages":[]}`),
-		OAuthToken:    "tok_test_123456",
+		OAuthToken:    token,
 		UserID:        "42",
 		ClientVersion: "5.2.3",
 		Timestamp:     1700000000,
@@ -43,7 +44,7 @@ func TestSignRequest(t *testing.T) {
 		Method:        "post",
 		Path:          "/v1/chat/completions",
 		Body:          []byte(`{"model":"glm5.3-flash","messages":[]}`),
-		OAuthToken:    "tok_test_123456",
+		OAuthToken:    token,
 		UserID:        "42",
 		ClientVersion: "5.2.3",
 		Timestamp:     1700000000,
@@ -99,7 +100,8 @@ func TestClaimCodingPlanCascade(t *testing.T) {
 	defer srv.Close()
 
 	client := &Client{HTTP: srv.Client(), CodingPlanAPIURL: srv.URL, ClientVersion: "5.2.3"}
-	res, err := client.ClaimCodingPlan(context.Background(), "tok")
+	token := "fixture-" + strings.ToLower(t.Name())
+	res, err := client.ClaimCodingPlan(context.Background(), token)
 	if err != nil {
 		t.Fatalf("ClaimCodingPlan failed: %v", err)
 	}

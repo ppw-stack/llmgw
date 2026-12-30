@@ -150,16 +150,26 @@ func (v *VersionSource) CurrentVersion() string {
 }
 
 // Close cancels any in-flight version refresh and waits for it to exit.
+// It is idempotent and clears cachedAt so callers can tell the cache is no
+// longer being refreshed.
 func (v *VersionSource) Close() {
 	v.mu.Lock()
 	if !v.closed {
 		v.closed = true
+		v.cachedAt = time.Time{}
 		if v.cancel != nil {
 			v.cancel()
 		}
 	}
 	v.mu.Unlock()
 	v.wg.Wait()
+}
+
+// Closed reports whether Close has been called on this version source.
+func (v *VersionSource) Closed() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.closed
 }
 
 func (v *VersionSource) refresh() {

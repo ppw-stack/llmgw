@@ -781,17 +781,23 @@ func isMiniMaxCodePreset(presetID string) bool {
 	return presetID == "minimax-code"
 }
 
-// resolveMiniMaxCodeAutoCheckin applies the requested auto check-in toggle
-// (nil keeps the current value) and rejects it on unsupported presets.
-func resolveMiniMaxCodeAutoCheckin(input *bool, current bool, presetID string) (bool, error) {
+// parseAutoCheckin applies an optional auto check-in toggle (nil keeps
+// current) and rejects enabling it on presets other than wantPreset.
+func parseAutoCheckin(input *bool, current bool, presetID, wantPreset, fieldName string) (bool, error) {
 	enabled := current
 	if input != nil {
 		enabled = *input
 	}
-	if enabled && !isMiniMaxCodePreset(presetID) {
-		return false, errors.New("minimax_code_auto_checkin is only supported on minimax-code preset instances")
+	if enabled && presetID != wantPreset {
+		return false, fmt.Errorf("%s is only supported on %s preset instances", fieldName, wantPreset)
 	}
 	return enabled, nil
+}
+
+// resolveMiniMaxCodeAutoCheckin applies the requested auto check-in toggle
+// (nil keeps the current value) and rejects it on unsupported presets.
+func resolveMiniMaxCodeAutoCheckin(input *bool, current bool, presetID string) (bool, error) {
+	return parseAutoCheckin(input, current, presetID, "minimax-code", "minimax_code_auto_checkin")
 }
 
 func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *adminIdentity) {
@@ -846,12 +852,9 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
 		return
 	}
-	atomCodeAutoCheckin := false
-	if in.AtomCodeAutoCheckin != nil {
-		atomCodeAutoCheckin = *in.AtomCodeAutoCheckin
-	}
-	if atomCodeAutoCheckin && instance.Preset != "atomcode" {
-		writeAdminError(w, http.StatusBadRequest, "atomcode_auto_checkin is only supported on atomcode preset instances")
+	atomCodeAutoCheckin, err := parseAutoCheckin(in.AtomCodeAutoCheckin, false, instance.Preset, "atomcode", "atomcode_auto_checkin")
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	autoClawAutoCheckin := false
@@ -1044,12 +1047,9 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
 		return
 	}
-	atomCodeAutoCheckin := existing.AtomCodeAutoCheckin
-	if in.AtomCodeAutoCheckin != nil {
-		atomCodeAutoCheckin = *in.AtomCodeAutoCheckin
-	}
-	if atomCodeAutoCheckin && instance.Preset != "atomcode" {
-		writeAdminError(w, http.StatusBadRequest, "atomcode_auto_checkin is only supported on atomcode preset instances")
+	atomCodeAutoCheckin, err := parseAutoCheckin(in.AtomCodeAutoCheckin, existing.AtomCodeAutoCheckin, instance.Preset, "atomcode", "atomcode_auto_checkin")
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	autoClawAutoCheckin := existing.AutoClawAutoCheckin

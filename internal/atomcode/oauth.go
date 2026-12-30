@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -297,8 +298,12 @@ func (c *Client) RefreshTokens(ctx context.Context, refreshToken string) (TokenR
 }
 
 func extractUpstreamMessage(data []byte, token string) string {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return ""
+	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
+		slog.Warn("atomcode: failed to decode upstream error body", "body_len", len(data), "err", err)
 		return ""
 	}
 	for _, key := range []string{"message", "error_description", "error", "code"} {

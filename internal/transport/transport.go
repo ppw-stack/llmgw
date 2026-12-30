@@ -1304,13 +1304,17 @@ func rewriteAutoClawResponse(resp *http.Response, log *slog.Logger) *http.Respon
 func applyAtomCodeCompat(req *http.Request, payload []byte, cred config.AccountCredential, log *slog.Logger) ([]byte, error) {
 	if strings.HasSuffix(req.URL.Path, "/chat/completions") && len(payload) > 0 {
 		var body map[string]any
-		if err := json.Unmarshal(payload, &body); err == nil {
+		if err := json.Unmarshal(payload, &body); err != nil {
+			if log != nil {
+				log.Warn("atomcode: failed to decode chat completion body for stream_options patch", "method", req.Method, "path", req.URL.Path, "err", err)
+			}
+		} else {
 			if stream, ok := body["stream"].(bool); ok && stream {
 				opts, hasOpts := body["stream_options"]
 				if !hasOpts {
 					if patched, pErr := sjson.SetBytes(payload, "stream_options", map[string]any{"include_usage": true}); pErr != nil {
 						if log != nil {
-							log.Warn("atomcode: failed to set stream_options", "err", pErr)
+							log.Warn("atomcode: failed to set stream_options", "method", req.Method, "path", req.URL.Path, "err", pErr)
 						}
 					} else {
 						payload = patched
@@ -1319,7 +1323,7 @@ func applyAtomCodeCompat(req *http.Request, payload []byte, cred config.AccountC
 					if _, hasInc := optsMap["include_usage"]; !hasInc {
 						if patched, pErr := sjson.SetBytes(payload, "stream_options.include_usage", true); pErr != nil {
 							if log != nil {
-								log.Warn("atomcode: failed to set stream_options.include_usage", "err", pErr)
+								log.Warn("atomcode: failed to set stream_options.include_usage", "method", req.Method, "path", req.URL.Path, "err", pErr)
 							}
 						} else {
 							payload = patched

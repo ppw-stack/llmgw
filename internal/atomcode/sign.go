@@ -81,8 +81,11 @@ func SignRequest(p SignParams) (map[string]string, error) {
 		masterHex = MasterKeyHex
 	}
 	masterKey, err := hex.DecodeString(masterHex)
-	if err != nil || len(masterKey) != 32 {
-		return nil, fmt.Errorf("invalid atomcode master key hex")
+	if err != nil {
+		return nil, fmt.Errorf("decode atomcode master key hex: %w", err)
+	}
+	if len(masterKey) != 32 {
+		return nil, fmt.Errorf("invalid atomcode master key length: got %d, want 32", len(masterKey))
 	}
 
 	ts := p.Timestamp

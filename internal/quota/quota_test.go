@@ -186,3 +186,26 @@ func TestServiceSkipsMissingKeyForTrae(t *testing.T) {
 		t.Fatal("trae-cn without accounts must not reach the network")
 	}
 }
+
+func TestServiceTraeEmptyCredentialReturnsCachedReport(t *testing.T) {
+	t.Parallel()
+
+	svc := NewServiceWithClient(nil, time.Minute)
+	want := Report{
+		InstanceID: 3,
+		Instance:   "trae-cn",
+		Preset:     "trae-cn",
+		Supported:  true,
+		Windows:    []Window{{ID: WindowMonthly, UsedPct: 100, Status: StatusExhausted}},
+		FetchedAt:  time.Now().UTC().Format(time.RFC3339),
+	}
+	svc.cache.set(want.InstanceID, want)
+
+	got := svc.Report(context.Background(), Target{ID: want.InstanceID, Name: want.Instance, PresetID: want.Preset})
+	if !got.Supported || got.Error != "" {
+		t.Fatalf("got = %+v", got)
+	}
+	if len(got.Windows) != 1 || got.Windows[0].Status != StatusExhausted {
+		t.Fatalf("expected cached window, got %+v", got.Windows)
+	}
+}

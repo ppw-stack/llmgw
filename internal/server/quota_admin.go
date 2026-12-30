@@ -106,8 +106,10 @@ func (s *Server) quotaTargets() ([]quota.Target, error) {
 			if rec.EncryptedTraeAuth != "" {
 				plain, err := s.box.Decrypt(rec.EncryptedTraeAuth)
 				if err != nil {
+					s.log.Error("decrypt trae auth pool", "instance_id", rec.ID, "instance", rec.Name, "err", err)
 					target.Err = "无法解密 Trae CN 账号池"
 				} else if pool, err := trae.DecodePool([]byte(plain)); err != nil {
+					s.log.Error("decode trae auth pool", "instance_id", rec.ID, "instance", rec.Name, "err", err)
 					target.Err = "无法解析 Trae CN 账号池"
 				} else {
 					for _, acct := range pool.Accounts {
@@ -120,6 +122,7 @@ func (s *Server) quotaTargets() ([]quota.Target, error) {
 			} else if rec.EncryptedKey != "" {
 				key, err := s.box.Decrypt(rec.EncryptedKey)
 				if err != nil {
+					s.log.Error("decrypt upstream api key", "instance_id", rec.ID, "instance", rec.Name, "err", err)
 					target.Err = "无法解密上游 API Key"
 				} else {
 					target.APIKey = key

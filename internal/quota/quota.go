@@ -185,6 +185,9 @@ func (s *Service) Report(ctx context.Context, target Target) Report {
 	}
 	if strings.TrimSpace(target.APIKey) == "" && target.Credential.Empty() {
 		if p.Quota.Kind == KindTrae {
+			if cached, ok := s.cache.get(target.ID, s.ttl); ok {
+				return cached
+			}
 			return report
 		}
 		report.Error = "未配置上游 API Key"

@@ -171,6 +171,8 @@ func TestAdminQuotaRejectsOtherMethods(t *testing.T) {
 }
 
 func TestAdminQuotaTraeWithoutAccountsHasNoMissingKeyError(t *testing.T) {
+	t.Parallel()
+
 	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
 
 	create := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",

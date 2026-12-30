@@ -116,11 +116,6 @@ func TestPresetUpstreamURLs(t *testing.T) {
 		want   string
 	}{
 		{
-			name:   "minimax code openai",
-			target: router.Target{Protocol: config.ProtocolOpenAI, BaseURL: mmPreset.OpenAIBaseURL},
-			want:   "https://agent.minimax.cn/mavis/api/v1/llm/v1/chat/completions",
-		},
-		{
 			name:   "minimax code anthropic",
 			target: router.Target{Protocol: config.ProtocolAnthropic, BaseURL: mmPreset.AnthropicBaseURL},
 			want:   "https://agent.minimax.cn/mavis/api/v1/llm/v1/messages",

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,10 +15,20 @@ import (
 	"github.com/pw/llmgw/internal/atomcode"
 )
 
+func newTestToken(t *testing.T) string {
+	t.Helper()
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		t.Fatalf("generate test token: %v", err)
+	}
+	return hex.EncodeToString(buf)
+}
+
 func TestAtomCodeNeedsRefresh(t *testing.T) {
 	t.Parallel()
 
 	now := time.Unix(1_700_000_000, 0)
+	rt := newTestToken(t)
 	cases := []struct {
 		name string
 		acct atomcode.Account
@@ -29,27 +41,27 @@ func TestAtomCodeNeedsRefresh(t *testing.T) {
 		},
 		{
 			name: "expired_status",
-			acct: atomcode.Account{UID: "u1", RefreshToken: "rt", Status: "expired", ExpiresAt: now.Unix() + 60},
+			acct: atomcode.Account{UID: "u1", RefreshToken: rt, Status: "expired", ExpiresAt: now.Unix() + 60},
 			want: false,
 		},
 		{
 			name: "zero_expires_at",
-			acct: atomcode.Account{UID: "u1", RefreshToken: "rt", Status: "active", ExpiresAt: 0},
+			acct: atomcode.Account{UID: "u1", RefreshToken: rt, Status: "active", ExpiresAt: 0},
 			want: true,
 		},
 		{
 			name: "far_from_expiry",
-			acct: atomcode.Account{UID: "u1", RefreshToken: "rt", Status: "active", ExpiresAt: now.Add(atomCodeRefreshLead + time.Second).Unix()},
+			acct: atomcode.Account{UID: "u1", RefreshToken: rt, Status: "active", ExpiresAt: now.Add(atomCodeRefreshLead + time.Second).Unix()},
 			want: false,
 		},
 		{
 			name: "at_refresh_lead",
-			acct: atomcode.Account{UID: "u1", RefreshToken: "rt", Status: "active", ExpiresAt: now.Add(atomCodeRefreshLead).Unix()},
+			acct: atomcode.Account{UID: "u1", RefreshToken: rt, Status: "active", ExpiresAt: now.Add(atomCodeRefreshLead).Unix()},
 			want: true,
 		},
 		{
 			name: "inside_refresh_lead",
-			acct: atomcode.Account{UID: "u1", RefreshToken: "rt", Status: "active", ExpiresAt: now.Add(time.Minute).Unix()},
+			acct: atomcode.Account{UID: "u1", RefreshToken: rt, Status: "active", ExpiresAt: now.Add(time.Minute).Unix()},
 			want: true,
 		},
 	}
@@ -67,6 +79,13 @@ func TestAtomCodeNeedsRefresh(t *testing.T) {
 func TestRefreshAtomCodeAccountAndOnce(t *testing.T) {
 	t.Parallel()
 
+	freshAT, freshRT := newTestToken(t), newTestToken(t)
+	soonAT, soonRT := newTestToken(t), newTestToken(t)
+	noExpAT, noExpRT := newTestToken(t), newTestToken(t)
+	expAT, expRT := newTestToken(t), newTestToken(t)
+	newAT, newRT := newTestToken(t), newTestToken(t)
+	newNoExpAT, newNoExpRT := newTestToken(t), newTestToken(t)
+
 	var refreshCalls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -77,12 +96,19 @@ func TestRefreshAtomCodeAccountAndOnce(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			w.Header().Set("Content-Type", "application/json")
-			// Intentionally omit expires_in for rt-no-exp to verify fallback TTL.
-			if body.RefreshToken == "rt-no-exp" {
-				_, _ = w.Write([]byte(`{"access_token":"at-new-no-exp","refresh_token":"rt-new-no-exp"}`))
+			// Intentionally omit expires_in for noExpRT to verify fallback TTL.
+			if body.RefreshToken == noExpRT {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  newNoExpAT,
+					"refresh_token": newNoExpRT,
+				})
 				return
 			}
-			_, _ = w.Write([]byte(`{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  newAT,
+				"refresh_token": newRT,
+				"expires_in":    3600,
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -109,10 +135,10 @@ func TestRefreshAtomCodeAccountAndOnce(t *testing.T) {
 	now := time.Now()
 	pool := atomcode.AccountPool{
 		Accounts: []atomcode.Account{
-			{UID: "fresh", AccessToken: "at-fresh", RefreshToken: "rt-fresh", Status: "active", ExpiresAt: now.Add(2 * time.Hour).Unix()},
-			{UID: "soon", AccessToken: "at-soon", RefreshToken: "rt-soon", Status: "active", ExpiresAt: now.Add(5 * time.Minute).Unix()},
-			{UID: "no-exp", AccessToken: "at-no-exp", RefreshToken: "rt-no-exp", Status: "active", ExpiresAt: 0},
-			{UID: "expired", AccessToken: "at-exp", RefreshToken: "rt-exp", Status: "expired", ExpiresAt: now.Add(time.Minute).Unix()},
+			{UID: "fresh", AccessToken: freshAT, RefreshToken: freshRT, Status: "active", ExpiresAt: now.Add(2 * time.Hour).Unix()},
+			{UID: "soon", AccessToken: soonAT, RefreshToken: soonRT, Status: "active", ExpiresAt: now.Add(5 * time.Minute).Unix()},
+			{UID: "no-exp", AccessToken: noExpAT, RefreshToken: noExpRT, Status: "active", ExpiresAt: 0},
+			{UID: "expired", AccessToken: expAT, RefreshToken: expRT, Status: "expired", ExpiresAt: now.Add(time.Minute).Unix()},
 		},
 	}
 	if err := srv.saveAtomCodePool(created.ID, pool); err != nil {
@@ -141,16 +167,16 @@ func TestRefreshAtomCodeAccountAndOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadAtomCodePool: %v", err)
 	}
-	if acct := updated.Find("fresh"); acct == nil || acct.AccessToken != "at-fresh" {
+	if acct := updated.Find("fresh"); acct == nil || acct.AccessToken != freshAT {
 		t.Fatalf("fresh account should be untouched, got %+v", acct)
 	}
-	if acct := updated.Find("soon"); acct == nil || acct.AccessToken != "at-new" || acct.ExpiresAt <= now.Unix() {
+	if acct := updated.Find("soon"); acct == nil || acct.AccessToken != newAT || acct.ExpiresAt <= now.Unix() {
 		t.Fatalf("soon account should be refreshed, got %+v", acct)
 	}
-	if acct := updated.Find("no-exp"); acct == nil || acct.AccessToken != "at-new-no-exp" || acct.ExpiresAt < now.Add(atomCodeDefaultTokenTTL-time.Minute).Unix() {
+	if acct := updated.Find("no-exp"); acct == nil || acct.AccessToken != newNoExpAT || acct.ExpiresAt < now.Add(atomCodeDefaultTokenTTL-time.Minute).Unix() {
 		t.Fatalf("no-exp account should receive fallback ExpiresAt, got %+v", acct)
 	}
-	if acct := updated.Find("expired"); acct == nil || acct.AccessToken != "at-exp" {
+	if acct := updated.Find("expired"); acct == nil || acct.AccessToken != expAT {
 		t.Fatalf("expired account should be skipped, got %+v", acct)
 	}
 
@@ -208,9 +234,10 @@ func TestAdminTestSavedAtomCodeInstanceUsesAccountPool(t *testing.T) {
 	}
 
 	// With an active pool account, test should authenticate with the account Bearer token.
+	validAT, validRT := newTestToken(t), newTestToken(t)
 	pool := atomcode.AccountPool{
 		Accounts: []atomcode.Account{
-			{UID: "u-1", Email: "tester@example.com", AccessToken: "at-valid", RefreshToken: "rt-1", Status: "active"},
+			{UID: "u-1", Email: "tester@example.com", AccessToken: validAT, RefreshToken: validRT, Status: "active"},
 		},
 	}
 	if err := srv.saveAtomCodePool(created.ID, pool); err != nil {
@@ -226,7 +253,7 @@ func TestAdminTestSavedAtomCodeInstanceUsesAccountPool(t *testing.T) {
 	if !okResult.OK || len(okResult.Endpoints) != 1 || okResult.Endpoints[0].Status != "ok" || okResult.Endpoints[0].ModelCount != 2 {
 		t.Fatalf("unexpected test result: %+v", okResult)
 	}
-	if authHeader != "Bearer at-valid" {
-		t.Fatalf("expected Authorization header Bearer at-valid, got %q", authHeader)
+	if authHeader != "Bearer "+validAT {
+		t.Fatalf("expected Authorization header Bearer %s, got %q", validAT, authHeader)
 	}
 }

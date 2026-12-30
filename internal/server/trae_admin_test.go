@@ -198,11 +198,14 @@ func TestRefreshTraeOnceSkipsHealthyAndExpired(t *testing.T) {
 	}
 
 	now := time.Now()
+	freshAT, freshRT := newTestToken(t), newTestToken(t)
+	expAT, expRT := newTestToken(t), newTestToken(t)
+	noRtAT := newTestToken(t)
 	pool := trae.AccountPool{
 		Accounts: []trae.AuthState{
-			{UID: "fresh", AccessToken: "tok-fresh", RefreshToken: "rt-fresh", Status: "active", ExpiresAt: now.Add(24 * time.Hour).Unix()},
-			{UID: "expired", AccessToken: "tok-exp", RefreshToken: "rt-exp", Status: "expired", ExpiresAt: now.Add(time.Minute).Unix()},
-			{UID: "no-rt", AccessToken: "tok-nort", Status: "active", ExpiresAt: now.Add(time.Minute).Unix()},
+			{UID: "fresh", AccessToken: freshAT, RefreshToken: freshRT, Status: "active", ExpiresAt: now.Add(24 * time.Hour).Unix()},
+			{UID: "expired", AccessToken: expAT, RefreshToken: expRT, Status: "expired", ExpiresAt: now.Add(time.Minute).Unix()},
+			{UID: "no-rt", AccessToken: noRtAT, Status: "active", ExpiresAt: now.Add(time.Minute).Unix()},
 		},
 	}
 	if err := srv.saveTraePool(created.ID, pool); err != nil {

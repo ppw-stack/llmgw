@@ -760,6 +760,9 @@ func (s *Server) refreshAtomCodeAccount(parent context.Context, instanceID int64
 		if status, sErr := client.FetchStatus(ctx, tok.AccessToken); sErr == nil {
 			q := atomcode.QuotaFromStatus(status, time.Now())
 			snap = &q
+		} else {
+			attrs := append([]any{"instance_id", instanceID, "uid", uid, "err", sErr}, logAttrs...)
+			s.log.Warn("fetch atomcode status after refresh failed", attrs...)
 		}
 	}
 

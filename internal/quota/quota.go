@@ -188,6 +188,9 @@ func (s *Service) Report(ctx context.Context, target Target) Report {
 			if cached, ok := s.cache.get(target.ID, s.ttl); ok {
 				return cached
 			}
+			// Drop any stale entry still visible to QuotaState so routing
+			// and the console agree after TTL expiry.
+			s.cache.delete(target.ID)
 			return report
 		}
 		report.Error = "未配置上游 API Key"

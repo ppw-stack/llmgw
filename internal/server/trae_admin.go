@@ -211,6 +211,7 @@ func (s *Server) saveTraePool(instanceID int64, pool trae.AccountPool) error {
 		spec.EncryptedTraeAuth = enc
 		_ = s.store.UpdateInstance(instanceID, spec)
 	}
+	s.quota.Invalidate(instanceID)
 	return nil
 }
 

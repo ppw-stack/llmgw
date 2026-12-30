@@ -187,6 +187,9 @@ func TestServiceSkipsMissingKeyForTrae(t *testing.T) {
 	}
 }
 
+// TestServiceTraeEmptyCredentialReturnsCachedReport verifies that trae-cn
+// returns a fresh cached quota report instead of a missing-key error when no
+// credential is present.
 func TestServiceTraeEmptyCredentialReturnsCachedReport(t *testing.T) {
 	t.Parallel()
 
@@ -207,5 +210,38 @@ func TestServiceTraeEmptyCredentialReturnsCachedReport(t *testing.T) {
 	}
 	if len(got.Windows) != 1 || got.Windows[0].Status != StatusExhausted {
 		t.Fatalf("expected cached window, got %+v", got.Windows)
+	}
+}
+
+// TestServiceTraeEmptyCredentialEvictsStaleCache verifies that an expired
+// cached report is evicted when trae-cn has no credential so QuotaState does
+// not continue routing on stale exhaustion data.
+func TestServiceTraeEmptyCredentialEvictsStaleCache(t *testing.T) {
+	t.Parallel()
+
+	svc := NewServiceWithClient(nil, time.Minute)
+	stale := Report{
+		InstanceID: 4,
+		Instance:   "trae-stale",
+		Preset:     "trae-cn",
+		Supported:  true,
+		Windows:    []Window{{ID: WindowMonthly, UsedPct: 100, Status: StatusExhausted}},
+		FetchedAt:  time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339),
+	}
+	svc.cache.mu.Lock()
+	svc.cache.items[stale.InstanceID] = cacheItem{report: stale, at: time.Now().Add(-2 * time.Minute)}
+	svc.cache.byName[stale.Instance] = stale.InstanceID
+	svc.cache.mu.Unlock()
+
+	if _, exhausted, ok := svc.QuotaState(stale.Instance); !ok || !exhausted {
+		t.Fatalf("precondition: expected stale exhausted state, got exhausted=%v ok=%v", exhausted, ok)
+	}
+
+	got := svc.Report(context.Background(), Target{ID: stale.InstanceID, Name: stale.Instance, PresetID: stale.Preset})
+	if !got.Supported || got.Error != "" || len(got.Windows) != 0 {
+		t.Fatalf("expected empty report after ttl expiry, got %+v", got)
+	}
+	if _, _, ok := svc.QuotaState(stale.Instance); ok {
+		t.Fatalf("expected stale cache entry to be evicted from QuotaState")
 	}
 }

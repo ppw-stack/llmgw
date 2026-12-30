@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/pw/llmgw/internal/trae"
@@ -93,6 +94,8 @@ func (c *Client) fetchTrae(ctx context.Context, rawURL, apiKey string) ([]Window
 			Status:   status,
 		},
 	}
+	roundedUsed := roundTwoDecimals(totalUsed)
+	roundedLimit := roundTwoDecimals(totalLimit)
 	balance := "∞"
 	if !anyUnlimited {
 		balance = fmt.Sprintf("%.0f", totalRem)
@@ -100,10 +103,18 @@ func (c *Client) fetchTrae(ctx context.Context, rawURL, apiKey string) ([]Window
 	credits := &Credits{
 		Balance:   balance,
 		UsedPct:   usedPct,
-		Used:      totalUsed,
-		Total:     totalLimit,
+		Used:      roundedUsed,
+		Total:     roundedLimit,
 		RunsOutAt: soonestReset,
 		Free:      anyFree,
 	}
 	return windows, credits, nil
+}
+
+func roundTwoDecimals(v float64) float64 {
+	r := math.Round(v*100) / 100
+	if r == 0 {
+		return 0
+	}
+	return r
 }

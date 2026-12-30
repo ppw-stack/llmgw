@@ -386,6 +386,15 @@ function quotaPercent(pct: number): string {
   return `${Math.round(pct)}%`;
 }
 
+/** 格式化积分/额度数值，最多保留 2 位小数并去掉末尾多余的 0。 */
+function formatNumber(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return '0';
+  }
+  const rounded = Math.round(value * 100) / 100;
+  return rounded === 0 ? '0' : String(rounded);
+}
+
 /** 距窗口重置还有多久；上游没给重置时间时显示短横线。 */
 function quotaCountdown(resetsAt?: string): string {
   if (!resetsAt) {
@@ -2969,7 +2978,9 @@ onUnmounted(() => {
           <span class="quota-value">
             余额 {{ quotaCredits(inst)?.balance }}
             <span class="muted">
-              · 已用 {{ quotaCredits(inst)?.used }}/{{ quotaCredits(inst)?.total }}
+              · 已用 {{ formatNumber(quotaCredits(inst)?.used) }}/{{
+                formatNumber(quotaCredits(inst)?.total)
+              }}
             </span>
             <span v-if="quotaCredits(inst)?.free" class="muted"> · 含签到积分</span>
           </span>
@@ -3245,9 +3256,10 @@ onUnmounted(() => {
               <span class="quota-value">
                 余额 {{ acct.credits.Balance }}
                 <span class="muted">
-                  · 已用 {{ acct.credits.Used }}/{{ acct.credits.Total }} （{{
-                    quotaPercent(acct.credits.UsedPct)
-                  }}）
+                  · 已用 {{ formatNumber(acct.credits.Used) }}/{{
+                    formatNumber(acct.credits.Total)
+                  }}
+                  （{{ quotaPercent(acct.credits.UsedPct) }}）
                 </span>
               </span>
             </div>

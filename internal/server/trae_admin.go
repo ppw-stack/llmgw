@@ -990,6 +990,58 @@ func (s *Server) traeRoundTrip(ctx context.Context, instanceName string, payload
 
 // checkinTraeOnce runs daily check-in for every account not yet settled today
 // across all trae-cn instances with auto check-in enabled.
+func (s *Server) refreshTraeOnce(parent context.Context) {
+	records, err := s.store.ListInstanceRecords()
+	if err != nil {
+		s.log.Warn("background Trae CN refresh: list instances failed", "err", err)
+		return
+	}
+	now := time.Now()
+	for _, rec := range records {
+		if parent.Err() != nil {
+			return
+		}
+		if rec.Preset != trae.PresetID || rec.EncryptedTraeAuth == "" {
+			continue
+		}
+		lock := s.trae.instanceLock(rec.ID)
+		lock.Lock()
+		pool, err := s.loadTraePool(rec)
+		var keys []string
+		if err == nil {
+			for _, acct := range pool.Accounts {
+				if acct.RefreshToken == "" || acct.Status == "expired" {
+					continue
+				}
+				if !acct.NeedsRefresh(now) {
+					continue
+				}
+				keys = append(keys, acct.AccountKey())
+			}
+		}
+		lock.Unlock()
+		if err != nil || len(keys) == 0 {
+			continue
+		}
+		renewedAny := false
+		for _, key := range keys {
+			if parent.Err() != nil {
+				return
+			}
+			if _, err := s.ensureFreshAccount(parent, rec, key); err != nil {
+				s.log.Warn("background Trae CN token refresh failed", "instance", rec.Name, "account", key, "err", err)
+				continue
+			}
+			renewedAny = true
+		}
+		if renewedAny {
+			if err := s.reloadTopology(); err != nil {
+				s.log.Warn("reload topology after background Trae CN refresh", "instance", rec.Name, "err", err)
+			}
+		}
+	}
+}
+
 func (s *Server) checkinTraeOnce(parent context.Context) {
 	records, err := s.store.ListInstanceRecords()
 	if err != nil {

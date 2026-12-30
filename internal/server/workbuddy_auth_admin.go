@@ -484,8 +484,10 @@ func (s *Server) testWorkBuddyInstance(parent context.Context, rec store.Instanc
 	}
 	client, err := s.workBuddyClient(rec)
 	if err != nil {
+		sanitized := netproxy.SanitizeError(err, s.workBuddyAccountProxyURL(rec, chosen.ProxyURL))
+		s.log.Warn("workbuddy client init failed", "instance_id", rec.ID, "err", sanitized)
 		res.Status = "error"
-		res.Message = err.Error()
+		res.Message = sanitized
 		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
 	}
 	ctx, cancel := context.WithTimeout(s.workBuddyAccountContext(parent, rec, *chosen), instanceTestTimeout)
@@ -495,8 +497,8 @@ func (s *Server) testWorkBuddyInstance(parent context.Context, rec store.Instanc
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
 		sanitized := netproxy.SanitizeError(err, s.workBuddyAccountProxyURL(rec, chosen.ProxyURL))
-		lower := strings.ToLower(sanitized)
-		if strings.Contains(sanitized, "401") || strings.Contains(sanitized, "403") || strings.Contains(lower, "unauthorized") {
+		var apiErr *workbuddy.APIError
+		if workbuddy.IsUnauthorized(err) || (errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden) {
 			res.Status = "auth_error"
 			res.Message = "账号凭证已失效，请刷新或重新登录 WorkBuddy 账号"
 		} else {

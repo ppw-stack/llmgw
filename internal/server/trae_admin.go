@@ -926,13 +926,15 @@ func (s *Server) testTraeInstance(parent context.Context, rec store.InstanceReco
 	models, err := s.traeClientFor(rec).FetchModels(ctx, auth)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
-		msg := err.Error()
-		if strings.Contains(msg, "401") || strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "unauthorized") {
+		proxyURL, _ := netproxy.FromContext(ctx)
+		sanitized := netproxy.SanitizeError(err, proxyURL)
+		s.log.Warn("trae instance test fetch models failed", "instance_id", rec.ID, "err", sanitized)
+		if strings.Contains(sanitized, "401") || strings.Contains(sanitized, "403") || strings.Contains(strings.ToLower(sanitized), "unauthorized") {
 			res.Status = "auth_error"
 			res.Message = "账号凭证已失效，请刷新或重新登录 Trae CN 账号"
 		} else {
 			res.Status = "error"
-			res.Message = msg
+			res.Message = "获取 Trae CN 模型列表失败"
 		}
 		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
 	}

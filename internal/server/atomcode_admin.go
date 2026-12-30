@@ -1048,7 +1048,10 @@ func (s *Server) testAtomCodeInstance(parent context.Context, rec store.Instance
 	if plan := atomcode.PlanOf(status); plan != nil {
 		tier, _ = plan["plan_name"].(string)
 	}
-	if rows, mErr := client.FetchModels(ctx, acct.AccessToken, atomcode.PlanTier(tier)); mErr == nil && len(rows) > 0 {
+	if rows, mErr := client.FetchModels(ctx, acct.AccessToken, atomcode.PlanTier(tier)); mErr != nil {
+		s.log.Warn("fetch atomcode models failed", "instance_id", rec.ID, "err", mErr)
+		res.Message = fmt.Sprintf("连接正常（使用账号 %s）", atomCodeAccountLabel(acct))
+	} else if len(rows) > 0 {
 		res.ModelCount = len(rows)
 		res.Message = fmt.Sprintf("连接正常（使用账号 %s，返回 %d 个模型）", atomCodeAccountLabel(acct), len(rows))
 	} else {

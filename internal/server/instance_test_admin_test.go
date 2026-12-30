@@ -316,7 +316,10 @@ func TestAdminTestInstanceModel(t *testing.T) {
 		var req struct {
 			Model string `json:"model"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
 		seenModel = req.Model
 		w.Header().Set("Content-Type", "application/json")
 		if req.Model == "bad-model" {
@@ -329,7 +332,8 @@ func TestAdminTestInstanceModel(t *testing.T) {
 	defer upstream.Close()
 
 	gw, _, _, _ := setupConfigServer(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"up-1"}, nil)
-	createBody := `{"name":"mt-inst","api_key":"sk-test","allow_private_upstream":true,` +
+	testKey := newTestToken(t)
+	createBody := `{"name":"mt-inst","api_key":"` + testKey + `","allow_private_upstream":true,` +
 		`"endpoints":[{"protocol":"openai","base_url":"` + upstream.URL + `"}],` +
 		`"models":["good-model","bad-model"]}`
 	createResp := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances", createBody)

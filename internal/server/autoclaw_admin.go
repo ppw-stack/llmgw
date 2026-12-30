@@ -842,13 +842,16 @@ func (s *Server) testAutoClawInstance(parent context.Context, rec store.Instance
 	infos, err := s.newAutoClawClient().FetchModels(pCtx, chosen.AccessToken)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
-		msg := err.Error()
-		if strings.Contains(msg, "401") || strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "unauthorized") {
+		proxyURL, _ := netproxy.FromContext(pCtx)
+		sanitized := netproxy.SanitizeError(err, proxyURL)
+		s.log.Warn("autoclaw instance test fetch models failed", "instance_id", rec.ID, "err", sanitized)
+		var apiErr *autoclaw.APIError
+		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.SignedOut) {
 			res.Status = "auth_error"
 			res.Message = "账号凭证已失效，请刷新或重新登录 AutoClaw 账号"
 		} else {
 			res.Status = "error"
-			res.Message = msg
+			res.Message = "获取 AutoClaw 模型列表失败"
 		}
 		return instanceTestResponse{OK: false, Endpoints: []endpointTestResult{res}}
 	}

@@ -94,7 +94,10 @@ func TestRefreshAtomCodeAccountAndOnce(t *testing.T) {
 			var body struct {
 				RefreshToken string `json:"refresh_token"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			// Intentionally omit expires_in for noExpRT to verify fallback TTL.
 			if body.RefreshToken == noExpRT {

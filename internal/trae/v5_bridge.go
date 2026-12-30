@@ -438,6 +438,13 @@ func firstRawString(m map[string]any, keys ...string) string {
 
 func streamV5ToOpenAI(ctx context.Context, client *Client, a AuthState, upResp *http.Response, model string) *http.Response {
 	pr, pw := io.Pipe()
+	// Close the pipe when the request context is done: a write blocked on a
+	// reader that stopped consuming (client disconnect) would otherwise hang
+	// this goroutine and the upstream connection forever.
+	go func() {
+		<-ctx.Done()
+		_ = pw.CloseWithError(ctx.Err())
+	}()
 	id := "chatcmpl-" + randomHex(8)
 	created := time.Now().Unix()
 	go func() {

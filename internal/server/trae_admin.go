@@ -703,7 +703,7 @@ func (s *Server) runTraePoolCheckin(parent context.Context, rec store.InstanceRe
 		res, err := s.traeClientFor(rec).Checkin(ctx, auth)
 		cancel()
 		if err != nil {
-			results = append(results, res)
+			results = append(results, trae.CheckinResult{Outcome: "failed", Message: err.Error()})
 			continue
 		}
 		if update && (res.Outcome == "claimed" || res.Outcome == "done" || res.Outcome == "ineligible") {

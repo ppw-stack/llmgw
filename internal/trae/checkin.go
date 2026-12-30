@@ -67,7 +67,7 @@ func (r checkinStatusResp) credits() int {
 func (c *Client) Checkin(ctx context.Context, a AuthState) (CheckinResult, error) {
 	status, err := c.checkinStatus(ctx, a)
 	if err != nil {
-		return CheckinResult{Outcome: "failed", Message: err.Error()}, err
+		return CheckinResult{Outcome: "failed"}, err
 	}
 	if !status.enable() {
 		return CheckinResult{Outcome: "inactive", Message: "daily check-in is disabled"}, nil
@@ -78,7 +78,7 @@ func (c *Client) Checkin(ctx context.Context, a AuthState) (CheckinResult, error
 
 	claimCode, claimMsg, claimCredit, err := c.checkinClaim(ctx, a)
 	if err != nil {
-		return CheckinResult{Outcome: "failed", Message: err.Error()}, err
+		return CheckinResult{Outcome: "failed"}, err
 	}
 	if claimCode == 9095 {
 		return CheckinResult{Outcome: "ineligible", Message: "device already checked in today (code 9095)"}, nil
@@ -97,7 +97,7 @@ func (c *Client) Checkin(ctx context.Context, a AuthState) (CheckinResult, error
 	// Read back status: Trae may return code 0 without actually crediting the day.
 	after, err := c.checkinStatus(ctx, a)
 	if err != nil {
-		return CheckinResult{Outcome: "failed", Message: err.Error()}, err
+		return CheckinResult{Outcome: "failed"}, err
 	}
 	if !after.checkedIn() {
 		return CheckinResult{Outcome: "ineligible", Message: "claim returned code 0 but status still shows not checked in"}, nil

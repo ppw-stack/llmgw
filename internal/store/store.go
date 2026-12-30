@@ -958,6 +958,11 @@ func migrateInstanceMiniMaxCodeLastCheckin(ctx context.Context, db *sql.DB, log 
 	return nil
 }
 
+// migrateInstanceTraeAuth adds the encrypted Trae CN account pool column.
+// SQLite ALTER TABLE ADD COLUMN with a DEFAULT is a metadata-only change: it
+// takes a brief write lock and rewrites no rows, so there is no downtime risk.
+// Additive and safe to roll back: the column may be dropped (or left in place)
+// without affecting existing rows, which keep the default empty value.
 func migrateInstanceTraeAuth(ctx context.Context, db *sql.DB, log *slog.Logger) error {
 	if log == nil {
 		log = slog.Default()
@@ -977,6 +982,10 @@ func migrateInstanceTraeAuth(ctx context.Context, db *sql.DB, log *slog.Logger) 
 	return nil
 }
 
+// migrateInstanceTraeAutoCheckin adds the per-instance toggle that enables
+// daily Trae CN check-in. SQLite ALTER TABLE ADD COLUMN with a DEFAULT is a
+// metadata-only change (brief write lock, no row rewrite, no downtime).
+// Additive and safe to roll back: existing rows keep the default 0.
 func migrateInstanceTraeAutoCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
 	if log == nil {
 		log = slog.Default()
@@ -996,6 +1005,11 @@ func migrateInstanceTraeAutoCheckin(ctx context.Context, db *sql.DB, log *slog.L
 	return nil
 }
 
+// migrateInstanceTraeLastCheckin adds the column that records the day of the
+// last successful Trae CN check-in. SQLite ALTER TABLE ADD COLUMN with a
+// DEFAULT is a metadata-only change (brief write lock, no row rewrite, no
+// downtime). Additive and safe to roll back: existing rows keep the default
+// empty value.
 func migrateInstanceTraeLastCheckin(ctx context.Context, db *sql.DB, log *slog.Logger) error {
 	if log == nil {
 		log = slog.Default()

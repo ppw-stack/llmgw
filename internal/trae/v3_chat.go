@@ -138,6 +138,7 @@ func streamV3ToOpenAI(ctx context.Context, upResp *http.Response, model string) 
 			}
 			b, err := json.Marshal(obj)
 			if err != nil {
+				_, _ = fmt.Fprintf(pw, "data: {\"error\":{\"message\":\"marshal chunk failed\",\"type\":\"upstream_error\"}}\n\n")
 				return
 			}
 			_, _ = fmt.Fprintf(pw, "data: %s\n\n", b)

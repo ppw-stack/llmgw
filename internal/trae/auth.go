@@ -155,7 +155,7 @@ func randomDigits(n int) (string, error) {
 		}
 		v, err := rand.Int(rand.Reader, big.NewInt(limit))
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("generate random digit: %w", err)
 		}
 		out[i] = byte('0' + offset + v.Int64())
 	}

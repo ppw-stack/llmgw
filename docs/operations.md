@@ -391,6 +391,23 @@ GROUP BY model, ingress_protocol;
 | Anthropic 请求 400 `anthropic-version` | 网关固定发送 `2023-06-01`；确认上游支持该版本 |
 | 流式无输出 | 检查是否被中间反代缓冲；关闭 nginx `proxy_buffering` |
 
+### Trae CN 端点运维
+
+`trae-cn` 预设的上游使用加密的 v5 协议，由网关在 `internal/trae` 内桥接，
+客户端仍按标准 OpenAI 协议调用，运维要点如下：
+
+- **账号池登录**：在控制台接入点的 Trae 账号池里用短信登录添加账号。登录走
+  浏览器 OAuth 回环授权，网关保存加密后的账号池（`instances.trae_auth_enc`，
+  由 `master.key` 加密）。多账号按轮询分发，遇到 401/429 自动切换账号。
+- **每日自动签到**：接入点开关 `trae_auto_checkin`（仅 `trae-cn` 预设支持）。
+  网关每天对未结算的账号执行签到，成功后回写 `trae_last_checkin_date`；签到
+  失败（如上游签到接口变更或账号被拒）只记录错误，不影响对话请求。
+- **额度查询**：网关调用 Trae CN 积分接口（`ide_user_ent_usage`）展示剩余额度；
+  查询失败时额度报告里给出 `error`，不阻塞路由。
+- **排查**：对话失败先看请求日志的 `upstream_error`；账号池全部失效时返回
+  `503`（`trae-cn pool has no active accounts`），需重新登录补充账号。
+  上游 v5 协议变更时，v3 回退通道会承接流量，日志中可见 `v3 fallback` 记录。
+
 ## 8. 反向代理注意事项
 
 若前置 nginx，必须：

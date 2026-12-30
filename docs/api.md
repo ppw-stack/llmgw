@@ -163,6 +163,7 @@ GET /admin/api/provider-presets
 | `opencode-go` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `https://opencode.ai/inference/go/anthropic` |
 | `ark-coding-plan-cn` | 火山方舟（Coding Plan） | `https://ark.cn-beijing.volces.com/api/coding/v3` | `https://ark.cn-beijing.volces.com/api/coding` |
 | `workbuddy` | WorkBuddy | `https://www.workbuddy.cn/v2` | — |
+| `trae-cn` | Trae CN（国内） | `https://api5-normal.mchost.guru/api/agent/v5` | — |
 | `magpie` | Magpie（自托管） | `http://127.0.0.1:3425/v1` | `http://127.0.0.1:3425` |
 
 `minimax-code` 与 `minimax-code-global` 是 MiniMax 自家编程工具 MiniMax Code 的独立端点，
@@ -181,6 +182,18 @@ API，读取 M Plan 的 5 小时 / 每周窗口（`remains_percent`，回退 `co
 创建时必须填写从 magpie `/v1/models` 拉取（或手填）的 `provider/model` 名称。
 目录里该预设带 `"self_hosted": true`、`"private_upstream": true`、
 `"dynamic_models": true`，控制台据此展示可编辑地址并默认勾选「允许内网」。
+
+`trae-cn` 是字节跳动编程工具 Trae 的国内端点。与 OpenAI 兼容预设不同，它的上游
+使用 AES-256-GCM 加密的 v5 `/api/agent/v5/generate` 协议（带 v3
+`llm_utils_chat` 回退），网关在 `internal/trae` 内做协议桥接，客户端仍按标准
+OpenAI `/chat/completions` 调用。认证使用 Trae CN 账号的浏览器 OAuth 登录态
+（回环登录 + ECDSA P-256 设备绑定 token 续期），在控制台的接入点「Trae 账号池」
+里用短信登录添加账号，网关按多账号池轮询并在 401/429 时切换账号。预设建议模型名为
+Trae CN 暴露的编程模型（`GLM-5.2`、`GLM-5`、`Kimi-K2.6`、`Qwen-3.7-Plus`、
+`DeepSeek-V4-Pro`、`DeepSeek-V4-Flash`）。该预设没有 Anthropic 入口，只有
+OpenAI 聊天入口。额度走 Trae CN 的积分接口（`ide_user_ent_usage`）；接入点还支持
+每日自动签到（控制台开关 `trae_auto_checkin`，网关每天对未结算的账号执行签到并
+回写 `trae_last_checkin_date`），签到结果在请求日志与控制台可见。
 
 网关在 OpenAI 协议上请求 `<base>/chat/completions`，在 Anthropic 协议上请求 `<base>/v1/messages`，所以同一家厂商的两个 Base URL 不一定只差一段路径。
 

@@ -23,6 +23,10 @@ type CreditsInfo struct {
 	Outlasts  float64
 }
 
+// creditsFetchTimeout bounds the FetchCredits HTTP call so the request never
+// hangs when the caller's context carries no deadline.
+const creditsFetchTimeout = 10 * time.Second
+
 // FetchCredits reads /trae/api/v2/pay/ide_user_ent_usage for a Trae CN account.
 func (c *Client) FetchCredits(ctx context.Context, a AuthState) (*CreditsInfo, error) {
 	endpoint := strings.TrimRight(c.site().AuthHost, "/") + CreditsUsagePath
@@ -33,6 +37,9 @@ func (c *Client) FetchCredits(ctx context.Context, a AuthState) (*CreditsInfo, e
 	}
 	setIDEHeaders(req, a, ClientVersion, ClientVersionCode)
 
+	callCtx, cancel := context.WithTimeout(ctx, creditsFetchTimeout)
+	defer cancel()
+	req = req.WithContext(callCtx)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch trae credits: %w", err)

@@ -19,6 +19,8 @@ const (
 	KindTrae = "trae"
 	// KindLoomy identifies quota requests for the Loomy (讯飞) endpoint.
 	KindLoomy = "loomy"
+	// KindAutoClawCN identifies quota requests for the AutoClaw CN endpoint.
+	KindAutoClawCN = "autoclaw-cn"
 )
 
 // HTTPError is an upstream answer that is not a successful one.
@@ -67,6 +69,8 @@ func (c *Client) Fetch(ctx context.Context, spec preset.QuotaSpec, apiKey string
 		return c.fetchTrae(ctx, spec.URL, apiKey)
 	case KindLoomy:
 		return c.fetchLoomy(ctx, apiKey)
+	case KindAutoClawCN:
+		return c.fetchAutoClawCN(ctx, apiKey)
 	default:
 		return nil, nil, fmt.Errorf("unknown quota kind %q", spec.Kind)
 	}

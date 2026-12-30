@@ -66,6 +66,9 @@ type instanceInput struct {
 	// LoomyAutoCheckin enables daily website check-in for a loomy preset
 	// instance. Nil keeps the stored value on update.
 	LoomyAutoCheckin *bool `json:"loomy_auto_checkin"`
+	// AutoClawAutoCheckin enables daily check-in card claiming for an
+	// autoclaw-cn preset instance. Nil keeps the stored value on update.
+	AutoClawAutoCheckin *bool `json:"autoclaw_auto_checkin"`
 }
 
 // magpieWebInput is the write form of the magpie management page
@@ -147,6 +150,10 @@ type instanceView struct {
 	Loomy *loomyAuthView `json:"loomy_auth,omitempty"`
 	// LoomyAutoCheckin reports whether daily Loomy website check-in is enabled.
 	LoomyAutoCheckin bool `json:"loomy_auto_checkin"`
+	// AutoClaw is the multi-account pool state of an autoclaw-cn preset instance.
+	AutoClaw *autoClawAuthView `json:"autoclaw_auth,omitempty"`
+	// AutoClawAutoCheckin reports whether daily AutoClaw CN check-in is enabled.
+	AutoClawAutoCheckin bool `json:"autoclaw_auto_checkin"`
 	// Breaker reports the live circuit-breaker state of this instance.
 	Breaker   *health.Status `json:"breaker,omitempty"`
 	CreatedAt string         `json:"created_at"`
@@ -279,6 +286,15 @@ func (s *Server) adminInstances(w http.ResponseWriter, r *http.Request, id *admi
 			return
 		}
 		s.adminLoomy(w, r, id, instanceID, rawID[idx+len("/loomy/"):])
+		return
+	}
+	if idx := strings.Index(rawID, "/autoclaw/"); idx > 0 {
+		instanceID, ok := parseID(rawID[:idx])
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "invalid instance id")
+			return
+		}
+		s.adminAutoClaw(w, r, id, instanceID, rawID[idx+len("/autoclaw/"):])
 		return
 	}
 	if idx := strings.Index(rawID, "/trae/"); idx > 0 {
@@ -455,6 +471,10 @@ func (s *Server) adminPresetModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if pr.ID == "loomy" {
 		s.adminLoomyPresetModels(w, r, existing, pr)
+		return
+	}
+	if pr.ID == "autoclaw-cn" {
+		s.adminAutoClawPresetModels(w, r, existing, pr)
 		return
 	}
 	if isMiniMaxCodePreset(pr.ID) {
@@ -634,6 +654,7 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 		TraeAutoCheckin:            rec.TraeAutoCheckin,
 		TraeLastCheckinDate:        miniMaxCodeCheckinDay(rec.TraeLastCheckinDate),
 		LoomyAutoCheckin:           rec.LoomyAutoCheckin,
+		AutoClawAutoCheckin:        rec.AutoClawAutoCheckin,
 		SessionHeader:              rec.SessionHeader,
 		FailoverStatuses:           append([]int{}, rec.FailoverStatuses...),
 		CreatedAt:                  rec.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
@@ -690,6 +711,9 @@ func (s *Server) instanceView(r *http.Request, rec store.InstanceRecord) instanc
 	}
 	if rec.Preset == "loomy" {
 		view.Loomy = s.loomyAuthView(rec)
+	}
+	if rec.Preset == "autoclaw-cn" {
+		view.AutoClaw = s.autoClawAuthView(rec)
 	}
 	if isMiniMaxCodePreset(rec.Preset) {
 		view.MiniMaxCode = s.miniMaxCodeAuthView(rec)
@@ -754,7 +778,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" && instance.Preset != "loomy" && !isMiniMaxCodePreset(instance.Preset) {
+	if strings.TrimSpace(in.APIKeyString()) == "" && instance.Preset != "workbuddy" && instance.Preset != "trae-cn" && instance.Preset != "loomy" && instance.Preset != "autoclaw-cn" && !isMiniMaxCodePreset(instance.Preset) {
 		writeAdminError(w, http.StatusBadRequest, "an upstream API key is required")
 		return
 	}
@@ -793,6 +817,14 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 	}
 	if loomyAutoCheckin && instance.Preset != "loomy" {
 		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
+		return
+	}
+	autoClawAutoCheckin := false
+	if in.AutoClawAutoCheckin != nil {
+		autoClawAutoCheckin = *in.AutoClawAutoCheckin
+	}
+	if autoClawAutoCheckin && instance.Preset != "autoclaw-cn" {
+		writeAdminError(w, http.StatusBadRequest, "autoclaw_auto_checkin is only supported on autoclaw-cn preset instances")
 		return
 	}
 
@@ -858,6 +890,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request, id *admi
 		MiniMaxCodeAutoCheckin:   mmAutoCheckin,
 		TraeAutoCheckin:          traeAutoCheckin,
 		LoomyAutoCheckin:         loomyAutoCheckin,
+		AutoClawAutoCheckin:      autoClawAutoCheckin,
 	})
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
@@ -975,6 +1008,14 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		writeAdminError(w, http.StatusBadRequest, "loomy_auto_checkin is only supported on loomy preset instances")
 		return
 	}
+	autoClawAutoCheckin := existing.AutoClawAutoCheckin
+	if in.AutoClawAutoCheckin != nil {
+		autoClawAutoCheckin = *in.AutoClawAutoCheckin
+	}
+	if autoClawAutoCheckin && instance.Preset != "autoclaw-cn" {
+		writeAdminError(w, http.StatusBadRequest, "autoclaw_auto_checkin is only supported on autoclaw-cn preset instances")
+		return
+	}
 	// The quota credential is only replaced when the request carries one;
 	// an omitted field keeps the stored credential.
 	encryptedCredential := existing.EncryptedQuotaCredential
@@ -1080,6 +1121,8 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 		TraeLastCheckinDate:           existing.TraeLastCheckinDate,
 		EncryptedLoomyAuth:            existing.EncryptedLoomyAuth,
 		LoomyAutoCheckin:              loomyAutoCheckin,
+		EncryptedAutoClawAuth:         existing.EncryptedAutoClawAuth,
+		AutoClawAutoCheckin:           autoClawAutoCheckin,
 	}); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrNotFound) {
@@ -1115,6 +1158,11 @@ func (s *Server) updateInstance(w http.ResponseWriter, r *http.Request, id *admi
 	if loomyAutoCheckin {
 		s.workbuddy.spawn(func(ctx context.Context) {
 			s.checkinLoomyInstance(ctx, instanceID)
+		})
+	}
+	if autoClawAutoCheckin {
+		s.workbuddy.spawn(func(ctx context.Context) {
+			s.checkinAutoClawInstance(ctx, instanceID)
 		})
 	}
 	writeJSON(w, http.StatusOK, s.instanceView(r, store.InstanceRecord{

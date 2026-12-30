@@ -184,6 +184,15 @@ func (s *Service) Report(ctx context.Context, target Target) Report {
 		return report
 	}
 	if strings.TrimSpace(target.APIKey) == "" && target.Credential.Empty() {
+		if p.Quota.Kind == KindTrae {
+			if cached, ok := s.cache.get(target.ID, s.ttl); ok {
+				return cached
+			}
+			// Drop any stale entry still visible to QuotaState so routing
+			// and the console agree after TTL expiry.
+			s.cache.delete(target.ID)
+			return report
+		}
 		report.Error = "未配置上游 API Key"
 		return report
 	}

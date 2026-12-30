@@ -169,3 +169,41 @@ func TestAdminQuotaRejectsOtherMethods(t *testing.T) {
 		t.Fatalf("post = %d", resp.StatusCode)
 	}
 }
+
+func TestAdminQuotaTraeWithoutAccountsHasNoMissingKeyError(t *testing.T) {
+	t.Parallel()
+
+	gw, _, _ := setup(t, nil, func(w http.ResponseWriter, r *http.Request) {}, []string{"k"})
+
+	create := adminRequest(t, http.MethodPost, gw.URL+"/admin/api/instances",
+		`{"name":"trae-pool","preset":"trae-cn","models":["GLM-5.2"]}`)
+	if create.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(create.Body)
+		create.Body.Close()
+		t.Fatalf("create = %d %s", create.StatusCode, body)
+	}
+	create.Body.Close()
+
+	resp := adminRequest(t, http.MethodGet, gw.URL+"/admin/api/quota", "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("quota = %d", resp.StatusCode)
+	}
+	var payload quotaReportsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var found *quota.Report
+	for i := range payload.Reports {
+		if payload.Reports[i].Preset == "trae-cn" {
+			found = &payload.Reports[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("missing trae-cn report in %+v", payload.Reports)
+	}
+	if found.Error != "" {
+		t.Fatalf("trae-cn without accounts should not have error, got %q", found.Error)
+	}
+}

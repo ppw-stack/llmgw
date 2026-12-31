@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { api, formatMs, formatNumber, formatTime } from '../api';
 import AppIcon from '../components/AppIcon.vue';
 import CopyButton from '../components/CopyButton.vue';
@@ -17,26 +17,133 @@ const limit = ref(100);
 const statusFilter = ref<StatusFilter>('all');
 const protocolFilter = ref<ProtocolFilter>('all');
 const expandedIds = ref<number[]>([]);
+const refreshIntervalSeconds = ref(readRefreshInterval());
+const liveEnabled = computed(() => refreshIntervalSeconds.value > 0);
+const refreshing = ref(false);
+const liveError = ref('');
+const lastUpdatedAt = ref<Date | null>(null);
+
+const refreshIntervalStorageKey = 'llmgw.logsRefreshInterval';
+let refreshTimer: number | undefined;
+let disposed = false;
+let requestSequence = 0;
+let appliedQuery = { model: '', limit: limit.value };
+
+function readRefreshInterval(): number {
+  try {
+    const saved = Number(localStorage.getItem(refreshIntervalStorageKey));
+    return [0, 3, 5, 10, 30, 60].includes(saved) ? saved : 5;
+  } catch {
+    return 5;
+  }
+}
+
+function stopRefreshTimer() {
+  if (refreshTimer !== undefined) {
+    window.clearInterval(refreshTimer);
+    refreshTimer = undefined;
+  }
+}
+
+function startRefreshTimer() {
+  stopRefreshTimer();
+  if (!liveEnabled.value) {
+    return;
+  }
+  refreshTimer = window.setInterval(() => {
+    void refresh();
+  }, refreshIntervalSeconds.value * 1000);
+}
+
+function changeRefreshInterval() {
+  try {
+    localStorage.setItem(refreshIntervalStorageKey, String(refreshIntervalSeconds.value));
+  } catch {
+    // 浏览器禁用存储时仍保留本次页面的设置。
+  }
+  startRefreshTimer();
+}
 
 async function load() {
+  // 查询条件变化后，旧条件的请求即使稍后返回也不能覆盖新结果。
+  const query = { model: model.value.trim(), limit: limit.value };
+  appliedQuery = query;
+  const sequence = ++requestSequence;
   loading.value = true;
+  refreshing.value = true;
   error.value = '';
+  liveError.value = '';
   try {
-    const q = new URLSearchParams({ limit: String(limit.value) });
-    if (model.value.trim()) {
-      q.set('model', model.value.trim());
+    const q = new URLSearchParams({ limit: String(query.limit) });
+    if (query.model) {
+      q.set('model', query.model);
     }
-    rows.value = await api<LogEntry[]>('/logs?' + q.toString());
+    const result = await api<LogEntry[]>('/logs?' + q.toString());
+    if (disposed || sequence !== requestSequence) {
+      return;
+    }
+    rows.value = result;
+    lastUpdatedAt.value = new Date();
   } catch (e) {
-    error.value = errorMessage(e);
+    if (!disposed && sequence === requestSequence) {
+      error.value = errorMessage(e);
+    }
   } finally {
-    loading.value = false;
+    if (!disposed && sequence === requestSequence) {
+      loading.value = false;
+      refreshing.value = false;
+    }
+  }
+}
+
+async function refresh() {
+  // 后台标签页、手动暂停或请求未结束时不再发起请求。
+  if (
+    disposed ||
+    document.visibilityState !== 'visible' ||
+    !liveEnabled.value ||
+    refreshing.value
+  ) {
+    return;
+  }
+  const sequence = ++requestSequence;
+  refreshing.value = true;
+  const q = new URLSearchParams({ limit: String(appliedQuery.limit) });
+  if (appliedQuery.model) {
+    q.set('model', appliedQuery.model);
+  }
+  try {
+    const result = await api<LogEntry[]>('/logs?' + q.toString());
+    if (sequence !== requestSequence) {
+      return;
+    }
+    // 数据没有变化时不重绘表格，保留展开状态与滚动位置。
+    if (JSON.stringify(rows.value) !== JSON.stringify(result)) {
+      rows.value = result;
+    }
+    lastUpdatedAt.value = new Date();
+    liveError.value = '';
+  } catch (e) {
+    if (sequence === requestSequence) {
+      // 实时刷新失败时保留当前日志，避免列表反复闪动。
+      liveError.value = errorMessage(e);
+    }
+  } finally {
+    if (sequence === requestSequence) {
+      refreshing.value = false;
+    }
   }
 }
 
 function clearModel() {
   model.value = '';
   void load();
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    void refresh();
+  }
 }
 
 const filteredRows = computed(() =>
@@ -100,6 +207,15 @@ function cacheLabel(r: LogEntry): string {
 
 onMounted(() => {
   void load();
+  startRefreshTimer();
+  document.addEventListener('visibilitychange', onVisibilityChange);
+});
+
+onUnmounted(() => {
+  disposed = true;
+  requestSequence++;
+  stopRefreshTimer();
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>
 
@@ -111,7 +227,30 @@ onMounted(() => {
         <p class="page-desc">实时排查路由命中、响应延迟、Token 明细与缓存命中率。</p>
       </div>
       <div class="row">
-        <button type="button" class="ghost" :disabled="loading" @click="load">
+        <span class="live-status small" :class="{ paused: !liveEnabled }" role="status">
+          <span class="status-dot" />
+          {{ liveEnabled ? `每 ${refreshIntervalSeconds} 秒更新` : '实时更新已暂停' }}
+          <span v-if="lastUpdatedAt" class="muted">
+            · {{ lastUpdatedAt.toLocaleTimeString('zh-CN', { hour12: false }) }}
+          </span>
+        </span>
+        <div class="row refresh-interval">
+          <label class="visually-hidden" for="log-refresh-interval">自动刷新间隔</label>
+          <select
+            id="log-refresh-interval"
+            v-model.number="refreshIntervalSeconds"
+            aria-label="自动刷新间隔"
+            @change="changeRefreshInterval"
+          >
+            <option :value="0">暂停</option>
+            <option :value="3">3 秒</option>
+            <option :value="5">5 秒</option>
+            <option :value="10">10 秒</option>
+            <option :value="30">30 秒</option>
+            <option :value="60">1 分钟</option>
+          </select>
+        </div>
+        <button type="button" class="ghost" :disabled="refreshing" @click="load">
           <AppIcon name="refresh" :size="14" />
           <span>刷新</span>
         </button>
@@ -193,9 +332,12 @@ onMounted(() => {
     </div>
 
     <p v-if="error" class="error">{{ error }}</p>
+    <p v-if="liveError" class="alert warn" role="status">
+      实时更新失败：{{ liveError }}（当前仍显示上一次的数据，将自动重试）
+    </p>
 
     <div class="card table-card">
-      <div v-if="loading" class="stack" style="padding: 20px">
+      <div v-if="loading && !rows.length" class="stack" style="padding: 20px">
         <div class="skeleton-line" />
         <div class="skeleton-line" />
         <div class="skeleton-line" />
@@ -340,3 +482,28 @@ onMounted(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ok);
+  white-space: nowrap;
+}
+
+.live-status.paused {
+  color: var(--text-secondary);
+}
+
+@media (max-width: 720px) {
+  .page-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .page-head > .row {
+    flex-wrap: wrap;
+  }
+}
+</style>
